@@ -1,0 +1,152 @@
+export type AspectRatio = '9:16' | '4:5' | '1:1' | '16:9';
+export type FitMode = 'fill' | 'fit-blur';
+export type CaptionStyle = 'bold-pop' | 'clean-editorial' | 'box-highlight' | 'karaoke-amber';
+export type AppView = 'studio' | 'briefs' | 'queue' | 'guide';
+
+export type ClippingMode =
+  | 'universal'
+  | 'podcast'
+  | 'reaksi'
+  | 'film'
+  | 'gaming'
+  | 'affiliate'
+  | 'custom';
+
+export type AssetCategory =
+  | 'reaksi'      // Reaksi & Testimoni / UGC
+  | 'trailer'     // Footage utama / Podcast / Gameplay / Demo
+  | 'bloopers'    // B-Roll / Bloopers / BTS / Pendukung
+  | 'hook'        // Hook pembuka / Intro luar
+  | 'bumper'      // Outro / Ending / Bumper Wajib
+  | 'music'       // Musik / BGM / Sound effect
+  | 'other';
+
+export interface MediaAsset {
+  id: string;
+  name: string;
+  category: AssetCategory;
+  kind: 'video' | 'audio';
+  objectUrl: string;
+  file: File;
+  duration: number;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+  thumbnailUrl?: string;
+  createdAt: number;
+}
+
+export interface TimelineClip {
+  id: string;
+  assetId: string;
+  title: string;
+  category: AssetCategory;
+  startTime: number;   // in-point inside source asset (sec)
+  endTime: number;     // out-point inside source asset (sec)
+  fitMode: FitMode;
+  focusX: number;      // 0..1
+  focusY: number;      // 0..1
+  zoom: number;        // 1..2
+  speed: number;       // 0.75..2
+  volume: number;      // 0..1.5
+}
+
+export interface SubtitleSegment {
+  id: string;
+  start: number;       // relative to sequence timeline start (sec)
+  end: number;         // relative to sequence timeline start (sec)
+  text: string;
+  highlightWord?: string;
+}
+
+export interface CastMember {
+  name: string;
+  role: string;
+}
+
+export interface RequiredAssetSlot {
+  category: AssetCategory;
+  label: string;
+  required: boolean;
+  note?: string;
+}
+
+export type HookStyle = 'glass' | 'accent' | 'minimal';
+
+export interface SequenceProject {
+  id: string;
+  title: string;
+  briefId: string;
+  aspectRatio: AspectRatio;
+  clips: TimelineClip[];
+  bgmAssetId: string | null;
+  bgmVolume: number;       // 0..1
+  bgmStartOffset: number;  // sec inside audio asset
+  subtitles: SubtitleSegment[];
+  captionStyle: CaptionStyle;
+  subtitlePositionY: number; // 0.18..0.84 vertical position from top
+  hookText: string;
+  hookStyle: HookStyle;
+  showHookBanner: boolean;
+  hookDurationSec: number;
+  persistentLabel: string;
+  showPersistentLabel: boolean;
+  ctaBannerText: string;
+  showCtaEndCard: boolean;
+  ctaEndDurationSec: number;
+  suppressOverlaysOnBumper: boolean;
+  watermarkText: string;
+  caption: string;
+  hashtags: string[];
+  selectedNarrative: string;
+  createdAt: number;
+}
+
+export interface CampaignBrief {
+  id: string;
+  title: string;
+  version: string;
+  mode: ClippingMode;
+  createdDate: string;
+  platform: string;
+  allowedPlatforms: string[];
+  objective: string;
+  rawBrief: string;
+  aspectRatio: AspectRatio;
+  minDuration: number;
+  maxDuration: number;
+  maxHookPercent: number;       // e.g. 40 means external hook <= 40% of total video
+  requireReactionFootage: boolean;
+  requireMixingAsset: boolean;  // trailer / bloopers / music
+  requireBumperEnding: boolean;
+  bumperLabel: string;
+  requiredHashtags: string[];
+  requiredCta: string;
+  optionalScreenLabel: string;
+  bannedWords: string[];
+  narratives: string[];
+  recommendedHooks: string[];
+  castList: CastMember[];
+  materialSlots: RequiredAssetSlot[];
+  defaultCaptionStyle: CaptionStyle;
+  cpmLabel?: string;
+  isCustom?: boolean;
+  isPreset?: boolean;
+}
+
+export interface ComplianceCheck {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+  severity: 'wajib' | 'opsional';
+}
+
+export interface PlatformGuideItem {
+  name: string;
+  region: 'Global' | 'Indonesia';
+  cpmRange: string;
+  minThreshold: string;
+  payoutWindow: string;
+  keyRules: string[];
+}

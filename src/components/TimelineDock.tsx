@@ -1,0 +1,528 @@
+import { memo, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Music,
+  Pause,
+  Play,
+  Scissors,
+  SkipBack,
+  SkipForward,
+  Trash2,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type { MediaAsset, SequenceProject, TimelineClip } from '../types/clip';
+import {
+  ASSET_CATEGORY_LABELS,
+  buildSequenceSlots,
+  formatTime,
+  formatTimeShort,
+  getSequenceDuration,
+  resolveSlotFast,
+} from '../utils/briefEngine';
+import { isPlayheadInsideClip } from '../utils/mediaUtils';
+
+interface TimelineDockProps {
+  project: SequenceProject;
+  assets: MediaAsset[];
+  selectedClipId: string | null;
+  seqTime: number;
+  isPlaying: boolean;
+  isMuted: boolean;
+  maxHookPercent: number;
+  playheadRef: React.RefObject<HTMLDivElement | null>;
+  timeTextRef: React.RefObject<HTMLSpanElement | null>;
+  onTogglePlay: () => void;
+  onToggleMute: () => void;
+  onSeek: (nextTime: number) => void;
+  onScrubStart: () => void;
+  onScrubPreview: (nextTime: number) => void;
+  onScrubEnd: (nextTime: number) => void;
+  onSelectClip: (clipId: string) => void;
+  onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
+  onSplitAtPlayhead: () => void;
+  onMoveClip: (clipId: string, dir: -1 | 1) => void;
+  onRemoveClip: (clipId: string) => void;
+  onUpdateProject: (patch: Partial<SequenceProject>) => void;
+}
+
+const CLIP_ACCENTS: Record<string, { bar: string; bg: string; label: string }> = {
+  trailer: { bar: 'bg-[#64748B]', bg: 'bg-[#191D26]', label: 'text-[#E2E8F0]' },
+  hook: { bar: 'bg-[#FF5A1F]', bg: 'bg-[#261611]', label: 'text-[#FFB094]' },
+  reaksi: { bar: 'bg-[#22C55E]', bg: 'bg-[#132219]', label: 'text-[#86EFAC]' },
+  bloopers: { bar: 'bg-[#3B82F6]', bg: 'bg-[#151F2E]', label: 'text-[#93C5FD]' },
+  bumper: { bar: 'bg-[#F59E0B]', bg: 'bg-[#261D0D]', label: 'text-[#FCD34D]' },
+  music: { bar: 'bg-[#A855F7]', bg: 'bg-[#201628]', label: 'text-[#D8B4FE]' },
+  other: { bar: 'bg-[#71717A]', bg: 'bg-[#181B21]', label: 'text-[#D4D8E0]' },
+};
+
+export const TimelineDock = memo(function TimelineDock({
+  project,
+  assets,
+  selectedClipId,
+  seqTime,
+  isPlaying,
+  isMuted,
+  maxHookPercent,
+  playheadRef,
+  timeTextRef,
+  onTogglePlay,
+  onToggleMute,
+  onSeek,
+  onScrubStart,
+  onScrubPreview,
+  onScrubEnd,
+  onSelectClip,
+  onUpdateClip,
+  onSplitAtPlayhead,
+  onMoveClip,
+  onRemoveClip,
+  onUpdateProject,
+}: TimelineDockProps) {
+  const lanesRef = useRef<HTMLDivElement | null>(null);
+  const scrubbingRef = useRef(false);
+  const [, setIsScrubbing] = useState(false);
+
+  const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
+  const slots = useMemo(() => buildSequenceSlots(project.clips), [project.clips]);
+  const totalDuration = useMemo(() => getSequenceDuration(project.clips), [project.clips]);
+  const resolved = useMemo(() => resolveSlotFast(slots, seqTime), [slots, seqTime]);
+
+  const selectedClip =
+    project.clips.find((c) => c.id === selectedClipId) ?? resolved?.slot.clip ?? null;
+  const selectedAsset = selectedClip ? assetMap.get(selectedClip.assetId) ?? null : null;
+  const bgmAsset = project.bgmAssetId ? assetMap.get(project.bgmAssetId) ?? null : null;
+
+  const canSplit = Boolean(
+    resolved && isPlayheadInsideClip(seqTime, resolved.slot.seqStart, resolved.slot.seqEnd, 0.5)
+  );
+
+  const tickStep = totalDuration > 90 ? 15 : totalDuration > 45 ? 10 : totalDuration > 18 ? 5 : 2;
+  const ticks = useMemo(() => {
+    if (totalDuration <= 0) return [0, 5, 10, 15, 20, 25, 30];
+    const list: number[] = [];
+    for (let t = 0; t <= totalDuration; t += tickStep) list.push(t);
+    if (list[list.length - 1] < totalDuration - 0.5) list.push(Math.round(totalDuration));
+    return list;
+  }, [totalDuration, tickStep]);
+
+  const hookPct = useMemo(() => {
+    if (totalDuration <= 0) return 0;
+    const dur = project.clips
+      .filter((c) => c.category === 'hook')
+      .reduce((acc, c) => acc + (c.endTime - c.startTime) / (c.speed || 1), 0);
+    return (dur / totalDuration) * 100;
+  }, [project.clips, totalDuration]);
+
+  const timeFromClientX = (clientX: number): number => {
+    if (!lanesRef.current || totalDuration <= 0) return 0;
+    const rect = lanesRef.current.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return ratio * totalDuration;
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (totalDuration <= 0) return;
+    // Allow clicking clip buttons while still seeking directly to the clicked timestamp!
+    const targetClipId = (e.target as HTMLElement | null)?.closest('[data-clip-id]')?.getAttribute('data-clip-id');
+    if (targetClipId) onSelectClip(targetClipId);
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    scrubbingRef.current = true;
+    setIsScrubbing(true);
+    onScrubStart();
+    onScrubPreview(timeFromClientX(e.clientX));
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!scrubbingRef.current) return;
+    onScrubPreview(timeFromClientX(e.clientX));
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!scrubbingRef.current) return;
+    scrubbingRef.current = false;
+    setIsScrubbing(false);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    onScrubEnd(timeFromClientX(e.clientX));
+  };
+
+  const pct = totalDuration > 0 ? Math.min(100, (seqTime / totalDuration) * 100) : 0;
+  const hookBannerWidthPct =
+    totalDuration > 0 && project.showHookBanner && project.hookText.trim()
+      ? Math.min(
+          100,
+          ((project.hookDurationSec > 0 ? project.hookDurationSec : totalDuration) / totalDuration) * 100
+        )
+      : 0;
+  const hookOverLimit = maxHookPercent > 0 && hookPct > maxHookPercent + 0.5;
+
+  return (
+    <section
+      aria-label="Timeline multi-track"
+      className="flex shrink-0 flex-col border-t border-[#232730] bg-[#111317]"
+    >
+      {/* Compact Single-Line Transport Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#232730] px-3 py-1.5 sm:px-4 xl:flex-nowrap">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={project.clips.length === 0}
+            onClick={() => onSeek(0)}
+            aria-label="Ke awal"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#9CA3B0] transition-colors hover:bg-[#1F232B] hover:text-[#F4F5F7] disabled:opacity-35"
+          >
+            <SkipBack className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            disabled={project.clips.length === 0}
+            onClick={onTogglePlay}
+            aria-label={isPlaying ? 'Jeda (Spasi)' : 'Putar (Spasi)'}
+            className="inline-flex h-7 w-8 items-center justify-center rounded-md bg-[#F4F5F7] text-[#0B0C0E] transition-colors hover:bg-white disabled:bg-[#232730] disabled:text-[#6E7685]"
+          >
+            {isPlaying ? (
+              <Pause className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+            ) : (
+              <Play className="h-3.5 w-3.5 translate-x-[1px] fill-current" aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={project.clips.length === 0}
+            onClick={() => onSeek(Math.max(0, totalDuration - 0.1))}
+            aria-label="Ke akhir"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#9CA3B0] transition-colors hover:bg-[#1F232B] hover:text-[#F4F5F7] disabled:opacity-35"
+          >
+            <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleMute}
+            aria-label={isMuted ? 'Nyalakan suara (M)' : 'Bisukan suara (M)'}
+            className="ml-0.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-[#9CA3B0] transition-colors hover:bg-[#1F232B] hover:text-[#F4F5F7]"
+          >
+            {isMuted ? (
+              <VolumeX className="h-3.5 w-3.5 text-[#EF4444]" aria-hidden="true" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+
+          <span
+            ref={timeTextRef}
+            className="ml-1.5 min-w-[104px] font-mono text-[11px] font-medium text-[#F4F5F7] tabular-nums"
+          >
+            {formatTime(seqTime)} / {formatTime(totalDuration)}
+          </span>
+        </div>
+
+        {/* Selected Clip Quick Edit Controls */}
+        <div className="flex flex-wrap items-center gap-1.5 xl:flex-nowrap">
+          {selectedClip && selectedAsset ? (
+            <>
+              <button
+                type="button"
+                disabled={!canSplit}
+                onClick={onSplitAtPlayhead}
+                title="Potong klip di playhead (S)"
+                className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#232730] bg-[#181B21] px-2 text-[11px] font-medium text-[#F4F5F7] transition-colors hover:border-[#FF5A1F] disabled:opacity-35"
+              >
+                <Scissors className="h-3 w-3" aria-hidden="true" />
+                Potong
+              </button>
+
+              <div className="hidden items-center gap-1.5 rounded-md border border-[#232730] bg-[#181B21] px-1.5 py-0.5 text-[11px] text-[#9CA3B0] md:flex">
+                <label className="inline-flex items-center gap-1">
+                  <span>In</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={Math.max(0, selectedClip.endTime - 0.5)}
+                    step={0.5}
+                    value={Number(selectedClip.startTime.toFixed(1))}
+                    onChange={(e) =>
+                      onUpdateClip(selectedClip.id, {
+                        startTime: Math.max(
+                          0,
+                          Math.min(selectedClip.endTime - 0.5, Number(e.target.value) || 0)
+                        ),
+                      })
+                    }
+                    className="w-12 rounded bg-[#0B0C0E] px-1 py-0.5 font-mono text-[11px] text-[#F4F5F7] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#FF5A1F]"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1">
+                  <span>Out</span>
+                  <input
+                    type="number"
+                    min={selectedClip.startTime + 0.5}
+                    max={selectedAsset.duration}
+                    step={0.5}
+                    value={Number(selectedClip.endTime.toFixed(1))}
+                    onChange={(e) =>
+                      onUpdateClip(selectedClip.id, {
+                        endTime: Math.max(
+                          selectedClip.startTime + 0.5,
+                          Math.min(
+                            selectedAsset.duration,
+                            Number(e.target.value) || selectedClip.startTime + 1
+                          )
+                        ),
+                      })
+                    }
+                    className="w-12 rounded bg-[#0B0C0E] px-1 py-0.5 font-mono text-[11px] text-[#F4F5F7] tabular-nums focus:outline-none focus:ring-1 focus:ring-[#FF5A1F]"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1">
+                  <span>Vol</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={selectedClip.volume}
+                    onChange={(e) =>
+                      onUpdateClip(selectedClip.id, { volume: Number(e.target.value) })
+                    }
+                    className="studio-slider w-10"
+                  />
+                </label>
+                <select
+                  aria-label="Kecepatan klip"
+                  value={selectedClip.speed}
+                  onChange={(e) =>
+                    onUpdateClip(selectedClip.id, { speed: Number(e.target.value) })
+                  }
+                  className="rounded bg-[#0B0C0E] px-1 py-0.5 font-mono text-[11px] text-[#F4F5F7] focus:outline-none"
+                >
+                  <option value={0.75}>0.75x</option>
+                  <option value={1}>1x</option>
+                  <option value={1.25}>1.25x</option>
+                  <option value={1.5}>1.5x</option>
+                  <option value={2}>2x</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onMoveClip(selectedClip.id, -1)}
+                  aria-label="Geser klip ke kiri"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#232730] bg-[#181B21] text-[#9CA3B0] hover:text-[#F4F5F7]"
+                >
+                  <ArrowLeft className="h-3 w-3" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onMoveClip(selectedClip.id, 1)}
+                  aria-label="Geser klip ke kanan"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#232730] bg-[#181B21] text-[#9CA3B0] hover:text-[#F4F5F7]"
+                >
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRemoveClip(selectedClip.id)}
+                  aria-label="Hapus klip dari timeline"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#232730] bg-[#181B21] text-[#9CA3B0] hover:border-[#EF4444]/60 hover:text-[#EF4444]"
+                >
+                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            </>
+          ) : (
+            <span className="text-[11px] text-[#6E7685]">
+              Spasi putar · S potong · Panah geser
+            </span>
+          )}
+
+          {bgmAsset && (
+            <div className="hidden items-center gap-1.5 border-l border-[#232730] pl-2.5 text-[11px] text-[#9CA3B0] xl:flex">
+              <Music className="h-3 w-3 text-[#FF5A1F]" aria-hidden="true" />
+              <span className="max-w-[80px] truncate">{bgmAsset.name}</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={project.bgmVolume}
+                onChange={(e) => onUpdateProject({ bgmVolume: Number(e.target.value) })}
+                aria-label="Volume BGM"
+                className="studio-slider w-12"
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Multi-Track Horizontal Lanes */}
+      <div className="flex select-none px-3 py-2 sm:px-4">
+        <div className="hidden w-14 shrink-0 flex-col pr-2 text-[10px] font-medium text-[#6E7685] sm:flex">
+          <div className="h-4" aria-hidden="true" />
+          <div className="mt-0.5 flex h-5 items-center">Teks</div>
+          <div className="mt-1 flex h-11 items-center text-[#9CA3B0]">Video</div>
+          <div className="mt-1 flex h-5 items-center">Audio</div>
+        </div>
+
+        <div
+          ref={lanesRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          className="relative min-w-0 flex-1 cursor-ew-resize overflow-hidden"
+        >
+          {/* Ruler */}
+          <div className="relative h-4 border-b border-[#232730]">
+            {ticks.map((t, idx) => {
+              const leftPct = totalDuration > 0 ? (t / totalDuration) * 100 : (t / 30) * 100;
+              const isFirst = idx === 0;
+              const isLast = idx === ticks.length - 1;
+              return (
+                <div
+                  key={t}
+                  style={{ left: `${Math.min(100, leftPct)}%` }}
+                  className={`pointer-events-none absolute top-0 flex h-full flex-col justify-between ${
+                    isFirst
+                      ? 'pl-1.5'
+                      : isLast
+                        ? '-translate-x-full items-end pr-0.5'
+                        : '-translate-x-1/2 items-center'
+                  }`}
+                >
+                  <span className="font-mono text-[9px] leading-none text-[#6E7685] tabular-nums">
+                    {formatTimeShort(t)}
+                  </span>
+                  <span className="h-1 w-px bg-[#2D323D]" />
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Teks Lane */}
+          <div className="relative mt-0.5 h-5 overflow-hidden rounded bg-[#0B0C0E]">
+            {hookBannerWidthPct > 0 && (
+              <div
+                style={{ width: `${hookBannerWidthPct}%` }}
+                className={`absolute inset-y-0.5 left-0 flex items-center overflow-hidden rounded-sm px-1.5 text-[9.5px] font-medium ${
+                  hookOverLimit
+                    ? 'bg-[#EF4444]/25 text-[#FCA5A5]'
+                    : 'bg-[#FF5A1F]/22 text-[#FFB094]'
+                }`}
+              >
+                <span className="truncate">Hook: {project.hookText}</span>
+              </div>
+            )}
+            {totalDuration > 0 &&
+              project.subtitles.map((seg) => {
+                const l = (seg.start / totalDuration) * 100;
+                const w = Math.max(2, ((seg.end - seg.start) / totalDuration) * 100);
+                return (
+                  <div
+                    key={seg.id}
+                    style={{ left: `${l}%`, width: `${Math.min(100 - l, w)}%` }}
+                    className="pointer-events-none absolute inset-y-0.5 flex items-center overflow-hidden rounded-sm bg-[#2A2F3A] px-1 text-[9px] text-[#E2E8F0]"
+                  >
+                    <span className="truncate">{seg.text}</span>
+                  </div>
+                );
+              })}
+            {totalDuration === 0 && (
+              <span className="flex h-full items-center px-2 text-[10px] text-[#525866]">
+                Track hook & subtitle
+              </span>
+            )}
+          </div>
+
+          {/* Video Lane — clean lightweight cards with single async thumb (zero repeating base64 repaint!) */}
+          <div className="relative mt-1 flex h-11 w-full overflow-hidden rounded-md bg-[#0B0C0E]">
+            {slots.length === 0 ? (
+              <div className="flex h-full w-full items-center justify-center border border-dashed border-[#232730] text-[11px] text-[#6E7685]">
+                Tambahkan video dari panel Media untuk mulai menyusun timeline
+              </div>
+            ) : (
+              slots.map((slot) => {
+                const widthPct = totalDuration > 0 ? (slot.effectiveDuration / totalDuration) * 100 : 0;
+                const isSelected = selectedClip?.id === slot.clip.id;
+                const st = CLIP_ACCENTS[slot.clip.category] ?? CLIP_ACCENTS.other;
+                const asset = assetMap.get(slot.clip.assetId);
+                return (
+                  <button
+                    key={slot.clip.id}
+                    type="button"
+                    data-clip-id={slot.clip.id}
+                    style={{ width: `${Math.max(4, widthPct)}%` }}
+                    className={`relative flex h-full items-center gap-1.5 overflow-hidden border-r border-[#0B0C0E] px-1.5 text-left transition-colors ${st.bg} ${
+                      isSelected ? 'z-10 ring-2 ring-inset ring-[#F4F5F7]' : 'hover:brightness-110'
+                    }`}
+                  >
+                    <span className={`h-full w-[3px] shrink-0 -ml-1.5 ${st.bar}`} aria-hidden="true" />
+                    {asset?.thumbnailUrl && (
+                      <img
+                        src={asset.thumbnailUrl}
+                        alt=""
+                        aria-hidden="true"
+                        decoding="async"
+                        loading="lazy"
+                        className="h-8 w-8 shrink-0 rounded-sm object-cover opacity-85"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className={`truncate text-[10px] font-semibold leading-tight ${st.label}`}>
+                        {ASSET_CATEGORY_LABELS[slot.clip.category]}
+                      </div>
+                      <div className="flex items-center justify-between gap-1 text-[10px] leading-tight text-[#9CA3B0]">
+                        <span className="truncate">{slot.clip.title}</span>
+                        <span className="shrink-0 font-mono text-[9px] tabular-nums">
+                          {slot.effectiveDuration.toFixed(1)}s
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {/* Audio Lane */}
+          <div className="relative mt-1 h-5 overflow-hidden rounded bg-[#0B0C0E]">
+            {bgmAsset ? (
+              <div className="relative flex h-full w-full items-center bg-[#1A1310]">
+                <div className="bgm-waveform-strip pointer-events-none absolute inset-0 opacity-60" />
+                <span className="relative z-10 truncate px-2 text-[9.5px] font-medium text-[#FFB094]">
+                  BGM: {bgmAsset.name} ({Math.round(project.bgmVolume * 100)}%)
+                </span>
+              </div>
+            ) : (
+              <span className="flex h-full items-center px-2 text-[10px] text-[#525866]">
+                Belum ada musik latar (opsional)
+              </span>
+            )}
+          </div>
+
+          {/* 100% GPU-Composited Playhead (translate3d on full-width overlay = zero layout thrash!) */}
+          {totalDuration > 0 && (
+            <div
+              ref={playheadRef}
+              style={{ transform: `translate3d(${pct}%, 0, 0)` }}
+              className="pointer-events-none absolute top-0 right-0 bottom-0 left-0 z-20 will-change-transform"
+            >
+              <div className="absolute top-0 bottom-0 left-0 w-[2px] -translate-x-1/2 bg-[#FF5A1F]">
+                <div className="absolute top-0 left-1/2 h-1.5 w-2 -translate-x-1/2 rounded-b-sm bg-[#FF5A1F]" />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+});

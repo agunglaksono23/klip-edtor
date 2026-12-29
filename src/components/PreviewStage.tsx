@@ -1,0 +1,1050 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Eye,
+  EyeOff,
+  Film,
+  Maximize2,
+  Minimize2,
+  Play,
+  Upload,
+} from 'lucide-react';
+import type {
+  AspectRatio,
+  FitMode,
+  MediaAsset,
+  SequenceProject,
+  TimelineClip,
+} from '../types/clip';
+import {
+  buildSequenceSlots,
+  formatTime,
+  getActiveSubtitleAtTime,
+  getActiveWordIndex,
+  getSequenceDuration,
+  resolveSlotFast,
+  type MaterialReadinessResult,
+} from '../utils/briefEngine';
+import { TimelineDock } from './TimelineDock';
+
+interface PreviewStageProps {
+  project: SequenceProject;
+  assets: MediaAsset[];
+  activeModeLabel: string;
+  readiness: MaterialReadinessResult;
+  selectedClipId: string | null;
+  maxHookPercent: number;
+  onSelectClip: (clipId: string) => void;
+  onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
+  onSplitClipAtTime: (seqTime: number) => void;
+  onMoveClip: (clipId: string, dir: -1 | 1) => void;
+  onRemoveClip: (clipId: string) => void;
+  onUpdateProject: (patch: Partial<SequenceProject>) => void;
+  onTriggerUpload: () => void;
+  onJumpToMissing?: () => void;
+  onPlayheadChange?: (t: number) => void;
+  onPlaybackActivityChange?: (busy: boolean) => void;
+}
+
+const ASPECT_OPTIONS: AspectRatio[] = ['9:16', '4:5', '1:1', '16:9'];
+const FIT_OPTIONS: Array<{ id: FitMode; label: string }> = [
+  { id: 'fill', label: 'Full' },
+  { id: 'fit-blur', label: 'Fit' },
+];
+
+type VideoWithFastSeek = HTMLVideoElement & {
+  fastSeek?: (time: number) => void;
+};
+
+interface SeekLock {
+  active: boolean;
+  targetSeq: number;
+  targetSource: number;
+  clipId: string;
+  startedAt: number;
+}
+
+export function PreviewStage({
+  project,
+  assets,
+  activeModeLabel,
+  readiness,
+  selectedClipId,
+  maxHookPercent,
+  onSelectClip,
+  onUpdateClip,
+  onSplitClipAtTime,
+  onMoveClip,
+  onRemoveClip,
+  onUpdateProject,
+  onTriggerUpload,
+  onJumpToMissing,
+  onPlayheadChange,
+  onPlaybackActivityChange,
+}: PreviewStageProps) {
+  // Double-buffered dual video decks (zero reload flash & silky cuts!)
+  const deckRefs = useRef<[VideoWithFastSeek | null, VideoWithFastSeek | null]>([null, null]);
+  const [activeDeck, setActiveDeck] = useState<0 | 1>(0);
+  const activeDeckRef = useRef<0 | 1>(0);
+  activeDeckRef.current = activeDeck;
+
+  const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const timeTextRef = useRef<HTMLSpanElement | null>(null);
+  const playheadRef = useRef<HTMLDivElement | null>(null);
+
+  const [seqTime, setSeqTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [showSafeZone, setShowSafeZone] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+
+  const isScrubbingRef = useRef(false);
+  const lastScrubSeekRef = useRef(0);
+  const seekLockRef = useRef<SeekLock>({
+    active: false,
+    targetSeq: 0,
+    targetSource: 0,
+    clipId: '',
+    startedAt: 0,
+  });
+
+  const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
+  const slots = useMemo(() => buildSequenceSlots(project.clips), [project.clips]);
+  const totalDuration = useMemo(() => getSequenceDuration(project.clips), [project.clips]);
+
+  // Clamp seqTime cleanly when timeline shrinks
+  useEffect(() => {
+    if (totalDuration === 0) {
+      if (seqTime !== 0) setSeqTime(0);
+      if (isPlaying) setIsPlaying(false);
+      return;
+    }
+    if (seqTime > totalDuration) {
+      setSeqTime(0);
+      setIsPlaying(false);
+    }
+  }, [totalDuration, seqTime, isPlaying]);
+
+  const resolved = useMemo(() => resolveSlotFast(slots, seqTime), [slots, seqTime]);
+  const activeSlotIdx = resolved?.index ?? -1;
+  const activeClip = resolved?.slot.clip ?? null;
+  const activeAsset = activeClip ? assetMap.get(activeClip.assetId) ?? null : null;
+  const nextSlot = activeSlotIdx >= 0 && activeSlotIdx + 1 < slots.length ? slots[activeSlotIdx + 1] : null;
+  const nextAsset = nextSlot ? assetMap.get(nextSlot.clip.assetId) ?? null : null;
+
+  const selectedClip =
+    project.clips.find((c) => c.id === selectedClipId) ?? activeClip ?? null;
+  const bgmAsset = project.bgmAssetId ? assetMap.get(project.bgmAssetId) ?? null : null;
+
+  const stateRef = useRef({
+    project,
+    slots,
+    assetMap,
+    totalDuration,
+    isPlaying,
+    isMuted,
+    localSeqTime: seqTime,
+    overlayKey: '',
+    lastAmbientDraw: 0,
+    lastDomTimePaint: 0,
+    activeClipId: activeClip?.id ?? '',
+  });
+  stateRef.current.project = project;
+  stateRef.current.slots = slots;
+  stateRef.current.assetMap = assetMap;
+  stateRef.current.totalDuration = totalDuration;
+  stateRef.current.isPlaying = isPlaying;
+  stateRef.current.isMuted = isMuted;
+  stateRef.current.activeClipId = activeClip?.id ?? '';
+  if (!isPlaying && !isScrubbingRef.current && !seekLockRef.current.active) {
+    stateRef.current.localSeqTime = seqTime;
+  }
+
+  // Inform App when playback or scrubbing is active so background thumbnail decode pauses
+  useEffect(() => {
+    onPlaybackActivityChange?.(isPlaying || isScrubbingRef.current);
+  }, [isPlaying, onPlaybackActivityChange]);
+
+  // Direct GPU playhead + text update (ZERO React reconciliation!)
+  const paintPlayheadGpu = useCallback((t: number, total: number, forceText = false) => {
+    if (playheadRef.current && total > 0) {
+      const pct = Math.min(100, Math.max(0, (t / total) * 100));
+      playheadRef.current.style.transform = `translate3d(${pct}%, 0, 0)`;
+    }
+    const now = performance.now();
+    if (timeTextRef.current && (forceText || now - stateRef.current.lastDomTimePaint > 85)) {
+      stateRef.current.lastDomTimePaint = now;
+      timeTextRef.current.textContent = `${formatTime(t)} / ${formatTime(total)}`;
+    }
+  }, []);
+
+  // Draw one tiny ambient background frame only when Fit mode is active
+  const drawAmbientOnce = useCallback(() => {
+    const vid = deckRefs.current[activeDeckRef.current];
+    const ac = ambientCanvasRef.current;
+    if (!vid || !ac || vid.readyState < 2 || !vid.videoWidth) return;
+    const ctx = ac.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(vid, 0, 0, ac.width, ac.height);
+  }, []);
+
+  // Helper: safely load & cue a specific deck to a URL + source timestamp
+  const loadDeck = useCallback(
+    (
+      deckIdx: 0 | 1,
+      srcUrl: string,
+      targetTime: number,
+      opts: { speed?: number; muted?: boolean; volume?: number; autoPlay?: boolean; useFast?: boolean } = {}
+    ) => {
+      const v = deckRefs.current[deckIdx];
+      if (!v || !srcUrl) return;
+
+      const sameSrc = v.getAttribute('data-src') === srcUrl;
+      const applyTarget = () => {
+        if (typeof opts.speed === 'number') v.playbackRate = opts.speed || 1;
+        if (typeof opts.muted === 'boolean') v.muted = opts.muted;
+        if (typeof opts.volume === 'number') v.volume = Math.max(0, Math.min(1, opts.volume));
+
+        const diff = Math.abs(v.currentTime - targetTime);
+        if (diff > 0.08 && !v.seeking) {
+          try {
+            if (opts.useFast && typeof v.fastSeek === 'function') {
+              v.fastSeek(targetTime);
+            } else {
+              v.currentTime = targetTime;
+            }
+          } catch {
+            // Ignore transient seek error before seekable ranges load
+          }
+        }
+        if (opts.autoPlay && v.paused) {
+          v.play().catch(() => {});
+        }
+      };
+
+      if (!sameSrc) {
+        v.setAttribute('data-src', srcUrl);
+        v.src = srcUrl;
+        v.load();
+        const onMeta = () => {
+          applyTarget();
+        };
+        v.addEventListener('loadedmetadata', onMeta, { once: true });
+      } else if (v.readyState >= 1) {
+        applyTarget();
+      } else {
+        const onMeta = () => applyTarget();
+        v.addEventListener('loadedmetadata', onMeta, { once: true });
+      }
+    },
+    []
+  );
+
+  // Keep active deck synced ONLY when active source URL or clip changes
+  const activeSrcUrl = activeAsset?.objectUrl ?? '';
+  useEffect(() => {
+    if (!activeClip || !activeSrcUrl) return;
+    setMediaError(null);
+
+    const lockedTarget =
+      seekLockRef.current.active && seekLockRef.current.clipId === activeClip.id
+        ? seekLockRef.current.targetSource
+        : null;
+    const desired =
+      lockedTarget !== null
+        ? lockedTarget
+        : (resolveSlotFast(stateRef.current.slots, stateRef.current.localSeqTime)?.sourceTime ??
+          activeClip.startTime);
+
+    const v = deckRefs.current[activeDeckRef.current];
+    const sameSrc = v?.getAttribute('data-src') === activeSrcUrl;
+
+    // Seamless split-clip handoff: if same source is already playing near target, DO NOT seek!
+    const nearEnough = v && sameSrc && Math.abs(v.currentTime - desired) <= 0.3;
+
+    loadDeck(activeDeckRef.current, activeSrcUrl, nearEnough && v ? v.currentTime : desired, {
+      speed: activeClip.speed || 1,
+      muted: stateRef.current.isMuted,
+      volume: activeClip.volume,
+      autoPlay: stateRef.current.isPlaying,
+    });
+
+    if (activeClip.fitMode === 'fit-blur') {
+      drawAmbientOnce();
+    }
+  }, [activeSrcUrl, activeClip?.id, loadDeck, drawAmbientOnce]);
+
+  // Preload NEXT clip silently on the standby deck (instant zero-lag cut!)
+  const nextSrcUrl = nextAsset?.objectUrl ?? '';
+  useEffect(() => {
+    if (!nextSlot || !nextSrcUrl) return;
+    const standbyIdx: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
+    // Don't overwrite standby if it's currently playing or same as active while split
+    const standbyVid = deckRefs.current[standbyIdx];
+    if (!standbyVid) return;
+    standbyVid.pause();
+    loadDeck(standbyIdx, nextSrcUrl, nextSlot.clip.startTime, {
+      speed: nextSlot.clip.speed || 1,
+      muted: true,
+      volume: 0,
+      autoPlay: false,
+    });
+  }, [nextSlot?.clip.id, nextSrcUrl, nextSlot?.clip.startTime, activeDeck, loadDeck]);
+
+  // Sync mute, volume & playback speed independently (never stalls video decoder!)
+  useEffect(() => {
+    const v = deckRefs.current[activeDeckRef.current];
+    if (!v || !activeClip) return;
+    v.muted = isMuted;
+    v.volume = Math.max(0, Math.min(1, activeClip.volume));
+    v.playbackRate = activeClip.speed || 1;
+  }, [isMuted, activeClip?.volume, activeClip?.speed, activeDeck]);
+
+  useEffect(() => {
+    const bgm = bgmAudioRef.current;
+    if (!bgm) return;
+    bgm.muted = isMuted;
+    bgm.volume = Math.max(0, Math.min(1, project.bgmVolume));
+  }, [isMuted, project.bgmVolume, bgmAsset?.id]);
+
+  // Core precision seek: NEVER gets overwritten by stale video.currentTime!
+  const commitSeek = useCallback(
+    (targetSeq: number, opts: { fast?: boolean; commitReact?: boolean } = {}) => {
+      const s = stateRef.current;
+      const total = s.totalDuration;
+      if (total <= 0) return;
+
+      const clamped = Math.max(0, Math.min(total, targetSeq));
+      const res = resolveSlotFast(s.slots, clamped);
+      if (!res) return;
+
+      s.localSeqTime = clamped;
+      paintPlayheadGpu(clamped, total, true);
+      onPlayheadChange?.(clamped);
+
+      const targetAsset = s.assetMap.get(res.slot.clip.assetId);
+      if (!targetAsset) return;
+
+      const isFastScrub = Boolean(opts.fast);
+      const shouldCommitReact = opts.commitReact !== false;
+
+      if (!isFastScrub) {
+        seekLockRef.current = {
+          active: true,
+          targetSeq: clamped,
+          targetSource: res.sourceTime,
+          clipId: res.slot.clip.id,
+          startedAt: performance.now(),
+        };
+      }
+
+      const curIdx = activeDeckRef.current;
+      const curVid = deckRefs.current[curIdx];
+      const isSameActiveClip = res.slot.clip.id === s.activeClipId;
+
+      if (curVid && curVid.getAttribute('data-src') === targetAsset.objectUrl) {
+        // Same source file already loaded on active deck -> seek directly!
+        curVid.playbackRate = res.slot.clip.speed || 1;
+        curVid.muted = s.isMuted;
+        curVid.volume = Math.max(0, Math.min(1, res.slot.clip.volume));
+
+        // Always avoid piling seek commands while decoder is still busy during drag scrub
+        if (!isFastScrub || !curVid.seeking) {
+          try {
+            if (isFastScrub && typeof curVid.fastSeek === 'function') {
+              curVid.fastSeek(res.sourceTime);
+            } else {
+              curVid.currentTime = res.sourceTime;
+            }
+          } catch {
+            // Ignore
+          }
+        }
+        if (s.isPlaying && curVid.paused && !isFastScrub) {
+          curVid.play().catch(() => {});
+        }
+      } else {
+        // Different video file -> check if standby deck already has it warm!
+        const standbyIdx: 0 | 1 = curIdx === 0 ? 1 : 0;
+        const standbyVid = deckRefs.current[standbyIdx];
+        if (!isFastScrub && standbyVid && standbyVid.getAttribute('data-src') === targetAsset.objectUrl) {
+          curVid?.pause();
+          standbyVid.muted = s.isMuted;
+          standbyVid.volume = Math.max(0, Math.min(1, res.slot.clip.volume));
+          standbyVid.playbackRate = res.slot.clip.speed || 1;
+          try {
+            standbyVid.currentTime = res.sourceTime;
+          } catch {
+            // Ignore
+          }
+          if (s.isPlaying) standbyVid.play().catch(() => {});
+          setActiveDeck(standbyIdx);
+          activeDeckRef.current = standbyIdx;
+        } else if (!isFastScrub) {
+          loadDeck(curIdx, targetAsset.objectUrl, res.sourceTime, {
+            speed: res.slot.clip.speed || 1,
+            muted: s.isMuted,
+            volume: res.slot.clip.volume,
+            autoPlay: s.isPlaying,
+          });
+        }
+      }
+
+      // Sync BGM immediately on exact seek
+      if (!isFastScrub && bgmAudioRef.current && s.project.bgmAssetId) {
+        const bgm = bgmAudioRef.current;
+        const bgmAssetLocal = s.assetMap.get(s.project.bgmAssetId);
+        if (bgmAssetLocal) {
+          const targetBgm = (s.project.bgmStartOffset + clamped) % Math.max(1, bgmAssetLocal.duration);
+          try {
+            bgm.currentTime = targetBgm;
+          } catch {
+            // Ignore
+          }
+        }
+      }
+
+      if (shouldCommitReact || !isSameActiveClip) {
+        setSeqTime(clamped);
+      }
+    },
+    [paintPlayheadGpu, onPlayheadChange, loadDeck]
+  );
+
+  // Release seek lock accurately on native `seeked` event
+  const handleDeckSeeked = useCallback(
+    (deckIdx: 0 | 1) => {
+      if (deckIdx !== activeDeckRef.current) return;
+      const v = deckRefs.current[deckIdx];
+      if (!v) return;
+      if (seekLockRef.current.active) {
+        const diff = Math.abs(v.currentTime - seekLockRef.current.targetSource);
+        if (diff <= 0.6 || performance.now() - seekLockRef.current.startedAt > 500) {
+          seekLockRef.current.active = false;
+        }
+      }
+      if (stateRef.current.isPlaying && v.paused && !isScrubbingRef.current) {
+        v.play().catch(() => {});
+      }
+      drawAmbientOnce();
+    },
+    [drawAmbientOnce]
+  );
+
+  // Zero-allocation 60fps playback loop with seek-lock guard + instant double-buffer cut swap!
+  useEffect(() => {
+    const activeVid = deckRefs.current[activeDeckRef.current];
+    const standbyVid = deckRefs.current[activeDeckRef.current === 0 ? 1 : 0];
+    const bgm = bgmAudioRef.current;
+
+    if (!isPlaying || slots.length === 0) {
+      activeVid?.pause();
+      standbyVid?.pause();
+      bgm?.pause();
+      return;
+    }
+
+    if (bgm && bgmAsset) {
+      bgm.muted = stateRef.current.isMuted;
+      bgm.volume = Math.max(0, Math.min(1, stateRef.current.project.bgmVolume));
+      const targetBgm =
+        (stateRef.current.project.bgmStartOffset + stateRef.current.localSeqTime) %
+        Math.max(1, bgmAsset.duration);
+      if (Math.abs(bgm.currentTime - targetBgm) > 0.45) {
+        try {
+          bgm.currentTime = targetBgm;
+        } catch {
+          // Ignore
+        }
+      }
+      bgm.play().catch(() => {});
+    }
+
+    if (activeVid && activeVid.paused) {
+      // Ensure video plays from the exact clicked timestamp (never stale time!)
+      const lock = seekLockRef.current;
+      if (lock.active && Math.abs(activeVid.currentTime - lock.targetSource) > 0.25 && !activeVid.seeking) {
+        try {
+          activeVid.currentTime = lock.targetSource;
+        } catch {
+          // Ignore
+        }
+      }
+      activeVid.play().catch(() => {});
+    }
+
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const s = stateRef.current;
+      if (!s.isPlaying || s.slots.length === 0) return;
+
+      // Never fight the user while dragging the playhead!
+      if (isScrubbingRef.current) {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const curIdx = activeDeckRef.current;
+      const vid = deckRefs.current[curIdx];
+
+      // Auto-expire stuck seek lock after 1.1s so playback can never freeze forever
+      if (seekLockRef.current.active && now - seekLockRef.current.startedAt > 1100) {
+        seekLockRef.current.active = false;
+      }
+
+      // CRITICAL: While decoder is actively seeking, keep playhead locked at targetSeq!
+      if (!vid || vid.seeking || seekLockRef.current.active) {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const cur = resolveSlotFast(s.slots, s.localSeqTime);
+      if (cur && !vid.paused && vid.readyState >= 2) {
+        const clip = cur.slot.clip;
+        const localOffset = (vid.currentTime - clip.startTime) / (clip.speed || 1);
+        const computed = Math.max(
+          cur.slot.seqStart,
+          Math.min(cur.slot.seqEnd, cur.slot.seqStart + localOffset)
+        );
+        s.localSeqTime = computed;
+
+        if (clip.fitMode === 'fit-blur' && ambientCanvasRef.current && now - s.lastAmbientDraw > 1200) {
+          s.lastAmbientDraw = now;
+          const actx = ambientCanvasRef.current.getContext('2d');
+          if (actx && vid.videoWidth > 0) {
+            actx.drawImage(vid, 0, 0, ambientCanvasRef.current.width, ambientCanvasRef.current.height);
+          }
+        }
+
+        // Advance to next clip cleanly using preloaded double-buffered deck!
+        if (vid.currentTime >= clip.endTime - 0.05 || vid.ended) {
+          const nextIdx = cur.index + 1;
+          if (nextIdx < s.slots.length) {
+            const nextS = s.slots[nextIdx];
+            const nextA = s.assetMap.get(nextS.clip.assetId);
+            const standbyIdx: 0 | 1 = curIdx === 0 ? 1 : 0;
+            const standbyV = deckRefs.current[standbyIdx];
+
+            s.localSeqTime = nextS.seqStart;
+            seekLockRef.current = {
+              active: true,
+              targetSeq: nextS.seqStart,
+              targetSource: nextS.clip.startTime,
+              clipId: nextS.clip.id,
+              startedAt: now,
+            };
+
+            if (nextA && standbyV && standbyV.getAttribute('data-src') === nextA.objectUrl) {
+              // Instant 0ms deck flip!
+              vid.pause();
+              standbyV.muted = s.isMuted;
+              standbyV.volume = Math.max(0, Math.min(1, nextS.clip.volume));
+              standbyV.playbackRate = nextS.clip.speed || 1;
+              if (Math.abs(standbyV.currentTime - nextS.clip.startTime) > 0.2) {
+                try {
+                  standbyV.currentTime = nextS.clip.startTime;
+                } catch {
+                  // Ignore
+                }
+              }
+              standbyV.play().catch(() => {});
+              setActiveDeck(standbyIdx);
+              activeDeckRef.current = standbyIdx;
+              seekLockRef.current.active = false;
+            }
+
+            paintPlayheadGpu(s.localSeqTime, s.totalDuration, true);
+            setSeqTime(s.localSeqTime);
+          } else {
+            // Reached end of sequence
+            vid.pause();
+            s.localSeqTime = 0;
+            seekLockRef.current = {
+              active: false,
+              targetSeq: 0,
+              targetSource: s.slots[0].clip.startTime,
+              clipId: s.slots[0].clip.id,
+              startedAt: now,
+            };
+            setIsPlaying(false);
+            setSeqTime(0);
+            paintPlayheadGpu(0, s.totalDuration, true);
+            return;
+          }
+        } else {
+          paintPlayheadGpu(s.localSeqTime, s.totalDuration);
+
+          const sub = getActiveSubtitleAtTime(s.project.subtitles, s.localSeqTime);
+          const wIdx = sub ? getActiveWordIndex(sub, s.localSeqTime) : -1;
+          const hookOn =
+            s.project.showHookBanner &&
+            s.project.hookText.trim().length > 0 &&
+            (s.project.hookDurationSec <= 0 || s.localSeqTime <= s.project.hookDurationSec);
+          const ctaOn =
+            s.project.showCtaEndCard &&
+            s.project.ctaBannerText.trim().length > 0 &&
+            s.localSeqTime >= Math.max(0, s.totalDuration - s.project.ctaEndDurationSec);
+
+          const key = `${clip.id}|${sub?.id ?? ''}|${wIdx}|${hookOn ? 1 : 0}|${ctaOn ? 1 : 0}`;
+          if (key !== s.overlayKey) {
+            s.overlayKey = key;
+            setSeqTime(s.localSeqTime);
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, bgmAsset?.id, slots.length, paintPlayheadGpu]);
+
+  // Scrubbing handlers — ZERO React re-renders while dragging!
+  const handleScrubStart = useCallback(() => {
+    isScrubbingRef.current = true;
+    onPlaybackActivityChange?.(true);
+    const v = deckRefs.current[activeDeckRef.current];
+    if (v && !v.paused && stateRef.current.isPlaying) {
+      v.pause();
+    }
+  }, [onPlaybackActivityChange]);
+
+  const handleScrubPreview = useCallback(
+    (targetSeq: number) => {
+      const s = stateRef.current;
+      const clamped = Math.max(0, Math.min(s.totalDuration, targetSeq));
+      s.localSeqTime = clamped;
+      paintPlayheadGpu(clamped, s.totalDuration, true);
+
+      // Throttle hardware video scrub seeks to ~8/sec so decoder NEVER locks up!
+      const now = performance.now();
+      if (now - lastScrubSeekRef.current > 120) {
+        lastScrubSeekRef.current = now;
+        commitSeek(clamped, { fast: true, commitReact: false });
+      }
+    },
+    [paintPlayheadGpu, commitSeek]
+  );
+
+  const handleScrubEnd = useCallback(
+    (targetSeq: number) => {
+      isScrubbingRef.current = false;
+      onPlaybackActivityChange?.(stateRef.current.isPlaying);
+      commitSeek(targetSeq, { fast: false, commitReact: true });
+    },
+    [commitSeek, onPlaybackActivityChange]
+  );
+
+  const handleSeek = useCallback(
+    (next: number) => {
+      commitSeek(next, { fast: false, commitReact: true });
+    },
+    [commitSeek]
+  );
+
+  const handleTogglePlay = useCallback(() => {
+    if (slots.length === 0) return;
+    setIsPlaying((p) => !p);
+  }, [slots.length]);
+
+  const handleToggleMute = useCallback(() => setIsMuted((m) => !m), []);
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    onSplitClipAtTime(stateRef.current.localSeqTime);
+  }, [onSplitClipAtTime]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space' && slots.length > 0) {
+        e.preventDefault();
+        setIsPlaying((p) => !p);
+      } else if (e.code === 'ArrowLeft' && slots.length > 0) {
+        e.preventDefault();
+        handleSeek(stateRef.current.localSeqTime - (e.shiftKey ? 0.1 : 1));
+      } else if (e.code === 'ArrowRight' && slots.length > 0) {
+        e.preventDefault();
+        handleSeek(stateRef.current.localSeqTime + (e.shiftKey ? 0.1 : 1));
+      } else if (e.key.toLowerCase() === 's' && slots.length > 0) {
+        e.preventDefault();
+        onSplitClipAtTime(stateRef.current.localSeqTime);
+      } else if (e.key.toLowerCase() === 'm') {
+        setIsMuted((m) => !m);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [slots.length, handleSeek, onSplitClipAtTime]);
+
+  const isBumperClip = activeClip?.category === 'bumper' && project.suppressOverlaysOnBumper;
+  const activeSub = isBumperClip ? null : getActiveSubtitleAtTime(project.subtitles, seqTime);
+  const activeWordIdx = activeSub ? getActiveWordIndex(activeSub, seqTime) : -1;
+  const showHookNow =
+    !isBumperClip &&
+    project.showHookBanner &&
+    project.hookText.trim().length > 0 &&
+    (project.hookDurationSec <= 0 || seqTime <= project.hookDurationSec);
+  const showPersistentNow =
+    !isBumperClip && project.showPersistentLabel && project.persistentLabel.trim().length > 0;
+  const showCtaNow =
+    !isBumperClip &&
+    project.showCtaEndCard &&
+    project.ctaBannerText.trim().length > 0 &&
+    totalDuration > 0 &&
+    seqTime >= Math.max(0, totalDuration - project.ctaEndDurationSec);
+
+  const stageAspectStyle: React.CSSProperties =
+    project.aspectRatio === '9:16'
+      ? { aspectRatio: '9 / 16', height: '100%', maxHeight: '100%' }
+      : project.aspectRatio === '4:5'
+        ? { aspectRatio: '4 / 5', height: '100%', maxHeight: '100%' }
+        : project.aspectRatio === '1:1'
+          ? { aspectRatio: '1 / 1', height: '100%', maxHeight: '100%' }
+          : { aspectRatio: '16 / 9', width: '100%', maxWidth: '720px' };
+
+  const showMissingBanner =
+    assets.length > 0 && !readiness.canAutoEdit && readiness.warningMessage;
+
+  return (
+    <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#0B0C0E]">
+      {bgmAsset && (
+        <audio ref={bgmAudioRef} src={bgmAsset.objectUrl} loop preload="auto" className="hidden" />
+      )}
+
+      {/* Viewport Toolbar */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#232730] bg-[#111317] px-3 py-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="flex items-center gap-0.5 rounded-md bg-[#0B0C0E] p-0.5"
+            role="group"
+            aria-label="Rasio aspek"
+          >
+            {ASPECT_OPTIONS.map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => onUpdateProject({ aspectRatio: r })}
+                className={`whitespace-nowrap rounded px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                  project.aspectRatio === r
+                    ? 'bg-[#252A34] text-[#F4F5F7]'
+                    : 'text-[#6E7685] hover:text-[#D4D8E0]'
+                }`}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+
+          {selectedClip && (
+            <div
+              className="flex items-center gap-0.5 rounded-md bg-[#0B0C0E] p-0.5"
+              role="group"
+              aria-label="Mode bingkai klip"
+            >
+              {FIT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateClip(selectedClip.id, { fitMode: opt.id })}
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                    selectedClip.fitMode === opt.id
+                      ? 'bg-[#252A34] text-[#F4F5F7]'
+                      : 'text-[#6E7685] hover:text-[#D4D8E0]'
+                  }`}
+                >
+                  {opt.id === 'fill' ? (
+                    <Maximize2 className="h-3 w-3" aria-hidden="true" />
+                  ) : (
+                    <Minimize2 className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <span className="hidden text-[11px] text-[#6E7685] xl:inline">
+            Mode: <span className="text-[#9CA3B0]">{activeModeLabel}</span>
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {activeClip?.category === 'bumper' && (
+            <span className="hidden text-[11px] font-medium text-[#FBBF24] sm:inline">
+              Ending bersih
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowSafeZone((s) => !s)}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              showSafeZone
+                ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/12 text-[#FFB094]'
+                : 'border-[#232730] bg-[#181B21] text-[#9CA3B0] hover:text-[#F4F5F7]'
+            }`}
+          >
+            {showSafeZone ? (
+              <Eye className="h-3 w-3" aria-hidden="true" />
+            ) : (
+              <EyeOff className="h-3 w-3" aria-hidden="true" />
+            )}
+            Area Aman
+          </button>
+        </div>
+      </div>
+
+      {/* Clear inline warning strip when uploaded materials don't satisfy the active brief */}
+      {showMissingBanner && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[#F59E0B]/30 bg-[#1D160B] px-3 py-1.5 text-[11px] text-[#FCD34D]"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+            <span className="truncate">{readiness.warningMessage}</span>
+          </div>
+          {onJumpToMissing && (
+            <button
+              type="button"
+              onClick={onJumpToMissing}
+              className="shrink-0 whitespace-nowrap rounded bg-[#F59E0B]/20 px-2 py-0.5 font-semibold text-[#FDE68A] hover:bg-[#F59E0B]/30"
+            >
+              Lengkapi
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Pure Matte Obsidian Double-Buffered Video Stage */}
+      <div className="relative flex min-h-[300px] flex-1 items-center justify-center overflow-hidden bg-[#0B0C0E] p-3 sm:p-5">
+        {project.clips.length === 0 ? (
+          <div
+            style={stageAspectStyle}
+            className="relative flex max-w-full flex-col items-center justify-center rounded-xl border border-[#232730] bg-[#111317] p-6 text-center"
+          >
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-lg border border-[#2A2F3A] bg-[#181B21] text-[#F4F5F7]">
+              <Film className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <h1 className="text-[15px] font-semibold tracking-tight text-[#F4F5F7]">
+              Siap Edit · {project.aspectRatio}
+            </h1>
+            <p className="mt-1.5 max-w-[230px] text-xs leading-relaxed text-[#9CA3B0]">
+              1. Tempel brief · 2. Upload bahan · 3. Klik Susun Otomatis.
+            </p>
+            <button
+              type="button"
+              onClick={onTriggerUpload}
+              className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#FF5A1F] px-4 py-2 text-xs font-semibold text-[#0B0C0E] transition-colors hover:bg-[#FF7340]"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              Pilih Video & Audio
+            </button>
+          </div>
+        ) : (
+          <div
+            data-testid="native-preview-stage"
+            onClick={handleTogglePlay}
+            style={stageAspectStyle}
+            className="relative max-w-full cursor-pointer overflow-hidden rounded-xl border border-[#2A2F3A] bg-black"
+          >
+            {activeClip?.fitMode === 'fit-blur' && (
+              <canvas
+                ref={ambientCanvasRef}
+                width={32}
+                height={56}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 h-full w-full scale-105 opacity-45"
+                style={{ imageRendering: 'auto' }}
+              />
+            )}
+
+            {/* Double-buffered video deck 0 & deck 1 — instant zero-flash clip switching! */}
+            {([0, 1] as const).map((idx) => {
+              const isActive = activeDeck === idx;
+              return (
+                <video
+                  key={idx}
+                  ref={(el) => {
+                    deckRefs.current[idx] = el as VideoWithFastSeek | null;
+                  }}
+                  playsInline
+                  preload="auto"
+                  data-deck={idx}
+                  data-active={isActive ? 'true' : 'false'}
+                  onSeeked={() => handleDeckSeeked(idx)}
+                  onError={() => {
+                    if (isActive) {
+                      setMediaError(
+                        'Codec video ini tidak didukung langsung browser. Gunakan MP4 (H.264) atau WebM.'
+                      );
+                    }
+                  }}
+                  onLoadedData={() => {
+                    if (isActive && activeClip?.fitMode === 'fit-blur') drawAmbientOnce();
+                  }}
+                  className={`video-hw-layer absolute inset-0 h-full w-full ${
+                    activeClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
+                  } ${isActive ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'}`}
+                  style={{
+                    objectPosition: activeClip
+                      ? `${Math.round(activeClip.focusX * 100)}% ${Math.round(activeClip.focusY * 100)}%`
+                      : '50% 50%',
+                    transform:
+                      isActive && activeClip && activeClip.zoom > 1
+                        ? `translateZ(0) scale(${activeClip.zoom})`
+                        : 'translateZ(0)',
+                  }}
+                />
+              );
+            })}
+
+            {!isPlaying && !mediaError && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
+                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/55 text-white/90">
+                  <Play className="h-5 w-5 translate-x-[1px] fill-current" aria-hidden="true" />
+                </span>
+              </div>
+            )}
+
+            {mediaError && (
+              <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/90 p-5 text-center">
+                <AlertCircle className="mb-2 h-6 w-6 text-[#EF4444]" aria-hidden="true" />
+                <p className="text-xs leading-relaxed text-[#FCA5A5]">{mediaError}</p>
+              </div>
+            )}
+
+            {showPersistentNow && (
+              <div className="pointer-events-none absolute inset-x-2 top-2.5 z-20 flex justify-center">
+                <span className="max-w-[94%] truncate rounded bg-black/72 px-2 py-0.5 text-[10px] font-medium tracking-tight text-white/95">
+                  {project.persistentLabel}
+                </span>
+              </div>
+            )}
+
+            {showHookNow && (
+              <div
+                className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center ${
+                  showPersistentNow ? 'top-9' : 'top-4'
+                }`}
+              >
+                <div
+                  className={`max-w-[90%] rounded-lg px-3 py-1.5 text-center text-xs font-semibold leading-snug sm:text-[13px] ${
+                    project.hookStyle === 'accent'
+                      ? 'bg-[#FF5A1F] text-[#0B0C0E]'
+                      : project.hookStyle === 'minimal'
+                        ? 'text-white'
+                        : 'border border-white/15 bg-black/78 text-white'
+                  }`}
+                  style={
+                    project.hookStyle === 'minimal'
+                      ? { textShadow: '0 2px 6px rgba(0,0,0,0.95)' }
+                      : undefined
+                  }
+                >
+                  {project.hookText}
+                </div>
+              </div>
+            )}
+
+            {activeSub && activeSub.text.trim() && (
+              <div
+                className="pointer-events-none absolute inset-x-3 z-20 flex -translate-y-1/2 justify-center text-center"
+                style={{ top: `${Math.round(project.subtitlePositionY * 100)}%` }}
+              >
+                {project.captionStyle === 'box-highlight' ? (
+                  <p className="max-w-[92%] rounded bg-black/84 px-2.5 py-1 text-xs font-semibold leading-snug text-white sm:text-sm">
+                    {activeSub.text}
+                  </p>
+                ) : project.captionStyle === 'clean-editorial' ? (
+                  <p
+                    className="max-w-[92%] text-xs font-semibold leading-snug text-white sm:text-sm"
+                    style={{ textShadow: '0 2px 6px rgba(0,0,0,0.95)' }}
+                  >
+                    {activeSub.text}
+                  </p>
+                ) : (
+                  <p
+                    className="max-w-[92%] text-sm font-bold leading-tight text-white sm:text-[15px]"
+                    style={{ textShadow: '0 2px 5px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,1)' }}
+                  >
+                    {activeSub.text
+                      .trim()
+                      .split(/\s+/)
+                      .map((word, idx) => {
+                        const isKw =
+                          activeSub.highlightWord &&
+                          word.toLowerCase().replace(/[^a-z0-9]/g, '') ===
+                            activeSub.highlightWord.toLowerCase().replace(/[^a-z0-9]/g, '');
+                        const colorClass =
+                          project.captionStyle === 'bold-pop'
+                            ? idx === activeWordIdx
+                              ? 'text-[#FDE047]'
+                              : isKw
+                                ? 'text-[#FF8A5C]'
+                                : 'text-white'
+                            : idx <= activeWordIdx
+                              ? 'text-[#FF5A1F]'
+                              : 'text-white/70';
+                        return (
+                          <span key={idx} className={colorClass}>
+                            {word}{' '}
+                          </span>
+                        );
+                      })}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {showCtaNow && (
+              <div className="pointer-events-none absolute inset-x-3 bottom-4 z-20 flex justify-center">
+                <div className="max-w-[92%] rounded-lg border border-white/15 bg-black/82 px-3 py-1.5 text-center text-[11px] font-semibold leading-snug text-white">
+                  {project.ctaBannerText}
+                </div>
+              </div>
+            )}
+
+            {showSafeZone && project.aspectRatio === '9:16' && (
+              <div className="pointer-events-none absolute inset-x-[6%] bottom-[20%] top-[9%] right-[16%] z-20 rounded border border-dashed border-[#FF5A1F]/80">
+                <span className="absolute -bottom-5 left-0 whitespace-nowrap rounded bg-black/85 px-1.5 py-0.5 font-mono text-[9px] text-[#FFB094]">
+                  Area aman UI
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Zero-Lag Scrub Timeline */}
+      <TimelineDock
+        project={project}
+        assets={assets}
+        selectedClipId={selectedClipId}
+        seqTime={seqTime}
+        isPlaying={isPlaying}
+        isMuted={isMuted}
+        maxHookPercent={maxHookPercent}
+        playheadRef={playheadRef}
+        timeTextRef={timeTextRef}
+        onTogglePlay={handleTogglePlay}
+        onToggleMute={handleToggleMute}
+        onSeek={handleSeek}
+        onScrubStart={handleScrubStart}
+        onScrubPreview={handleScrubPreview}
+        onScrubEnd={handleScrubEnd}
+        onSelectClip={onSelectClip}
+        onUpdateClip={onUpdateClip}
+        onSplitAtPlayhead={handleSplitAtPlayhead}
+        onMoveClip={onMoveClip}
+        onRemoveClip={onRemoveClip}
+        onUpdateProject={onUpdateProject}
+      />
+    </main>
+  );
+}

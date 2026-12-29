@@ -1,0 +1,6 @@
+{
+  "name": "KlipSiap",
+  "description": "Studio edit video ringan dan otomatisasi clipping berbasis brief campaign untuk TikTok, Reels, dan YouTube Shorts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

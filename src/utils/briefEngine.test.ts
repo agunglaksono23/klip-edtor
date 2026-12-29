@@ -1,0 +1,337 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  analyzeMaterialReadiness,
+  autoBuildSequenceFromBrief,
+  buildSequenceSlots,
+  calculateCpmEarnings,
+  composeFullCaption,
+  formatSrtTime,
+  formatTime,
+  generateSrtContent,
+  getHookDurationRatio,
+  getSequenceDuration,
+  inferAssetCategory,
+  parseRawBriefText,
+  resolveClipAtSequenceTime,
+  validateProjectAgainstBrief,
+} from './briefEngine';
+import type { CampaignBrief, MediaAsset, SequenceProject, TimelineClip } from '../types/clip';
+
+const masaIndahBrief: CampaignBrief = {
+  id: 'brief-masa-indah',
+  title: 'Masa Indah Lainnya - Reaksi dan testimoni',
+  version: 'v2',
+  mode: 'film',
+  createdDate: '14 Dec 2026',
+  platform: 'Campaign Clipping',
+  allowedPlatforms: ['TikTok', 'Instagram'],
+  objective: 'Mixing reaksi & testimoni dengan trailer/bloopers/lagu + bumper ending wajib.',
+  rawBrief: 'Durasi 10 – 120 detik. Maksimal hook 40%. Wajib #MasaIndahLainnya.',
+  aspectRatio: '9:16',
+  minDuration: 10,
+  maxDuration: 120,
+  maxHookPercent: 40,
+  requireReactionFootage: true,
+  requireMixingAsset: true,
+  requireBumperEnding: true,
+  bumperLabel: 'Bumper 14 Januari 2027 + Coklat Dilan Matcha Cream',
+  requiredHashtags: ['#MasaIndahLainnya', '#filmmasaindahlainnya', '#kontenfcmasaindah'],
+  requiredCta: 'Nonton Masa Indah Lainnya 14 Januari 2027 di Bioskop',
+  optionalScreenLabel: 'Masa Indah Lainnya · 14 Januari 2027 di Bioskop',
+  bannedWords: ['falcon', 'remake', 'hoaks', 'sara'],
+  narratives: [],
+  recommendedHooks: [],
+  castList: [],
+  materialSlots: [],
+  defaultCaptionStyle: 'bold-pop',
+};
+
+const baseClips: TimelineClip[] = [
+  {
+    id: 'c1',
+    assetId: 'a1',
+    title: 'Hook Podcast',
+    category: 'hook',
+    startTime: 0,
+    endTime: 6,
+    fitMode: 'fill',
+    focusX: 0.5,
+    focusY: 0.4,
+    zoom: 1,
+    speed: 1,
+    volume: 1,
+  },
+  {
+    id: 'c2',
+    assetId: 'a2',
+    title: 'Reaksi Penonton 1',
+    category: 'reaksi',
+    startTime: 2,
+    endTime: 18,
+    fitMode: 'fill',
+    focusX: 0.5,
+    focusY: 0.4,
+    zoom: 1,
+    speed: 1,
+    volume: 1,
+  },
+  {
+    id: 'c3',
+    assetId: 'a3',
+    title: 'Trailer Scene',
+    category: 'trailer',
+    startTime: 5,
+    endTime: 15,
+    fitMode: 'fit-blur',
+    focusX: 0.5,
+    focusY: 0.4,
+    zoom: 1,
+    speed: 1,
+    volume: 1,
+  },
+  {
+    id: 'c4',
+    assetId: 'a4',
+    title: 'Bumper Ending',
+    category: 'bumper',
+    startTime: 0,
+    endTime: 5,
+    fitMode: 'fill',
+    focusX: 0.5,
+    focusY: 0.5,
+    zoom: 1,
+    speed: 1,
+    volume: 1,
+  },
+];
+
+const baseProject: SequenceProject = {
+  id: 'proj-1',
+  title: 'Klip Reaksi 1',
+  briefId: masaIndahBrief.id,
+  aspectRatio: '9:16',
+  clips: baseClips,
+  bgmAssetId: null,
+  bgmVolume: 0.35,
+  bgmStartOffset: 0,
+  subtitles: [
+    { id: 's1', start: 0, end: 5, text: 'Chemistry Tora dan Vino bikin ngakak', highlightWord: 'Chemistry' },
+  ],
+  captionStyle: 'bold-pop',
+  subtitlePositionY: 0.72,
+  hookText: 'Tora Sudiro dan Vino G. Bastian satu film lagi',
+  hookStyle: 'glass',
+  showHookBanner: true,
+  hookDurationSec: 4,
+  persistentLabel: 'Masa Indah Lainnya · 14 Januari 2027 di Bioskop',
+  showPersistentLabel: true,
+  ctaBannerText: 'Nonton Masa Indah Lainnya 14 Januari 2027 di Bioskop',
+  showCtaEndCard: false,
+  ctaEndDurationSec: 3,
+  suppressOverlaysOnBumper: true,
+  watermarkText: '',
+  caption: 'Film yang bikin ketawa sekaligus terharu! Nonton Masa Indah Lainnya 14 Januari 2027 di Bioskop.',
+  hashtags: ['#MasaIndahLainnya', '#filmmasaindahlainnya', '#kontenfcmasaindah'],
+  selectedNarrative: '',
+  createdAt: 0,
+};
+
+test('inferAssetCategory detects real Masa Indah asset names accurately', () => {
+  assert.equal(inferAssetCategory('BUMPER_ENDING_MATCHA_14JAN.mp4', 'video'), 'bumper');
+  assert.equal(inferAssetCategory('Reaksi_Penonton_01.mp4', 'video'), 'reaksi');
+  assert.equal(inferAssetCategory('Bloopers_Tora_Vino.mov', 'video'), 'bloopers');
+  assert.equal(inferAssetCategory('Trailer_Official.mp4', 'video'), 'trailer');
+  assert.equal(inferAssetCategory('LAGU_MINGSE_NUCA.mp3', 'audio'), 'music');
+  assert.equal(inferAssetCategory('Hook_Podcast_Clip.mp4', 'video'), 'hook');
+});
+
+test('sequence duration, slots, and source time resolution work accurately', () => {
+  assert.equal(getSequenceDuration(baseClips), 37);
+  const slots = buildSequenceSlots(baseClips);
+  assert.equal(slots[1].seqStart, 6);
+  assert.equal(slots[1].seqEnd, 22);
+
+  const resolved = resolveClipAtSequenceTime(baseClips, 10);
+  assert.equal(resolved?.slot.clip.id, 'c2');
+  assert.equal(resolved?.sourceTime, 6); // startTime 2 + offset 4
+});
+
+test('hook duration ratio accurately flags >40% violations', () => {
+  assert.equal(Math.round(getHookDurationRatio(baseClips)), 16);
+  const tooLongHook: TimelineClip[] = [
+    { ...baseClips[0], endTime: 25 },
+    baseClips[1],
+    baseClips[3],
+  ];
+  const check = validateProjectAgainstBrief({ ...baseProject, clips: tooLongHook }, masaIndahBrief);
+  assert.equal(check.checks.find((c) => c.id === 'hook-ratio')?.passed, false);
+});
+
+test('validateProjectAgainstBrief passes compliant Masa Indah sequence', () => {
+  const result = validateProjectAgainstBrief(baseProject, masaIndahBrief);
+  assert.equal(result.ready, true);
+  assert.equal(result.passedCount, result.totalCount);
+});
+
+test('validateProjectAgainstBrief catches missing bumper-last, falcon tag, and remake mention', () => {
+  const reordered = [baseClips[3], baseClips[1], baseClips[2]]; // bumper NOT last
+  const badProject: SequenceProject = {
+    ...baseProject,
+    clips: reordered,
+    caption: 'Film remake keren dari @falcon #MasaIndahLainnya',
+    hashtags: ['#MasaIndahLainnya'],
+  };
+  const result = validateProjectAgainstBrief(badProject, masaIndahBrief);
+  assert.equal(result.ready, false);
+  assert.equal(result.checks.find((c) => c.id === 'bumper')?.passed, false);
+  assert.equal(result.checks.find((c) => c.id === 'banned')?.passed, false);
+  assert.equal(result.checks.find((c) => c.id === 'hashtags')?.passed, false);
+});
+
+test('parseRawBriefText extracts real Masa Indah rules from pasted text', () => {
+  const parsed = parseRawBriefText(
+    `Durasi Hook di luar materi maximal 40% dari durasi video
+Durasi video 10 – 120 detik
+Akhir video gunakan Bumper ending tanggal tayang
+WAJIB memakai footage Reaksi dan Testimoni penonton
+CTA di akhir video: “Nonton Masa Indah Lainnya 14 Januari 2027 di Bioskop”
+Dilarang tag/mention akun Falcon
+Dilarang memakai headline atau narasi bahwa film ini adalah remake
+Platform yang diperbolehkan
+TikTok
+Instagram
+#MasaIndahLainnya #filmmasaindahlainnya #kontenfcmasaindah`
+  );
+  assert.equal(parsed.minDuration, 10);
+  assert.equal(parsed.maxDuration, 120);
+  assert.equal(parsed.maxHookPercent, 40);
+  assert.equal(parsed.requireBumperEnding, true);
+  assert.equal(parsed.requireReactionFootage, true);
+  assert.equal(parsed.requiredCta, 'Nonton Masa Indah Lainnya 14 Januari 2027 di Bioskop');
+  assert.deepEqual(parsed.allowedPlatforms, ['TikTok', 'Instagram']);
+  assert.ok(parsed.bannedWords?.includes('falcon'));
+  assert.ok(parsed.bannedWords?.includes('remake'));
+  assert.equal(parsed.requiredHashtags?.length, 3);
+});
+
+test('time, SRT, caption, and CPM helpers remain accurate', () => {
+  assert.equal(formatTime(65.4), '01:05.4');
+  assert.equal(formatSrtTime(12.5), '00:00:12,500');
+  assert.match(generateSrtContent(baseProject.subtitles, 37), /00:00:00,000 --> 00:00:05,000/);
+  assert.equal(composeFullCaption('Halo #A', ['#A', '#B']), 'Halo #A\n\n#B');
+  const cpm = calculateCpmEarnings(20000, 5000, 5000, 500000);
+  assert.equal(cpm.cappedEarnings, 100000);
+});
+
+test('universal clipping mode does not require film bumper or reaction footage', () => {
+  const universalBrief: CampaignBrief = {
+    ...masaIndahBrief,
+    id: 'preset-universal',
+    mode: 'universal',
+    minDuration: 5,
+    maxDuration: 180,
+    maxHookPercent: 0,
+    requireReactionFootage: false,
+    requireMixingAsset: false,
+    requireBumperEnding: false,
+    requiredHashtags: [],
+    requiredCta: '',
+    bannedWords: [],
+  };
+  const podcastClipOnly: SequenceProject = {
+    ...baseProject,
+    clips: [
+      {
+        ...baseClips[1],
+        category: 'trailer',
+        title: 'Podcast Ep 1',
+      },
+    ],
+    caption: '',
+    hashtags: [],
+  };
+  const res = validateProjectAgainstBrief(podcastClipOnly, universalBrief);
+  assert.equal(res.ready, true);
+  assert.equal(res.checks.find((c) => c.id === 'bumper'), undefined);
+  assert.equal(res.checks.find((c) => c.id === 'reaksi'), undefined);
+});
+
+const makeAsset = (
+  id: string,
+  name: string,
+  category: MediaAsset['category'],
+  duration: number,
+  kind: 'video' | 'audio' = 'video'
+): MediaAsset => ({
+  id,
+  name,
+  category,
+  kind,
+  objectUrl: `blob:test-${id}`,
+  file: {} as File,
+  duration,
+  sizeBytes: 1024,
+  width: kind === 'video' ? 1080 : undefined,
+  height: kind === 'video' ? 1920 : undefined,
+  createdAt: 0,
+});
+
+test('parseRawBriefText auto-generates materialSlots for missing-material detection', () => {
+  const parsed = parseRawBriefText(
+    `Kampanye Film Baru
+Wajib gunakan footage Reaksi dan Testimoni penonton dimixing dengan Trailer dan Bloopers.
+Akhir video gunakan Bumper ending tanggal tayang.
+Durasi 10 - 90 detik.`
+  );
+  assert.ok(parsed.materialSlots && parsed.materialSlots.length >= 3);
+  assert.equal(parsed.materialSlots?.find((s) => s.category === 'reaksi')?.required, true);
+  assert.equal(parsed.materialSlots?.find((s) => s.category === 'bumper')?.required, true);
+  assert.equal(parsed.mode, 'film');
+});
+
+test('analyzeMaterialReadiness blocks auto-edit until all required brief materials are uploaded', () => {
+  const briefWithSlots: CampaignBrief = {
+    ...masaIndahBrief,
+    materialSlots: [
+      { category: 'reaksi', label: 'Reaksi dan testimoni', required: true },
+      { category: 'bumper', label: 'Bumper WAJIB ENDING', required: true },
+      { category: 'trailer', label: 'Trailer', required: false },
+    ],
+  };
+
+  // Only trailer uploaded -> missing reaksi, bumper
+  const partial = analyzeMaterialReadiness(briefWithSlots, [
+    makeAsset('a1', 'Trailer.mp4', 'trailer', 20),
+  ]);
+  assert.equal(partial.canAutoEdit, false);
+  assert.equal(partial.missingRequired.length, 2);
+  assert.ok(partial.warningMessage?.includes('Reaksi dan testimoni'));
+  assert.ok(partial.warningMessage?.includes('Bumper WAJIB ENDING'));
+
+  // All required uploaded -> unlocked!
+  const complete = analyzeMaterialReadiness(briefWithSlots, [
+    makeAsset('a1', 'Trailer.mp4', 'trailer', 20),
+    makeAsset('a2', 'Reaksi.mp4', 'reaksi', 15),
+    makeAsset('a3', 'Bumper_Ending.mp4', 'bumper', 4),
+  ]);
+  assert.equal(complete.canAutoEdit, true);
+  assert.equal(complete.missingRequired.length, 0);
+  assert.equal(complete.warningMessage, null);
+});
+
+test('autoBuildSequenceFromBrief orders clips correctly, caps hook <=40%, and keeps bumper strictly last', () => {
+  const built = autoBuildSequenceFromBrief(masaIndahBrief, [
+    makeAsset('b', 'Bumper_Ending.mp4', 'bumper', 5),
+    makeAsset('t', 'Trailer.mp4', 'trailer', 14),
+    makeAsset('h', 'Hook_Podcast.mp4', 'hook', 30), // intentionally too long (>40%)
+    makeAsset('r', 'Reaksi_Penonton.mp4', 'reaksi', 18),
+    makeAsset('m', 'OST.mp3', 'music', 60, 'audio'),
+  ]);
+  assert.equal(built.clips[0].category, 'hook');
+  assert.equal(built.clips[built.clips.length - 1].category, 'bumper');
+  assert.equal(built.bgmAssetId, 'm');
+  assert.ok(getHookDurationRatio(built.clips) <= masaIndahBrief.maxHookPercent);
+  assert.equal(built.suppressOverlaysOnBumper, true);
+});
+

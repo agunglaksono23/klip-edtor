@@ -1,0 +1,677 @@
+import { memo, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  BookmarkPlus,
+  Check,
+  CheckCircle2,
+  Copy,
+  Loader2,
+  Plus,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import type {
+  CampaignBrief,
+  CaptionStyle,
+  HookStyle,
+  SequenceProject,
+  SubtitleSegment,
+} from '../types/clip';
+import {
+  composeFullCaption,
+  validateProjectAgainstBrief,
+} from '../utils/briefEngine';
+
+type InspectorTab = 'edit' | 'ai' | 'check';
+
+interface InspectorPanelProps {
+  project: SequenceProject;
+  brief: CampaignBrief;
+  transcript: string;
+  isAnalyzing: boolean;
+  analyzeStatus: string | null;
+  analyzeError: string | null;
+  getCurrentPlayhead: () => number;
+  onChangeTranscript: (text: string) => void;
+  onRunAiAnalysis: () => void;
+  onUpdateProject: (patch: Partial<SequenceProject>) => void;
+  onSaveToQueue: () => void;
+  onRewriteHookAi: () => Promise<{
+    hooks: string[];
+    caption: string;
+    suggestedHashtags?: string[];
+    latencyMs?: number;
+  } | null>;
+}
+
+const CAPTION_PRESETS: Array<{ id: CaptionStyle; label: string; sampleClass: string }> = [
+  { id: 'clean-editorial', label: 'Bersih', sampleClass: 'font-semibold text-white' },
+  { id: 'box-highlight', label: 'Kotak', sampleClass: 'rounded bg-black px-1.5 py-0.5 text-white' },
+  { id: 'bold-pop', label: 'Bold Pop', sampleClass: 'font-bold text-[#FDE047]' },
+  { id: 'karaoke-amber', label: 'Karaoke', sampleClass: 'font-bold text-[#FF5A1F]' },
+];
+
+const HOOK_STYLES: Array<{ id: HookStyle; label: string }> = [
+  { id: 'glass', label: 'Gelap' },
+  { id: 'accent', label: 'Aksen' },
+  { id: 'minimal', label: 'Minimal' },
+];
+
+export const InspectorPanel = memo(function InspectorPanel({
+  project,
+  brief,
+  transcript,
+  isAnalyzing,
+  analyzeStatus,
+  analyzeError,
+  getCurrentPlayhead,
+  onChangeTranscript,
+  onRunAiAnalysis,
+  onUpdateProject,
+  onSaveToQueue,
+  onRewriteHookAi,
+}: InspectorPanelProps) {
+  const [tab, setTab] = useState<InspectorTab>('edit');
+  const [copied, setCopied] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [hookLoading, setHookLoading] = useState(false);
+  const [hookSuggestions, setHookSuggestions] = useState<string[]>([]);
+  const [hookLatency, setHookLatency] = useState<number | null>(null);
+  const [hookError, setHookError] = useState<string | null>(null);
+
+  const compliance = useMemo(
+    () => validateProjectAgainstBrief(project, brief),
+    [project, brief]
+  );
+
+  const progressPct =
+    compliance.totalCount > 0 ? (compliance.passedCount / compliance.totalCount) * 100 : 0;
+
+  const handleCopyCaption = async () => {
+    try {
+      await navigator.clipboard.writeText(composeFullCaption(project.caption, project.hashtags));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleAddSubtitle = () => {
+    const start = Number(Math.max(0, getCurrentPlayhead()).toFixed(1));
+    const seg: SubtitleSegment = {
+      id: `sub-${Date.now()}`,
+      start,
+      end: Number((start + 3).toFixed(1)),
+      text: 'Teks subtitle baru',
+    };
+    onUpdateProject({
+      subtitles: [...project.subtitles, seg].sort((a, b) => a.start - b.start),
+    });
+  };
+
+  const handleUpdateSubtitle = (id: string, patch: Partial<SubtitleSegment>) => {
+    onUpdateProject({
+      subtitles: project.subtitles.map((s) => (s.id === id ? { ...s, ...patch } : s)),
+    });
+  };
+
+  const handleDeleteSubtitle = (id: string) => {
+    onUpdateProject({
+      subtitles: project.subtitles.filter((s) => s.id !== id),
+    });
+  };
+
+  const handleGenerateHooks = async () => {
+    setHookError(null);
+    setHookLoading(true);
+    try {
+      const res = await onRewriteHookAi();
+      if (res?.hooks) setHookSuggestions(res.hooks);
+      if (res?.latencyMs) setHookLatency(res.latencyMs);
+      if (res?.caption) {
+        onUpdateProject({
+          caption: res.caption,
+          hashtags:
+            project.hashtags.length === 0 && Array.isArray(res.suggestedHashtags)
+              ? res.suggestedHashtags
+              : project.hashtags,
+        });
+      }
+    } catch (err) {
+      setHookError(err instanceof Error ? err.message : 'Gagal membuat hook AI.');
+    } finally {
+      setHookLoading(false);
+    }
+  };
+
+  return (
+    <aside className="flex flex-col border-t border-[#232730] bg-[#111317] lg:h-full lg:overflow-hidden lg:border-l lg:border-t-0">
+      {/* Minimal Underline Tabs */}
+      <div
+        className="flex h-10 shrink-0 items-center border-b border-[#232730] px-2"
+        role="tablist"
+        aria-label="Inspektor edit dan AI"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'edit'}
+          onClick={() => setTab('edit')}
+          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-xs font-semibold transition-colors ${
+            tab === 'edit' ? 'text-[#F4F5F7]' : 'text-[#6E7685] hover:text-[#D4D8E0]'
+          }`}
+        >
+          Edit
+          {tab === 'edit' && (
+            <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'ai'}
+          onClick={() => setTab('ai')}
+          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-xs font-semibold transition-colors ${
+            tab === 'ai' ? 'text-[#F4F5F7]' : 'text-[#6E7685] hover:text-[#D4D8E0]'
+          }`}
+        >
+          AI Cepat
+          {tab === 'ai' && (
+            <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'check'}
+          onClick={() => setTab('check')}
+          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-xs font-semibold transition-colors ${
+            tab === 'check' ? 'text-[#F4F5F7]' : 'text-[#6E7685] hover:text-[#D4D8E0]'
+          }`}
+        >
+          Cek {compliance.passedCount}/{compliance.totalCount}
+          {tab === 'check' && (
+            <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
+          )}
+        </button>
+      </div>
+
+      <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+        {tab === 'edit' && (
+          <div className="space-y-4">
+            {/* Project title */}
+            <div className="space-y-1">
+              <label htmlFor="proj-title-input" className="block text-[11px] text-[#9CA3B0]">
+                Judul Klip
+              </label>
+              <input
+                id="proj-title-input"
+                type="text"
+                value={project.title}
+                onChange={(e) => onUpdateProject({ title: e.target.value })}
+                className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs text-[#F4F5F7] focus:border-[#FF5A1F] focus:outline-none"
+              />
+            </div>
+
+            {/* Hook Banner */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-[#F4F5F7]">Hook Pembuka</h2>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#9CA3B0]">
+                  <input
+                    type="checkbox"
+                    checked={project.showHookBanner}
+                    onChange={(e) => onUpdateProject({ showHookBanner: e.target.checked })}
+                    className="accent-[#FF5A1F]"
+                  />
+                  Tampil
+                </label>
+              </div>
+              <input
+                type="text"
+                value={project.hookText}
+                onChange={(e) => onUpdateProject({ hookText: e.target.value })}
+                placeholder="Tulis hook 3 detik pertama..."
+                className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs text-[#F4F5F7] placeholder:text-[#525866] focus:border-[#FF5A1F] focus:outline-none"
+              />
+              <div className="grid grid-cols-3 gap-1 rounded-md bg-[#0B0C0E] p-0.5">
+                {HOOK_STYLES.map((hs) => (
+                  <button
+                    key={hs.id}
+                    type="button"
+                    onClick={() => onUpdateProject({ hookStyle: hs.id })}
+                    className={`rounded py-1 text-[10px] font-medium transition-colors ${
+                      project.hookStyle === hs.id
+                        ? 'bg-[#252A34] text-[#F4F5F7]'
+                        : 'text-[#6E7685] hover:text-[#D4D8E0]'
+                    }`}
+                  >
+                    {hs.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-[#6E7685]">
+                <span>Durasi tampil</span>
+                <span className="font-mono text-[#F4F5F7] tabular-nums">
+                  {project.hookDurationSec.toFixed(1)} dtk
+                </span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={12}
+                step={0.5}
+                value={project.hookDurationSec}
+                onChange={(e) => onUpdateProject({ hookDurationSec: Number(e.target.value) })}
+                className="studio-slider w-full"
+              />
+            </div>
+
+            {/* Subtitle Style & Vertical Position */}
+            <div className="space-y-2 border-t border-[#232730] pt-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#F4F5F7]">Subtitle & Posisi</span>
+                <span className="font-mono text-[10px] text-[#9CA3B0] tabular-nums">
+                  Y {Math.round(project.subtitlePositionY * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.22}
+                max={0.82}
+                step={0.02}
+                value={project.subtitlePositionY}
+                onChange={(e) => onUpdateProject({ subtitlePositionY: Number(e.target.value) })}
+                aria-label="Posisi vertikal subtitle"
+                className="studio-slider w-full"
+              />
+              <div className="grid grid-cols-2 gap-1.5">
+                {CAPTION_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => onUpdateProject({ captionStyle: p.id })}
+                    className={`rounded-md border px-2 py-1.5 text-center transition-colors ${
+                      project.captionStyle === p.id
+                        ? 'border-[#FF5A1F] bg-[#1D1614]'
+                        : 'border-[#232730] bg-[#181B21] hover:border-[#3A4150]'
+                    }`}
+                  >
+                    <span className={`block text-[11px] ${p.sampleClass}`}>Aa</span>
+                    <span className="mt-0.5 block text-[10px] text-[#9CA3B0]">{p.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Label & CTA */}
+            <div className="space-y-2 border-t border-[#232730] pt-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#F4F5F7]">Label Atas</span>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#9CA3B0]">
+                  <input
+                    type="checkbox"
+                    checked={project.showPersistentLabel}
+                    onChange={(e) => onUpdateProject({ showPersistentLabel: e.target.checked })}
+                    className="accent-[#FF5A1F]"
+                  />
+                  Tampil
+                </label>
+              </div>
+              <input
+                type="text"
+                value={project.persistentLabel}
+                onChange={(e) => onUpdateProject({ persistentLabel: e.target.value })}
+                placeholder="Opsional (mis. nama podcast / tanggal)"
+                className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs text-[#F4F5F7] placeholder:text-[#525866]"
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-xs font-semibold text-[#F4F5F7]">CTA Akhir</span>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#9CA3B0]">
+                  <input
+                    type="checkbox"
+                    checked={project.showCtaEndCard}
+                    onChange={(e) => onUpdateProject({ showCtaEndCard: e.target.checked })}
+                    className="accent-[#FF5A1F]"
+                  />
+                  Tampil
+                </label>
+              </div>
+              <input
+                type="text"
+                value={project.ctaBannerText}
+                onChange={(e) => onUpdateProject({ ctaBannerText: e.target.value })}
+                placeholder="Opsional (mis. cek link bio)"
+                className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs text-[#F4F5F7] placeholder:text-[#525866]"
+              />
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[#9CA3B0]">
+                <input
+                  type="checkbox"
+                  checked={project.suppressOverlaysOnBumper}
+                  onChange={(e) =>
+                    onUpdateProject({ suppressOverlaysOnBumper: e.target.checked })
+                  }
+                  className="accent-[#FF5A1F]"
+                />
+                Sembunyikan teks di klip Ending / Bumper
+              </label>
+            </div>
+
+            {/* Subtitle List */}
+            <div className="space-y-2 border-t border-[#232730] pt-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-[#F4F5F7]">
+                  Subtitle ({project.subtitles.length})
+                </h2>
+                <div className="flex items-center gap-2">
+                  {project.subtitles.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateProject({ subtitles: [] })}
+                      className="text-[11px] text-[#9CA3B0] hover:text-[#EF4444]"
+                    >
+                      Hapus Semua
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleAddSubtitle}
+                    className="inline-flex items-center gap-1 rounded border border-[#2A2F3A] bg-[#181B21] px-2 py-0.5 text-[11px] font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
+                  >
+                    <Plus className="h-3 w-3" aria-hidden="true" />
+                    Tambah
+                  </button>
+                </div>
+              </div>
+
+              {project.subtitles.length === 0 ? (
+                <p className="text-[11px] leading-relaxed text-[#6E7685]">
+                  Kosongkan bila video asli sudah memiliki subtitle agar tidak bertumpuk.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {project.subtitles.map((seg) => (
+                    <div key={seg.id} className="space-y-1.5 rounded-md bg-[#181B21] p-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1 font-mono text-[11px] tabular-nums">
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={0}
+                            value={seg.start}
+                            onChange={(e) =>
+                              handleUpdateSubtitle(seg.id, { start: Number(e.target.value) || 0 })
+                            }
+                            className="w-11 rounded bg-[#0B0C0E] px-1 py-0.5 text-[#F4F5F7]"
+                          />
+                          <span className="text-[#6E7685]">–</span>
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={0}
+                            value={seg.end}
+                            onChange={(e) =>
+                              handleUpdateSubtitle(seg.id, { end: Number(e.target.value) || 0 })
+                            }
+                            className="w-11 rounded bg-[#0B0C0E] px-1 py-0.5 text-[#F4F5F7]"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSubtitle(seg.id)}
+                          aria-label={`Hapus subtitle ${seg.text}`}
+                          className="text-[#6E7685] hover:text-[#EF4444]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={seg.text}
+                        onChange={(e) => handleUpdateSubtitle(seg.id, { text: e.target.value })}
+                        className="w-full resize-none rounded bg-[#0B0C0E] px-2 py-1 text-xs text-[#F4F5F7] focus:outline-none focus:ring-1 focus:ring-[#FF5A1F]"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'ai' && (
+          <div className="space-y-4">
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-[#F4F5F7]">Hook & Caption Instan</h2>
+                {hookLatency !== null && (
+                  <span className="font-mono text-[10px] text-[#4ADE80] tabular-nums">
+                    {(hookLatency / 1000).toFixed(1)} dtk
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleGenerateHooks}
+                disabled={hookLoading}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#FF5A1F] px-3 py-2 text-xs font-semibold text-[#0B0C0E] transition-colors hover:bg-[#FF7340] disabled:opacity-60"
+              >
+                {hookLoading ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    Membuat...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    Buat 4 Hook & Caption
+                  </>
+                )}
+              </button>
+
+              {hookError && (
+                <p className="text-[11px] text-[#FCA5A5]" role="alert">
+                  {hookError}
+                </p>
+              )}
+
+              {hookSuggestions.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  {hookSuggestions.map((h, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => onUpdateProject({ hookText: h, showHookBanner: true })}
+                      className="block w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-2 text-left text-xs text-[#F4F5F7] transition-colors hover:border-[#FF5A1F]"
+                    >
+                      {h}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <hr className="border-[#232730]" />
+
+            <section className="space-y-2">
+              <h2 className="text-xs font-semibold text-[#F4F5F7]">Analisis Transkrip (Opsional)</h2>
+              <p className="text-[11px] leading-relaxed text-[#6E7685]">
+                Tempel dialog asli jika ingin AI membuat subtitle otomatis. Jika kosong, AI hanya menyusun hook & caption.
+              </p>
+              <textarea
+                rows={4}
+                value={transcript}
+                onChange={(e) => onChangeTranscript(e.target.value)}
+                placeholder="Tempel transkrip atau ringkasan isi video..."
+                className="w-full resize-none rounded-lg border border-[#232730] bg-[#181B21] px-2.5 py-2 text-xs leading-relaxed text-[#F4F5F7] placeholder:text-[#525866] focus:border-[#FF5A1F] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={onRunAiAnalysis}
+                disabled={isAnalyzing}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#2E3440] bg-[#181B21] px-3 py-2 text-xs font-semibold text-[#F4F5F7] hover:border-[#FF5A1F] disabled:opacity-60"
+              >
+                {isAnalyzing ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    Memproses...
+                  </>
+                ) : (
+                  'Susun dari Transkrip'
+                )}
+              </button>
+              {analyzeStatus && (
+                <p className="text-[11px] text-[#4ADE80]" role="status">
+                  {analyzeStatus}
+                </p>
+              )}
+              {analyzeError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-1.5 rounded border border-[#EF4444]/35 bg-[#EF4444]/10 p-2 text-[11px] text-[#FCA5A5]"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{analyzeError}</span>
+                </div>
+              )}
+            </section>
+
+            <hr className="border-[#232730]" />
+
+            {/* Caption Composer */}
+            <section className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-[#F4F5F7]">Caption & Hashtag</h2>
+                <button
+                  type="button"
+                  onClick={handleCopyCaption}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#FF5A1F] hover:text-[#FF7340]"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="h-3 w-3" aria-hidden="true" />
+                      Disalin
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                      Salin
+                    </>
+                  )}
+                </button>
+              </div>
+              <textarea
+                rows={3}
+                value={project.caption}
+                onChange={(e) => onUpdateProject({ caption: e.target.value })}
+                aria-label="Caption postingan"
+                className="w-full resize-none rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs leading-relaxed text-[#F4F5F7] focus:border-[#FF5A1F] focus:outline-none"
+              />
+              <input
+                type="text"
+                aria-label="Hashtag"
+                value={project.hashtags.join(', ')}
+                onChange={(e) =>
+                  onUpdateProject({
+                    hashtags: e.target.value
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  })
+                }
+                placeholder="#tag1, #tag2"
+                className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs text-[#F4F5F7] placeholder:text-[#525866]"
+              />
+            </section>
+          </div>
+        )}
+
+        {tab === 'check' && (
+          <div className="space-y-4">
+            <section className="space-y-2">
+              <div className="flex items-baseline justify-between gap-2">
+                <h2 className="text-[11px] font-semibold text-[#9CA3B0]">
+                  {brief.title}
+                </h2>
+                <span
+                  className={`shrink-0 font-mono text-[11px] font-semibold tabular-nums ${
+                    compliance.ready ? 'text-[#4ADE80]' : 'text-[#FBBF24]'
+                  }`}
+                >
+                  {compliance.ready ? 'Siap' : `${compliance.passedCount}/${compliance.totalCount}`}
+                </span>
+              </div>
+
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1F232B]">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    compliance.ready ? 'bg-[#22C55E]' : 'bg-[#FF5A1F]'
+                  }`}
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+
+              <ul className="divide-y divide-[#232730] border-y border-[#232730]">
+                {compliance.checks.map((item) => (
+                  <li key={item.id} className="flex items-start gap-2 py-2">
+                    {item.passed ? (
+                      <CheckCircle2
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#22C55E]"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <AlertTriangle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F59E0B]"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <span className="block text-xs font-medium text-[#F4F5F7]">{item.label}</span>
+                      {!item.passed && (
+                        <span className="mt-0.5 block text-[11px] leading-snug text-[#9CA3B0]">
+                          {item.detail}
+                        </span>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            {brief.recommendedHooks.length > 0 && (
+              <section className="space-y-1.5">
+                <h2 className="text-[11px] font-medium text-[#9CA3B0]">Contoh Hook</h2>
+                {brief.recommendedHooks.slice(0, 4).map((h, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => onUpdateProject({ hookText: h, showHookBanner: true })}
+                    className="block w-full rounded-md bg-[#181B21] px-2.5 py-2 text-left text-xs text-[#F4F5F7] hover:ring-1 hover:ring-[#FF5A1F]"
+                  >
+                    {h}
+                  </button>
+                ))}
+              </section>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                onSaveToQueue();
+                setSavedNotice(true);
+                setTimeout(() => setSavedNotice(false), 1800);
+              }}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#2A2F3A] bg-[#181B21] px-3 py-2 text-xs font-semibold text-[#F4F5F7] hover:border-[#FF5A1F]"
+            >
+              <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              {savedNotice ? 'Tersimpan ke Antrean' : 'Simpan ke Antrean'}
+            </button>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+});

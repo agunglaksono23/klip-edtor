@@ -1,0 +1,880 @@
+import type {
+  AspectRatio,
+  AssetCategory,
+  CampaignBrief,
+  ComplianceCheck,
+  MediaAsset,
+  RequiredAssetSlot,
+  SequenceProject,
+  SubtitleSegment,
+  TimelineClip,
+} from '../types/clip';
+
+export const ASSET_CATEGORY_LABELS: Record<AssetCategory, string> = {
+  trailer: 'Utama / Klip',
+  hook: 'Hook / Intro',
+  reaksi: 'Reaksi / UGC',
+  bloopers: 'B-Roll / BTS',
+  bumper: 'Ending / Bumper',
+  music: 'Musik / BGM',
+  other: 'Lainnya',
+};
+
+export function inferAssetCategory(fileName: string, kind: 'video' | 'audio'): AssetCategory {
+  if (kind === 'audio') return 'music';
+  const lower = fileName.toLowerCase();
+  if (lower.includes('bumper') || lower.includes('ending') || lower.includes('outro') || lower.includes('matcha') || lower.includes('tayang')) {
+    return 'bumper';
+  }
+  if (lower.includes('reaksi') || lower.includes('reaction') || lower.includes('testi') || lower.includes('review') || lower.includes('ugc')) {
+    return 'reaksi';
+  }
+  if (lower.includes('blooper') || lower.includes('bts') || lower.includes('behind') || lower.includes('broll') || lower.includes('b-roll')) {
+    return 'bloopers';
+  }
+  if (lower.includes('hook') || lower.includes('podcast') || lower.includes('intro')) {
+    return 'hook';
+  }
+  if (lower.includes('trailer') || lower.includes('teaser') || lower.includes('scene') || lower.includes('film') || lower.includes('demo') || lower.includes('game')) {
+    return 'trailer';
+  }
+  if (lower.includes('lagu') || lower.includes('song') || lower.includes('ost') || lower.includes('bgm') || lower.includes('mingse') || lower.includes('nuca')) {
+    return 'music';
+  }
+  return 'trailer';
+}
+
+export function formatTime(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const totalTenths = Math.round(safe * 10);
+  const mins = Math.floor(totalTenths / 600);
+  const secs = Math.floor((totalTenths % 600) / 10);
+  const tenths = totalTenths % 10;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+}
+
+export function formatTimeShort(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatSrtTime(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const ms = Math.round((safe - Math.floor(safe)) * 1000);
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(Math.min(999, ms)).padStart(3, '0')}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function getClipEffectiveDuration(clip: Pick<TimelineClip, 'startTime' | 'endTime' | 'speed'>): number {
+  const raw = Math.max(0, clip.endTime - clip.startTime);
+  const speed = clip.speed > 0 ? clip.speed : 1;
+  return raw / speed;
+}
+
+export function getSequenceDuration(clips: TimelineClip[]): number {
+  let total = 0;
+  for (let i = 0; i < clips.length; i++) {
+    total += getClipEffectiveDuration(clips[i]);
+  }
+  return total;
+}
+
+export interface ClipTimelineSlot {
+  clip: TimelineClip;
+  seqStart: number;
+  seqEnd: number;
+  effectiveDuration: number;
+}
+
+export function buildSequenceSlots(clips: TimelineClip[]): ClipTimelineSlot[] {
+  let cursor = 0;
+  const result: ClipTimelineSlot[] = new Array(clips.length);
+  for (let i = 0; i < clips.length; i++) {
+    const clip = clips[i];
+    const dur = getClipEffectiveDuration(clip);
+    result[i] = {
+      clip,
+      seqStart: cursor,
+      seqEnd: cursor + dur,
+      effectiveDuration: dur,
+    };
+    cursor += dur;
+  }
+  return result;
+}
+
+export function resolveSlotFast(
+  slots: ClipTimelineSlot[],
+  seqTime: number
+): { slot: ClipTimelineSlot; sourceTime: number; index: number } | null {
+  if (slots.length === 0) return null;
+  const clamped = seqTime < 0 ? 0 : seqTime;
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    if (clamped < s.seqEnd || i === slots.length - 1) {
+      const localOffset = Math.max(0, Math.min(s.effectiveDuration, clamped - s.seqStart));
+      const sourceTime = Math.min(
+        s.clip.endTime,
+        s.clip.startTime + localOffset * (s.clip.speed || 1)
+      );
+      return { slot: s, sourceTime, index: i };
+    }
+  }
+  return null;
+}
+
+export function resolveClipAtSequenceTime(
+  clips: TimelineClip[],
+  seqTime: number
+): { slot: ClipTimelineSlot; sourceTime: number; index: number } | null {
+  return resolveSlotFast(buildSequenceSlots(clips), seqTime);
+}
+
+export function getHookDurationRatio(clips: TimelineClip[]): number {
+  const total = getSequenceDuration(clips);
+  if (total <= 0) return 0;
+  let hookDur = 0;
+  for (let i = 0; i < clips.length; i++) {
+    if (clips[i].category === 'hook') {
+      hookDur += getClipEffectiveDuration(clips[i]);
+    }
+  }
+  return (hookDur / total) * 100;
+}
+
+export function getActiveSubtitleAtTime(
+  segments: SubtitleSegment[],
+  currentTime: number
+): SubtitleSegment | null {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (currentTime >= seg.start && currentTime <= seg.end) {
+      return seg;
+    }
+  }
+  return null;
+}
+
+export function getActiveWordIndex(segment: SubtitleSegment, currentTime: number): number {
+  const words = segment.text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return -1;
+  const dur = Math.max(0.05, segment.end - segment.start);
+  const ratio = Math.max(0, Math.min(0.999, (currentTime - segment.start) / dur));
+  return Math.floor(ratio * words.length);
+}
+
+export function generateSrtContent(segments: SubtitleSegment[], totalDuration: number): string {
+  const filtered = segments
+    .filter((s) => s.text.trim().length > 0 && s.end > 0)
+    .sort((a, b) => a.start - b.start);
+
+  return filtered
+    .map((seg, idx) => {
+      const startRel = Math.max(0, seg.start);
+      const endRel = Math.max(startRel + 0.3, Math.min(Math.max(totalDuration, seg.end), seg.end));
+      return `${idx + 1}\n${formatSrtTime(startRel)} --> ${formatSrtTime(endRel)}\n${seg.text.trim()}`;
+    })
+    .join('\n\n');
+}
+
+export function normalizeHashtag(tag: string): string {
+  const clean = tag.trim().replace(/^#+/, '').replace(/\s+/g, '');
+  return clean ? `#${clean}` : '';
+}
+
+export function composeFullCaption(caption: string, hashtags: string[]): string {
+  const cleanBody = caption.trim();
+  const normalized = Array.from(
+    new Set(hashtags.map((t) => normalizeHashtag(t)).filter(Boolean))
+  );
+  const missingTags = normalized.filter(
+    (tag) => !cleanBody.toLowerCase().includes(tag.toLowerCase())
+  );
+  if (missingTags.length === 0) return cleanBody;
+  return `${cleanBody}${cleanBody ? '\n\n' : ''}${missingTags.join(' ')}`;
+}
+
+export function validateProjectAgainstBrief(
+  project: SequenceProject,
+  brief: CampaignBrief
+): { checks: ComplianceCheck[]; passedCount: number; totalCount: number; ready: boolean } {
+  const totalDur = getSequenceDuration(project.clips);
+  const hookPct = getHookDurationRatio(project.clips);
+  const hasReaksi = project.clips.some((c) => c.category === 'reaksi');
+  const hasMixing =
+    project.clips.some((c) => c.category === 'bloopers' || c.category === 'trailer') ||
+    Boolean(project.bgmAssetId);
+  const lastClip = project.clips[project.clips.length - 1];
+  const hasBumperLast = Boolean(lastClip && lastClip.category === 'bumper');
+  const hasAnyBumper = project.clips.some((c) => c.category === 'bumper');
+
+  const fullCaption = composeFullCaption(project.caption, project.hashtags).toLowerCase();
+  const combinedText = [
+    fullCaption,
+    project.hookText.toLowerCase(),
+    project.persistentLabel.toLowerCase(),
+    project.ctaBannerText.toLowerCase(),
+    ...project.subtitles.map((s) => s.text.toLowerCase()),
+  ].join(' ');
+
+  const missingHashtags = brief.requiredHashtags
+    .map((h) => normalizeHashtag(h))
+    .filter((h) => h && !fullCaption.includes(h.toLowerCase()));
+
+  const bannedFound = brief.bannedWords
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && combinedText.includes(w.toLowerCase()));
+
+  const ctaTarget = brief.requiredCta.trim().toLowerCase();
+  const ctaTokens = ctaTarget
+    .split(/\s+/)
+    .filter((t) => t.length > 3);
+  const ctaPassed =
+    !ctaTarget ||
+    fullCaption.includes(ctaTarget) ||
+    (ctaTokens.length > 0 &&
+      ctaTokens.filter((t) => fullCaption.includes(t)).length >=
+        Math.max(2, Math.ceil(ctaTokens.length * 0.6)));
+
+  const durationPassed =
+    totalDur >= brief.minDuration - 0.5 && totalDur <= brief.maxDuration + 0.5;
+
+  const hookRatioPassed = brief.maxHookPercent <= 0 || hookPct <= brief.maxHookPercent + 0.5;
+
+  const checks: ComplianceCheck[] = [
+    {
+      id: 'ratio',
+      label: `Rasio ${brief.aspectRatio}`,
+      passed: project.aspectRatio === brief.aspectRatio,
+      detail:
+        project.aspectRatio === brief.aspectRatio
+          ? `Sesuai format ${brief.aspectRatio}`
+          : `Saat ini ${project.aspectRatio}, target ${brief.aspectRatio}`,
+      severity: 'wajib',
+    },
+    {
+      id: 'duration',
+      label: `Durasi ${brief.minDuration}–${brief.maxDuration} dtk`,
+      passed: durationPassed,
+      detail:
+        project.clips.length === 0
+          ? 'Belum ada klip di timeline'
+          : durationPassed
+            ? `Total durasi ${totalDur.toFixed(1)} dtk`
+            : `Total ${totalDur.toFixed(1)} dtk (target ${brief.minDuration}–${brief.maxDuration} dtk)`,
+      severity: 'wajib',
+    },
+  ];
+
+  if (brief.requireReactionFootage) {
+    checks.push({
+      id: 'reaksi',
+      label: 'Footage Reaksi / Testimoni',
+      passed: hasReaksi,
+      detail: hasReaksi
+        ? 'Klip reaksi sudah masuk timeline'
+        : 'Upload & masukkan minimal 1 klip berkategori Reaksi / UGC',
+      severity: 'wajib',
+    });
+  }
+
+  if (brief.requireMixingAsset) {
+    checks.push({
+      id: 'mixing',
+      label: 'Mix Klip Utama / B-Roll / Lagu',
+      passed: hasMixing,
+      detail: hasMixing
+        ? 'Sudah digabung dengan materi pendukung'
+        : 'Tambahkan klip utama, B-Roll, atau track Musik/BGM',
+      severity: 'wajib',
+    });
+  }
+
+  if (brief.maxHookPercent > 0) {
+    checks.push({
+      id: 'hook-ratio',
+      label: `Hook luar maks ${brief.maxHookPercent}%`,
+      passed: hookRatioPassed,
+      detail:
+        totalDur <= 0
+          ? 'Tambahkan klip untuk menghitung porsi hook'
+          : hookRatioPassed
+            ? `Porsi hook ${hookPct.toFixed(0)}% dari total durasi`
+            : `Hook terlalu panjang: ${hookPct.toFixed(0)}% (maks ${brief.maxHookPercent}%)`,
+      severity: 'wajib',
+    });
+  }
+
+  if (brief.requireBumperEnding) {
+    checks.push({
+      id: 'bumper',
+      label: 'Ending / Bumper di akhir',
+      passed: hasBumperLast,
+      detail: hasBumperLast
+        ? `Terpasang paling akhir (${lastClip.title})`
+        : hasAnyBumper
+          ? 'Ending sudah ada, pindahkan ke urutan paling akhir'
+          : `Wajib tambahkan ${brief.bumperLabel || 'Ending / Bumper'} di akhir video`,
+      severity: 'wajib',
+    });
+  }
+
+  // Show hashtag check whenever brief defines required hashtags
+  if (brief.requiredHashtags.length > 0) {
+    checks.push({
+      id: 'hashtags',
+      label: 'Hashtag wajib di caption',
+      passed: missingHashtags.length === 0,
+      detail:
+        missingHashtags.length === 0
+          ? 'Semua hashtag wajib tercantum'
+          : `Kurang: ${missingHashtags.join(' ')}`,
+      severity: 'wajib',
+    });
+  }
+
+  // Show CTA check whenever brief defines required CTA
+  if (ctaTarget) {
+    checks.push({
+      id: 'cta',
+      label: 'CTA campaign',
+      passed: ctaPassed,
+      detail: ctaPassed
+        ? 'Ajakan utama sudah ada di caption'
+        : `Cantumkan: "${brief.requiredCta}"`,
+      severity: 'wajib',
+    });
+  }
+
+  // Show banned-word check whenever brief defines banned words
+  if (brief.bannedWords.length > 0) {
+    checks.push({
+      id: 'banned',
+      label: 'Bebas kata/tag terlarang',
+      passed: bannedFound.length === 0,
+      detail:
+        bannedFound.length === 0
+          ? 'Aman dari kata terlarang'
+          : `Ditemukan: ${bannedFound.join(', ')}`,
+      severity: 'wajib',
+    });
+  }
+
+  // Universal quality check when in free mode with no brand restrictions
+  if (brief.mode === 'universal' && brief.requiredHashtags.length === 0 && !ctaTarget) {
+    checks.push({
+      id: 'hook-ready',
+      label: 'Hook pembuka 3 detik',
+      passed: project.hookText.trim().length >= 5,
+      detail:
+        project.hookText.trim().length >= 5
+          ? 'Hook awal sudah siap'
+          : 'Opsional: isi teks hook singkat di tab Edit atau AI Cepat',
+      severity: 'opsional',
+    });
+  }
+
+  const passedCount = checks.filter((c) => c.passed).length;
+  return {
+    checks,
+    passedCount,
+    totalCount: checks.length,
+    ready: passedCount === checks.length,
+  };
+}
+
+export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
+  const result: Partial<CampaignBrief> = {};
+  const text = rawText.trim();
+  if (!text) return result;
+
+  // Hashtags
+  const tags = Array.from(new Set(text.match(/#[a-zA-Z0-9_]+/g) ?? []));
+  if (tags.length > 0) result.requiredHashtags = tags;
+
+  // Aspect ratio
+  const ratioMatch = text.match(/\b(9:16|4:5|1:1|16:9)\b/);
+  if (ratioMatch) {
+    result.aspectRatio = ratioMatch[1] as AspectRatio;
+  }
+
+  // Duration range (supports "10 – 120 detik", "20-55 dtk", "15 s/d 45 sec")
+  const rangeMatch = text.match(
+    /(\d{1,3})\s*(?:-|–|—|s\/d|sampai|to)\s*(\d{1,3})\s*(?:detik|dtk|sec|s)\b/i
+  );
+  if (rangeMatch) {
+    const a = Number(rangeMatch[1]);
+    const b = Number(rangeMatch[2]);
+    if (a > 0 && b > a) {
+      result.minDuration = a;
+      result.maxDuration = b;
+    }
+  }
+
+  // Max hook percentage ("maximal 40%")
+  const hookPctMatch = text.match(/hook[^\n%]{0,45}?\b(\d{1,2})\s*%/i);
+  if (hookPctMatch) {
+    const pct = Number(hookPctMatch[1]);
+    if (pct >= 5 && pct <= 90) result.maxHookPercent = pct;
+  }
+
+  // Required bumper & reaction detection (generic across campaigns)
+  if (/bumper\s*ending|ending\s*wajib|outro\s*wajib/i.test(text)) {
+    result.requireBumperEnding = true;
+    const bumperLine = text.match(/bumper\s*ending[^\n.]*/i);
+    if (bumperLine) {
+      result.bumperLabel = bumperLine[0].trim().slice(0, 80);
+    }
+  }
+  if (/reaksi\s*(?:dan|&)\s*testimoni|wajib[^\n]*reaksi|footage\s+reaksi|testimoni\s+penonton|review\s+wajib/i.test(text)) {
+    result.requireReactionFootage = true;
+  }
+  if (/bloopers|trailer|lagu|bts|b-roll|broll/i.test(text)) {
+    result.requireMixingAsset = true;
+  }
+
+  // Synthesize explicit materialSlots checklist from ANY pasted brief
+  const slots: RequiredAssetSlot[] = [];
+  if (result.requireReactionFootage) {
+    slots.push({ category: 'reaksi', label: 'Reaksi / Testimoni', required: true });
+  }
+  if (result.requireBumperEnding) {
+    slots.push({
+      category: 'bumper',
+      label: 'Bumper Ending Wajib',
+      required: true,
+    });
+  }
+  if (/trailer|teaser|materi\s*lengkap|cuplikan\s*utama|demo\s*produk|gameplay/i.test(text)) {
+    slots.push({
+      category: 'trailer',
+      label: 'Materi Utama / Trailer',
+      required: !result.requireReactionFootage,
+    });
+  } else if (result.requireMixingAsset && !slots.some((s) => s.category === 'trailer')) {
+    slots.push({
+      category: 'trailer',
+      label: 'Klip Utama / Pendukung',
+      required: false,
+    });
+  }
+  if (/bloopers|bts|behind\s*the\s*scenes|b-?roll/i.test(text)) {
+    slots.push({ category: 'bloopers', label: 'Bloopers / B-Roll', required: false });
+  }
+  if (/lagu|musik|ost|bgm|sound/i.test(text)) {
+    slots.push({ category: 'music', label: 'Musik / Lagu Resmi', required: false });
+  }
+  if (/hook\s*podcast|hook\s*di\s*luar|intro/i.test(text)) {
+    slots.push({ category: 'hook', label: 'Hook / Intro Luar', required: false });
+  }
+  if (slots.length > 0) {
+    result.materialSlots = slots;
+  }
+
+  // Infer campaign mode when clearly detectable
+  if (/gameplay|gaming|clutch|live\s*stream/i.test(text)) {
+    result.mode = 'gaming';
+  } else if (/affiliate|keranjang|checkout|shopee|tiktok\s*shop/i.test(text)) {
+    result.mode = 'affiliate';
+  } else if (/bioskop|trailer|pemeran|film|bumper\s*ending/i.test(text)) {
+    result.mode = 'film';
+  } else if (/podcast|narasumber|wawancara/i.test(text)) {
+    result.mode = 'podcast';
+  } else if (result.requireReactionFootage) {
+    result.mode = 'reaksi';
+  }
+
+  // Allowed platforms
+  const platforms: string[] = [];
+  if (/tiktok/i.test(text)) platforms.push('TikTok');
+  if (/instagram|reels/i.test(text)) platforms.push('Instagram');
+  if (/youtube|shorts/i.test(text)) platforms.push('YouTube Shorts');
+  if (platforms.length > 0) result.allowedPlatforms = platforms;
+
+  // CTA extraction (quoted phrase preferred)
+  const ctaQuoted = text.match(/CTA[^\n:]*:\s*[“"]([^”"]+)[”"]/i);
+  if (ctaQuoted) {
+    result.requiredCta = ctaQuoted[1].trim();
+  } else {
+    const ctaPlain = text.match(/(?:cta|ajakan)\s*[:\-]\s*([^\n.]+)/i);
+    if (ctaPlain) result.requiredCta = ctaPlain[1].trim();
+  }
+
+  // Optional screen label extraction
+  const labelMatch = text.match(/tampilkan\s+teks\s*[“"]([^”"]+)[”"]/i);
+  if (labelMatch) {
+    result.optionalScreenLabel = labelMatch[1].trim();
+  }
+
+  // Generic banned words extraction (tag/mention + common policy keywords)
+  const bannedFound: string[] = [];
+  const dilarangLines = text.match(/dilarang[^:\n]*[:!]?\s*[^\n]+/gi) ?? [];
+  for (const line of dilarangLines) {
+    const lower = line.toLowerCase();
+    for (const m of lower.matchAll(/(?:tag|mention|akun)\s+(?:akun\s+)?@?([a-z0-9_]{3,})/gi)) {
+      const token = m[1].toLowerCase();
+      if (!['akun', 'atau', 'dan', 'baik', 'yang', 'dari', 'pemeran', 'official', 'brand'].includes(token)) {
+        bannedFound.push(token, `@${token}`, `#${token}`);
+      }
+    }
+    if (lower.includes('remake')) bannedFound.push('remake');
+    if (lower.includes('hoaks') || lower.includes('hoax')) bannedFound.push('hoaks');
+    if (lower.includes('sara')) bannedFound.push('sara');
+    if (lower.includes('politik')) bannedFound.push('politik');
+    if (lower.includes('bot')) bannedFound.push('bot');
+    if (lower.includes('judi') || lower.includes('slot')) bannedFound.push('judi', 'slot');
+  }
+  if (bannedFound.length > 0) {
+    result.bannedWords = Array.from(new Set(bannedFound));
+  }
+
+  // Extract recommended hooks section if present
+  const hooksBlock = text.match(/Rekomendasi Hook[^\n]*\n([\s\S]*?)(?:\n\n|\nPemeran|\nMateri|$)/i);
+  if (hooksBlock) {
+    const hooks = hooksBlock[1]
+      .split('\n')
+      .map((l) => l.replace(/^[-•*]\s*/, '').trim())
+      .filter((l) => l.length >= 12);
+    if (hooks.length > 0) result.recommendedHooks = hooks;
+  }
+
+  // Infer short title from first meaningful line
+  const firstLine = text.split('\n').map((l) => l.trim()).find((l) => l.length >= 5 && l.length <= 70);
+  if (firstLine && !/^(wajib|dilarang|durasi)/i.test(firstLine)) {
+    result.title = firstLine.replace(/[:\-]+$/, '').trim();
+  }
+
+  return result;
+}
+
+export interface MaterialSlotStatus extends RequiredAssetSlot {
+  count: number;
+  ready: boolean;
+  matchedAssets: MediaAsset[];
+}
+
+export interface MaterialReadinessResult {
+  slots: MaterialSlotStatus[];
+  missingRequired: MaterialSlotStatus[];
+  missingOptional: MaterialSlotStatus[];
+  missingMixing: boolean;
+  hasAnyVideo: boolean;
+  canAutoEdit: boolean;
+  readyRequiredCount: number;
+  totalRequiredCount: number;
+  warningMessage: string | null;
+}
+
+export function analyzeMaterialReadiness(
+  brief: CampaignBrief,
+  assets: MediaAsset[]
+): MaterialReadinessResult {
+  const effectiveSlots: RequiredAssetSlot[] = [...brief.materialSlots];
+
+  // Ensure boolean brief flags always appear in checklist even for older saved briefs
+  if (brief.requireReactionFootage && !effectiveSlots.some((s) => s.category === 'reaksi')) {
+    effectiveSlots.unshift({ category: 'reaksi', label: 'Reaksi & Testimoni', required: true });
+  } else if (brief.requireReactionFootage) {
+    const idx = effectiveSlots.findIndex((s) => s.category === 'reaksi');
+    if (idx >= 0) effectiveSlots[idx] = { ...effectiveSlots[idx], required: true };
+  }
+
+  if (brief.requireBumperEnding && !effectiveSlots.some((s) => s.category === 'bumper')) {
+    effectiveSlots.push({
+      category: 'bumper',
+      label: brief.bumperLabel || 'Bumper Ending Wajib',
+      required: true,
+    });
+  } else if (brief.requireBumperEnding) {
+    const idx = effectiveSlots.findIndex((s) => s.category === 'bumper');
+    if (idx >= 0) effectiveSlots[idx] = { ...effectiveSlots[idx], required: true };
+  }
+
+  const videoAssets = assets.filter((a) => a.kind === 'video');
+  const hasAnyVideo = videoAssets.length > 0;
+
+  // If brief has NO slots at all (Mode Bebas), just require at least 1 video
+  if (effectiveSlots.length === 0) {
+    return {
+      slots: [
+        {
+          category: 'trailer',
+          label: 'Video utama (bebas)',
+          required: true,
+          count: videoAssets.length,
+          ready: hasAnyVideo,
+          matchedAssets: videoAssets,
+        },
+      ],
+      missingRequired: hasAnyVideo
+        ? []
+        : [
+            {
+              category: 'trailer',
+              label: 'Video utama (bebas)',
+              required: true,
+              count: 0,
+              ready: false,
+              matchedAssets: [],
+            },
+          ],
+      missingOptional: [],
+      missingMixing: false,
+      hasAnyVideo,
+      canAutoEdit: hasAnyVideo,
+      readyRequiredCount: hasAnyVideo ? 1 : 0,
+      totalRequiredCount: 1,
+      warningMessage: hasAnyVideo ? null : 'Upload minimal 1 video untuk mulai edit otomatis.',
+    };
+  }
+
+  const slots: MaterialSlotStatus[] = effectiveSlots.map((slot) => {
+    const matchedAssets = assets.filter((a) => {
+      if (slot.category === 'music') return a.kind === 'audio' || a.category === 'music';
+      return a.kind === 'video' && a.category === slot.category;
+    });
+    return {
+      ...slot,
+      count: matchedAssets.length,
+      ready: matchedAssets.length > 0,
+      matchedAssets,
+    };
+  });
+
+  const missingRequired = slots.filter((s) => s.required && !s.ready);
+  const missingOptional = slots.filter((s) => !s.required && !s.ready);
+  const hasMixing = assets.some(
+    (a) =>
+      a.category === 'trailer' ||
+      a.category === 'bloopers' ||
+      a.category === 'music' ||
+      a.kind === 'audio'
+  );
+  const missingMixing = brief.requireMixingAsset && !hasMixing;
+
+  const readyRequiredCount = slots.filter((s) => s.required && s.ready).length;
+  const totalRequiredCount = slots.filter((s) => s.required).length;
+  const canAutoEdit = hasAnyVideo && missingRequired.length === 0 && !missingMixing;
+
+  let warningMessage: string | null = null;
+  if (!canAutoEdit) {
+    const labels = missingRequired.map((m) => m.label);
+    if (missingMixing) labels.push('Materi mix (Trailer / B-Roll / Lagu)');
+    if (!hasAnyVideo && labels.length === 0) labels.push('Video utama');
+    warningMessage = `Bahan belum lengkap: ${labels.join(', ')}. Lengkapi dulu sebelum Edit Otomatis.`;
+  }
+
+  return {
+    slots,
+    missingRequired,
+    missingOptional,
+    missingMixing,
+    hasAnyVideo,
+    canAutoEdit,
+    readyRequiredCount,
+    totalRequiredCount,
+    warningMessage,
+  };
+}
+
+export interface AutoBuildOutput {
+  clips: TimelineClip[];
+  bgmAssetId: string | null;
+  aspectRatio: AspectRatio;
+  captionStyle: CampaignBrief['defaultCaptionStyle'];
+  persistentLabel: string;
+  showPersistentLabel: boolean;
+  ctaBannerText: string;
+  showCtaEndCard: boolean;
+  hashtags: string[];
+  caption: string;
+  hookText: string;
+  showHookBanner: boolean;
+  suppressOverlaysOnBumper: boolean;
+  trimmedForMaxDuration: boolean;
+}
+
+export function autoBuildSequenceFromBrief(
+  brief: CampaignBrief,
+  assets: MediaAsset[],
+  existingProject?: Pick<SequenceProject, 'hookText' | 'caption' | 'hashtags'>
+): AutoBuildOutput {
+  const videos = assets.filter((a) => a.kind === 'video');
+  const musicAsset =
+    assets.find((a) => a.kind === 'audio') ??
+    assets.find((a) => a.category === 'music') ??
+    null;
+
+  // Deterministic brief-compliant ordering:
+  // 1) Hook (capped <= maxHookPercent), 2) Reaksi/Testimoni, 3) Trailer/Utama & Bloopers/B-Roll, 4) Lainnya, 5) Bumper Ending strictly LAST
+  const orderWeight: Record<AssetCategory, number> = {
+    hook: 1,
+    reaksi: 2,
+    trailer: 3,
+    bloopers: 4,
+    other: 5,
+    music: 6,
+    bumper: 99,
+  };
+
+  const sorted = [...videos].sort((a, b) => orderWeight[a.category] - orderWeight[b.category]);
+
+  const toClip = (a: MediaAsset, maxLen?: number): TimelineClip => {
+    const safeDur = Math.max(0.5, a.duration);
+    const endTime = maxLen ? Number(Math.min(safeDur, Math.max(1, maxLen)).toFixed(1)) : Number(safeDur.toFixed(1));
+    return {
+      id: `tclip-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      assetId: a.id,
+      title: a.name.replace(/\.[^/.]+$/, '').slice(0, 42),
+      category: a.category,
+      startTime: 0,
+      endTime,
+      fitMode: a.width && a.height && a.width > a.height ? 'fit-blur' : 'fill',
+      focusX: 0.5,
+      focusY: 0.4,
+      zoom: 1,
+      speed: 1,
+      volume: 1,
+    };
+  };
+
+  let clips = sorted.map((a) => toClip(a));
+
+  // Cap hook duration ratio if brief defines maxHookPercent (e.g. <= 40%)
+  if (brief.maxHookPercent > 0) {
+    const nonHookDur = clips
+      .filter((c) => c.category !== 'hook')
+      .reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
+    if (nonHookDur > 0) {
+      const targetRatio = Math.min(0.85, Math.max(0.05, brief.maxHookPercent / 100 - 0.04));
+      const maxTotalHook = (targetRatio * nonHookDur) / (1 - targetRatio);
+      const hookClips = clips.filter((c) => c.category === 'hook');
+      const totalHookDur = hookClips.reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
+      if (totalHookDur > maxTotalHook && hookClips.length > 0) {
+        const scale = maxTotalHook / totalHookDur;
+        clips = clips.map((c) =>
+          c.category === 'hook'
+            ? { ...c, endTime: Number(Math.max(1, (c.endTime - c.startTime) * scale).toFixed(1)) }
+            : c
+        );
+      }
+    }
+  }
+
+  // Trim excess non-bumper duration cleanly so total stays within brief.maxDuration
+  let trimmedForMaxDuration = false;
+  const totalDur = getSequenceDuration(clips);
+  if (brief.maxDuration > 0 && totalDur > brief.maxDuration) {
+    trimmedForMaxDuration = true;
+    const bumperDur = clips
+      .filter((c) => c.category === 'bumper')
+      .reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
+    const availableForBody = Math.max(3, brief.maxDuration - bumperDur - 0.5);
+    const bodyDur = Math.max(0.5, totalDur - bumperDur);
+    const bodyScale = Math.min(1, availableForBody / bodyDur);
+    clips = clips.map((c) => {
+      if (c.category === 'bumper') return c;
+      const newLen = Math.max(1, (c.endTime - c.startTime) * bodyScale);
+      return { ...c, endTime: Number(Math.min(c.endTime, c.startTime + newLen).toFixed(1)) };
+    });
+  }
+
+  const chosenHook = existingProject?.hookText?.trim() || brief.recommendedHooks[0] || '';
+  const mergedTags = Array.from(
+    new Set([...(existingProject?.hashtags ?? []), ...brief.requiredHashtags])
+  );
+  const baseCaption = existingProject?.caption?.trim() || brief.requiredCta || '';
+
+  return {
+    clips,
+    bgmAssetId: musicAsset ? musicAsset.id : null,
+    aspectRatio: brief.aspectRatio,
+    captionStyle: brief.defaultCaptionStyle,
+    persistentLabel: brief.optionalScreenLabel,
+    showPersistentLabel: Boolean(brief.optionalScreenLabel),
+    ctaBannerText: brief.requiredCta,
+    showCtaEndCard: Boolean(brief.requiredCta) && !clips.some((c) => c.category === 'bumper'),
+    hashtags: mergedTags,
+    caption: baseCaption,
+    hookText: chosenHook,
+    showHookBanner: Boolean(chosenHook),
+    suppressOverlaysOnBumper: true,
+    trimmedForMaxDuration,
+  };
+}
+
+export interface CpmCalcResult {
+  eligibleViews: number;
+  rawEarnings: number;
+  cappedEarnings: number;
+  reachedFloor: boolean;
+  hitCap: boolean;
+}
+
+export function calculateCpmEarnings(
+  views: number,
+  cpmRate: number,
+  minViewsFloor: number,
+  maxCapPerClip: number
+): CpmCalcResult {
+  const safeViews = Math.max(0, views);
+  const safeRate = Math.max(0, cpmRate);
+  const safeFloor = Math.max(0, minViewsFloor);
+  const safeCap = Math.max(0, maxCapPerClip);
+
+  if (safeViews < safeFloor) {
+    return {
+      eligibleViews: 0,
+      rawEarnings: 0,
+      cappedEarnings: 0,
+      reachedFloor: false,
+      hitCap: false,
+    };
+  }
+
+  const rawEarnings = (safeViews / 1000) * safeRate;
+  const hitCap = safeCap > 0 && rawEarnings > safeCap;
+  const cappedEarnings = hitCap ? safeCap : rawEarnings;
+
+  return {
+    eligibleViews: safeViews,
+    rawEarnings,
+    cappedEarnings,
+    reachedFloor: true,
+    hitCap,
+  };
+}
+
+export function getCanvasDimensions(
+  ratio: AspectRatio,
+  baseHeight = 960
+): { width: number; height: number } {
+  switch (ratio) {
+    case '9:16':
+      return { width: Math.round((baseHeight * 9) / 16), height: baseHeight };
+    case '4:5':
+      return { width: Math.round((baseHeight * 4) / 5), height: baseHeight };
+    case '1:1':
+      return { width: Math.round(baseHeight * 0.78), height: Math.round(baseHeight * 0.78) };
+    case '16:9':
+      return { width: baseHeight, height: Math.round((baseHeight * 9) / 16) };
+  }
+}
+
+export function formatCurrencyIdr(amount: number): string {
+  return `Rp${Math.round(amount).toLocaleString('id-ID')}`;
+}
+
+export function formatCurrencyUsd(amount: number): string {
+  return `$${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}

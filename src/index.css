@@ -1,0 +1,115 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --bg-void: #0B0C0E;
+  --bg-dock: #111317;
+  --bg-elevated: #181B21;
+  --bg-hover: #1F232B;
+  --border-hairline: #232730;
+  --border-strong: #323744;
+  --text-primary: #F4F5F7;
+  --text-secondary: #9CA3B0;
+  --text-muted: #6E7685;
+  --accent: #FF5A1F;
+  --accent-hover: #FF7340;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  font-family: var(--font-sans);
+  background-color: var(--bg-void);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Pure lightweight CSS waveform strip (zero canvas/image overhead) */
+.bgm-waveform-strip {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(255, 90, 31, 0.5) 0px,
+    rgba(255, 90, 31, 0.5) 2px,
+    transparent 2px,
+    transparent 6px
+  );
+}
+
+/* Clean dark studio scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #282C36;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3B4150;
+}
+
+/* Razor-sharp range slider */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #262A34;
+  height: 3px;
+  border-radius: 9999px;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #F4F5F7;
+  border: 2px solid #0B0C0E;
+  cursor: pointer;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+  background: #FF5A1F;
+  transform: scale(1.15);
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #F4F5F7;
+  border: 2px solid #0B0C0E;
+  cursor: pointer;
+}
+
+/* Smooth GPU-composited hardware layer hint for active video */
+.video-hw-layer {
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
