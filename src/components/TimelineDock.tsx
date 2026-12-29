@@ -82,6 +82,16 @@ export const TimelineDock = memo(function TimelineDock({
 }: TimelineDockProps) {
   const lanesRef = useRef<HTMLDivElement | null>(null);
   const scrubbingRef = useRef(false);
+  const trimDragRef = useRef<{
+    clipId: string;
+    edge: 'left' | 'right';
+    startX: number;
+    origStart: number;
+    origEnd: number;
+    maxDur: number;
+    speed: number;
+    pxPerSec: number;
+  } | null>(null);
   const [, setIsScrubbing] = useState(false);
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
@@ -152,6 +162,58 @@ export const TimelineDock = memo(function TimelineDock({
     onScrubEnd(timeFromClientX(e.clientX));
   };
 
+  const handleTrimPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    clip: TimelineClip,
+    edge: 'left' | 'right'
+  ) => {
+    e.stopPropagation();
+    const asset = assetMap.get(clip.assetId);
+    if (!asset || !lanesRef.current || totalDuration <= 0) return;
+    onSelectClip(clip.id);
+    const rect = lanesRef.current.getBoundingClientRect();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    trimDragRef.current = {
+      clipId: clip.id,
+      edge,
+      startX: e.clientX,
+      origStart: clip.startTime,
+      origEnd: clip.endTime,
+      maxDur: asset.duration,
+      speed: clip.speed || 1,
+      pxPerSec: Math.max(1, rect.width / totalDuration),
+    };
+  };
+
+  const handleTrimPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = trimDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+    const deltaSeqSec = (e.clientX - drag.startX) / drag.pxPerSec;
+    const deltaSourceSec = deltaSeqSec * drag.speed;
+    if (drag.edge === 'left') {
+      const nextStart = Math.max(0, Math.min(drag.origEnd - 0.5, drag.origStart + deltaSourceSec));
+      onUpdateClip(drag.clipId, { startTime: Number(nextStart.toFixed(1)) });
+    } else {
+      const nextEnd = Math.max(
+        drag.origStart + 0.5,
+        Math.min(drag.maxDur, drag.origEnd + deltaSourceSec)
+      );
+      onUpdateClip(drag.clipId, { endTime: Number(nextEnd.toFixed(1)) });
+    }
+  };
+
+  const handleTrimPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!trimDragRef.current) return;
+    e.stopPropagation();
+    trimDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
   const pct = totalDuration > 0 ? Math.min(100, (seqTime / totalDuration) * 100) : 0;
   const hookBannerWidthPct =
     totalDuration > 0 && project.showHookBanner && project.hookText.trim()
@@ -167,8 +229,8 @@ export const TimelineDock = memo(function TimelineDock({
       aria-label="Timeline multi-track"
       className="flex shrink-0 flex-col border-t border-[#232730] bg-[#111317]"
     >
-      {/* Compact Single-Line Transport Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#232730] px-3 py-1.5 sm:px-4 xl:flex-nowrap">
+      {/* Compact Responsive Transport Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#232730] px-3 py-1.5 sm:px-4">
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -226,7 +288,7 @@ export const TimelineDock = memo(function TimelineDock({
         </div>
 
         {/* Selected Clip Quick Edit Controls */}
-        <div className="flex flex-wrap items-center gap-1.5 xl:flex-nowrap">
+        <div className="flex flex-wrap items-center gap-1.5">
           {selectedClip && selectedAsset ? (
             <>
               <button
@@ -456,16 +518,19 @@ export const TimelineDock = memo(function TimelineDock({
                 const st = CLIP_ACCENTS[slot.clip.category] ?? CLIP_ACCENTS.other;
                 const asset = assetMap.get(slot.clip.assetId);
                 return (
-                  <button
+                  <div
                     key={slot.clip.id}
-                    type="button"
                     data-clip-id={slot.clip.id}
                     style={{ width: `${Math.max(4, widthPct)}%` }}
-                    className={`relative flex h-full items-center gap-1.5 overflow-hidden border-r border-[#0B0C0E] px-1.5 text-left transition-colors ${st.bg} ${
-                      isSelected ? 'z-10 ring-2 ring-inset ring-[#F4F5F7]' : 'hover:brightness-110'
+                    className={`group relative flex h-full items-center gap-1.5 overflow-hidden border-r border-[#0B0C0E] text-left transition-colors ${st.bg} ${
+                      isSelected
+                        ? 'z-10 px-3.5 ring-2 ring-inset ring-[#F4F5F7]'
+                        : 'px-1.5 hover:brightness-110'
                     }`}
                   >
-                    <span className={`h-full w-[3px] shrink-0 -ml-1.5 ${st.bar}`} aria-hidden="true" />
+                    {!isSelected && (
+                      <span className={`-ml-1.5 h-full w-[3px] shrink-0 ${st.bar}`} aria-hidden="true" />
+                    )}
                     {asset?.thumbnailUrl && (
                       <img
                         src={asset.thumbnailUrl}
@@ -477,8 +542,15 @@ export const TimelineDock = memo(function TimelineDock({
                       />
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className={`truncate text-[10px] font-semibold leading-tight ${st.label}`}>
-                        {ASSET_CATEGORY_LABELS[slot.clip.category]}
+                      <div className="flex items-center gap-1">
+                        <span className={`truncate text-[10px] font-semibold leading-tight ${st.label}`}>
+                          {ASSET_CATEGORY_LABELS[slot.clip.category]}
+                        </span>
+                        {slot.clip.zoom > 1.01 && (
+                          <span className="shrink-0 rounded bg-[#FF5A1F]/25 px-1 font-mono text-[8.5px] font-semibold text-[#FFB094] tabular-nums">
+                            {slot.clip.zoom.toFixed(1)}×
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center justify-between gap-1 text-[10px] leading-tight text-[#9CA3B0]">
                         <span className="truncate">{slot.clip.title}</span>
@@ -487,7 +559,38 @@ export const TimelineDock = memo(function TimelineDock({
                         </span>
                       </div>
                     </div>
-                  </button>
+
+                    {isSelected && (
+                      <>
+                        <div
+                          role="slider"
+                          aria-label="Geser batas awal klip"
+                          aria-valuenow={Number(slot.clip.startTime.toFixed(1))}
+                          title="Tarik untuk pangkas awal (In)"
+                          onPointerDown={(e) => handleTrimPointerDown(e, slot.clip, 'left')}
+                          onPointerMove={handleTrimPointerMove}
+                          onPointerUp={handleTrimPointerUp}
+                          onPointerCancel={handleTrimPointerUp}
+                          className="absolute inset-y-0 left-0 z-20 flex w-2.5 cursor-col-resize items-center justify-center bg-[#F4F5F7]/90 hover:bg-[#FF5A1F]"
+                        >
+                          <span className="h-4 w-[1.5px] rounded-full bg-[#0B0C0E]" />
+                        </div>
+                        <div
+                          role="slider"
+                          aria-label="Geser batas akhir klip"
+                          aria-valuenow={Number(slot.clip.endTime.toFixed(1))}
+                          title="Tarik untuk pangkas akhir (Out)"
+                          onPointerDown={(e) => handleTrimPointerDown(e, slot.clip, 'right')}
+                          onPointerMove={handleTrimPointerMove}
+                          onPointerUp={handleTrimPointerUp}
+                          onPointerCancel={handleTrimPointerUp}
+                          className="absolute inset-y-0 right-0 z-20 flex w-2.5 cursor-col-resize items-center justify-center bg-[#F4F5F7]/90 hover:bg-[#FF5A1F]"
+                        >
+                          <span className="h-4 w-[1.5px] rounded-full bg-[#0B0C0E]" />
+                        </div>
+                      </>
+                    )}
+                  </div>
                 );
               })
             )}

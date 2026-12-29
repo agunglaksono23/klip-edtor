@@ -3,12 +3,20 @@ import type {
   AssetCategory,
   CampaignBrief,
   ComplianceCheck,
+  HookStyle,
   MediaAsset,
+  OverlayFontId,
   RequiredAssetSlot,
   SequenceProject,
   SubtitleSegment,
+  SubtitleSize,
   TimelineClip,
 } from '../types/clip';
+import {
+  enforceBriefCaption,
+  getDefaultFontsForMode,
+  scrubBannedWords,
+} from './overlayStyles';
 
 export const ASSET_CATEGORY_LABELS: Record<AssetCategory, string> = {
   trailer: 'Utama / Klip',
@@ -692,6 +700,12 @@ export interface AutoBuildOutput {
   bgmAssetId: string | null;
   aspectRatio: AspectRatio;
   captionStyle: CampaignBrief['defaultCaptionStyle'];
+  hookFont: OverlayFontId;
+  hookStyle: HookStyle;
+  subtitleFont: OverlayFontId;
+  subtitleSize: SubtitleSize;
+  subtitleUppercase: boolean;
+  subtitlePositionY: number;
   persistentLabel: string;
   showPersistentLabel: boolean;
   ctaBannerText: string;
@@ -750,21 +764,26 @@ export function autoBuildSequenceFromBrief(
 
   let clips = sorted.map((a) => toClip(a));
 
-  // Cap hook duration ratio if brief defines maxHookPercent (e.g. <= 40%)
+  // Cap hook duration ratio strictly if brief defines maxHookPercent (e.g. <= 40%)
   if (brief.maxHookPercent > 0) {
     const nonHookDur = clips
       .filter((c) => c.category !== 'hook')
-      .reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
+      .reduce((acc, c) => acc + Math.max(0.1, c.endTime - c.startTime), 0);
     if (nonHookDur > 0) {
-      const targetRatio = Math.min(0.85, Math.max(0.05, brief.maxHookPercent / 100 - 0.04));
+      const targetRatio = Math.min(0.85, Math.max(0.05, brief.maxHookPercent / 100 - 0.03));
       const maxTotalHook = (targetRatio * nonHookDur) / (1 - targetRatio);
       const hookClips = clips.filter((c) => c.category === 'hook');
-      const totalHookDur = hookClips.reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
+      const totalHookDur = hookClips.reduce((acc, c) => acc + Math.max(0.1, c.endTime - c.startTime), 0);
       if (totalHookDur > maxTotalHook && hookClips.length > 0) {
         const scale = maxTotalHook / totalHookDur;
         clips = clips.map((c) =>
           c.category === 'hook'
-            ? { ...c, endTime: Number(Math.max(1, (c.endTime - c.startTime) * scale).toFixed(1)) }
+            ? {
+                ...c,
+                endTime: Number(
+                  Math.max(0.5, Math.min(c.endTime - c.startTime, (c.endTime - c.startTime) * scale)).toFixed(2)
+                ),
+              }
             : c
         );
       }
@@ -778,34 +797,55 @@ export function autoBuildSequenceFromBrief(
     trimmedForMaxDuration = true;
     const bumperDur = clips
       .filter((c) => c.category === 'bumper')
-      .reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
-    const availableForBody = Math.max(3, brief.maxDuration - bumperDur - 0.5);
-    const bodyDur = Math.max(0.5, totalDur - bumperDur);
-    const bodyScale = Math.min(1, availableForBody / bodyDur);
-    clips = clips.map((c) => {
-      if (c.category === 'bumper') return c;
-      const newLen = Math.max(1, (c.endTime - c.startTime) * bodyScale);
-      return { ...c, endTime: Number(Math.min(c.endTime, c.startTime + newLen).toFixed(1)) };
-    });
+      .reduce((acc, c) => acc + Math.max(0.1, c.endTime - c.startTime), 0);
+    const availableForBody = Math.max(0.5, brief.maxDuration - bumperDur - 0.3);
+    const bodyClips = clips.filter((c) => c.category !== 'bumper');
+    const bodyDur = Math.max(0.1, bodyClips.reduce((acc, c) => acc + (c.endTime - c.startTime), 0));
+    if (bodyClips.length > 0) {
+      const bodyScale = Math.min(1, availableForBody / bodyDur);
+      clips = clips.map((c) => {
+        if (c.category === 'bumper') return c;
+        const newLen = Math.max(0.5, (c.endTime - c.startTime) * bodyScale);
+        return { ...c, endTime: Number(Math.min(c.endTime, c.startTime + newLen).toFixed(2)) };
+      });
+    }
   }
 
-  const chosenHook = existingProject?.hookText?.trim() || brief.recommendedHooks[0] || '';
+  // Ensure bumper stays strictly at the end even after any trimming
+  clips.sort((a, b) => {
+    if (a.category === 'bumper' && b.category !== 'bumper') return 1;
+    if (a.category !== 'bumper' && b.category === 'bumper') return -1;
+    return 0;
+  });
+
+  const rawHook = existingProject?.hookText?.trim() || brief.recommendedHooks[0] || '';
+  const chosenHook = scrubBannedWords(rawHook, brief.bannedWords || []).clean;
   const mergedTags = Array.from(
     new Set([...(existingProject?.hashtags ?? []), ...brief.requiredHashtags])
   );
-  const baseCaption = existingProject?.caption?.trim() || brief.requiredCta || '';
+  const enforcedCaption = enforceBriefCaption(
+    existingProject?.caption?.trim() || brief.requiredCta || '',
+    brief
+  );
+  const stylePreset = getDefaultFontsForMode(brief.mode);
 
   return {
     clips,
     bgmAssetId: musicAsset ? musicAsset.id : null,
     aspectRatio: brief.aspectRatio,
-    captionStyle: brief.defaultCaptionStyle,
+    captionStyle: stylePreset.captionStyle,
+    hookFont: stylePreset.hookFont,
+    hookStyle: stylePreset.hookStyle,
+    subtitleFont: stylePreset.subtitleFont,
+    subtitleSize: stylePreset.subtitleSize,
+    subtitleUppercase: stylePreset.subtitleUppercase,
+    subtitlePositionY: stylePreset.subtitlePositionY,
     persistentLabel: brief.optionalScreenLabel,
     showPersistentLabel: Boolean(brief.optionalScreenLabel),
     ctaBannerText: brief.requiredCta,
     showCtaEndCard: Boolean(brief.requiredCta) && !clips.some((c) => c.category === 'bumper'),
     hashtags: mergedTags,
-    caption: baseCaption,
+    caption: enforcedCaption,
     hookText: chosenHook,
     showHookBanner: Boolean(chosenHook),
     suppressOverlaysOnBumper: true,
@@ -855,19 +895,57 @@ export function calculateCpmEarnings(
   };
 }
 
+export function applyAutoPunchZoom(
+  clips: TimelineClip[],
+  zoomFactor = 1.1
+): TimelineClip[] {
+  const safeZoom = Math.max(1, Math.min(1.5, Number(zoomFactor.toFixed(2))));
+  let bodyIdx = 0;
+  return clips.map((clip) => {
+    if (clip.category === 'bumper') {
+      return { ...clip, zoom: 1 };
+    }
+    const nextZoom = bodyIdx % 2 === 1 ? safeZoom : 1;
+    bodyIdx++;
+    return { ...clip, zoom: nextZoom };
+  });
+}
+
+export function shouldWarnHeavyFile(meta: {
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+}): string | null {
+  const is4k = (meta.width ?? 0) > 1920 || (meta.height ?? 0) > 1920;
+  const sizeMb = meta.sizeBytes / (1024 * 1024);
+  if (is4k && sizeMb > 120) {
+    return `File berat (${meta.width}×${meta.height}, ${Math.round(sizeMb)} MB) — gunakan 1080p agar edit & ekspor lebih lancar.`;
+  }
+  if (is4k) {
+    return `Resolusi di atas 1080p (${meta.width}×${meta.height}) — preview bisa lebih berat di perangkat spek ringan.`;
+  }
+  if (sizeMb > 120) {
+    return `Ukuran file besar (${Math.round(sizeMb)} MB) — disarankan potong durasi atau kompres ke <100 MB untuk ekspor cepat.`;
+  }
+  return null;
+}
+
 export function getCanvasDimensions(
   ratio: AspectRatio,
-  baseHeight = 960
+  resolution = 720
 ): { width: number; height: number } {
+  const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+  // Short-side HD preset: 720 -> 720x1280 (9:16), 1080 -> 1080x1920 (9:16)
+  const shortSide = resolution === 1080 ? 1080 : resolution === 720 ? 720 : Math.max(360, resolution);
   switch (ratio) {
     case '9:16':
-      return { width: Math.round((baseHeight * 9) / 16), height: baseHeight };
+      return { width: even(shortSide), height: even((shortSide * 16) / 9) };
     case '4:5':
-      return { width: Math.round((baseHeight * 4) / 5), height: baseHeight };
+      return { width: even(shortSide), height: even((shortSide * 5) / 4) };
     case '1:1':
-      return { width: Math.round(baseHeight * 0.78), height: Math.round(baseHeight * 0.78) };
+      return { width: even(shortSide), height: even(shortSide) };
     case '16:9':
-      return { width: baseHeight, height: Math.round((baseHeight * 9) / 16) };
+      return { width: even((shortSide * 16) / 9), height: even(shortSide) };
   }
 }
 

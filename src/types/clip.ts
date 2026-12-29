@@ -1,6 +1,8 @@
 export type AspectRatio = '9:16' | '4:5' | '1:1' | '16:9';
 export type FitMode = 'fill' | 'fit-blur';
 export type CaptionStyle = 'bold-pop' | 'clean-editorial' | 'box-highlight' | 'karaoke-amber';
+export type OverlayFontId = 'jakarta' | 'montserrat' | 'poppins' | 'anton' | 'bebas';
+export type SubtitleSize = 'sm' | 'md' | 'lg';
 export type AppView = 'studio' | 'briefs' | 'queue' | 'guide';
 
 export type ClippingMode =
@@ -71,7 +73,13 @@ export interface RequiredAssetSlot {
   note?: string;
 }
 
-export type HookStyle = 'glass' | 'accent' | 'minimal';
+export type HookStyle =
+  | 'glass'
+  | 'accent'
+  | 'minimal'
+  | 'impact-bar'
+  | 'pill-marker'
+  | 'cinema-stack';
 
 export interface SequenceProject {
   id: string;
@@ -84,9 +92,13 @@ export interface SequenceProject {
   bgmStartOffset: number;  // sec inside audio asset
   subtitles: SubtitleSegment[];
   captionStyle: CaptionStyle;
+  subtitleFont?: OverlayFontId;
+  subtitleSize?: SubtitleSize;
+  subtitleUppercase?: boolean;
   subtitlePositionY: number; // 0.18..0.84 vertical position from top
   hookText: string;
   hookStyle: HookStyle;
+  hookFont?: OverlayFontId;
   showHookBanner: boolean;
   hookDurationSec: number;
   persistentLabel: string;

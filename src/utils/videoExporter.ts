@@ -6,6 +6,7 @@ import {
   getCanvasDimensions,
   getSequenceDuration,
 } from './briefEngine';
+import { getOverlayFontCanvas, SUBTITLE_SIZE_SCALE } from './overlayStyles';
 
 export interface ExportProgress {
   percent: number;
@@ -19,6 +20,8 @@ export interface ExportProgress {
   fps: number;
 }
 
+export type ExportFormatPreference = 'auto' | 'webm' | 'mp4';
+
 export interface ExportResult {
   blob: Blob;
   extension: 'mp4' | 'webm';
@@ -26,6 +29,17 @@ export interface ExportResult {
   durationSec: number;
   sizeBytes: number;
   renderedFrames: number;
+  width: number;
+  height: number;
+  fallbackNotice?: string;
+}
+
+export function isMp4RecordingSupported(): boolean {
+  if (typeof MediaRecorder === 'undefined') return false;
+  return (
+    MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,mp4a.40.2') ||
+    MediaRecorder.isTypeSupported('video/mp4')
+  );
 }
 
 type VideoWithRVFC = HTMLVideoElement & {
@@ -115,103 +129,184 @@ function drawOverlays(
     return;
   }
 
-  // Subtle readability scrims
-  const topScrim = ctx.createLinearGradient(0, 0, 0, height * 0.2);
-  topScrim.addColorStop(0, 'rgba(0,0,0,0.52)');
-  topScrim.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = topScrim;
-  ctx.fillRect(0, 0, width, height * 0.2);
+  // Exact PreviewStage parity: no unrequested dark scrims, exact obsidian/orange palette
 
-  const botScrim = ctx.createLinearGradient(0, height * 0.65, 0, height);
-  botScrim.addColorStop(0, 'rgba(0,0,0,0)');
-  botScrim.addColorStop(1, 'rgba(0,0,0,0.62)');
-  ctx.fillStyle = botScrim;
-  ctx.fillRect(0, height * 0.65, width, height * 0.35);
-
-  // Subtle persistent label
+  // Persistent label pill (matches PreviewStage top-2.5 bg-black/72)
   const showPersistent = project.showPersistentLabel && project.persistentLabel.trim().length > 0;
   if (showPersistent) {
-    const lblSize = Math.round(Math.max(11, width * 0.023));
+    const lblSize = Math.round(Math.max(12, width * 0.025));
     ctx.font = `500 ${lblSize}px "Plus Jakarta Sans", sans-serif`;
     const txt = project.persistentLabel.trim();
-    const lw = Math.min(width * 0.88, ctx.measureText(txt).width + 20);
-    const lh = lblSize * 1.85;
+    const lw = Math.min(width * 0.92, ctx.measureText(txt).width + lblSize * 1.4);
+    const lh = lblSize * 1.75;
     const lx = (width - lw) / 2;
-    const ly = height * 0.036;
-    ctx.fillStyle = 'rgba(0,0,0,0.58)';
+    const ly = height * 0.024;
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
     roundRectPath(ctx, lx, ly, lw, lh, 6);
     ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.94)';
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(txt, width / 2, ly + lh / 2, width * 0.84);
+    ctx.fillText(txt, width / 2, ly + lh / 2, width * 0.88);
   }
 
-  // Opening Hook Banner (clean editorial glass / accent / minimal)
+  // Opening Hook Banner (1:1 parity with all 6 PreviewStage viral styles + selected Google Font)
   const showHook =
     project.showHookBanner &&
     project.hookText.trim().length > 0 &&
     (project.hookDurationSec <= 0 || seqTime <= project.hookDurationSec);
 
   if (showHook) {
-    const padX = Math.round(width * 0.038);
-    const maxW = width * 0.84;
-    const fontSize = Math.round(
-      Math.max(14, width * (project.aspectRatio === '16:9' ? 0.03 : 0.041))
-    );
-    ctx.font = `600 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
-    const lines = wrapLines(ctx, project.hookText.trim(), maxW - padX * 1.4).slice(0, 3);
-    const lineH = fontSize * 1.28;
-    const boxH = lines.length * lineH + padX * 0.8;
+    const hookMeta = getOverlayFontCanvas(project.hookFont ?? 'montserrat');
+    const hookUpper =
+      project.hookFont === 'anton' ||
+      project.hookFont === 'bebas' ||
+      project.hookStyle === 'impact-bar';
+    const displayHook = hookUpper ? project.hookText.trim().toUpperCase() : project.hookText.trim();
+    const padX = Math.round(width * 0.042);
+    const padY = Math.round(width * 0.022);
+    const maxW = width * 0.88;
+    const baseRatio =
+      project.hookStyle === 'impact-bar'
+        ? project.aspectRatio === '16:9'
+          ? 0.036
+          : 0.052
+        : project.hookFont === 'bebas'
+          ? project.aspectRatio === '16:9'
+            ? 0.038
+            : 0.056
+          : project.aspectRatio === '16:9'
+            ? 0.029
+            : 0.042;
+    const fontSize = Math.round(Math.max(16, width * baseRatio));
+    ctx.font = `${hookMeta.weight} ${fontSize}px ${hookMeta.canvasFamily}`;
+    const lines = wrapLines(ctx, displayHook, maxW - padX * 1.2).slice(0, 3);
+    const lineH = fontSize * (project.hookStyle === 'impact-bar' ? 1.12 : 1.26);
     const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width), 80);
-    const boxW = Math.min(maxW, maxLineW + padX * 1.4);
-    const boxX = (width - boxW) / 2;
-    const boxY = height * (showPersistent ? 0.105 : 0.07);
+    const boxY = height * (showPersistent ? 0.088 : 0.048);
 
     ctx.save();
-    if (project.hookDurationSec > 0 && seqTime > project.hookDurationSec - 0.35) {
-      ctx.globalAlpha = Math.max(0, (project.hookDurationSec - seqTime) / 0.35);
-    }
-
-    if (project.hookStyle === 'accent') {
-      ctx.fillStyle = '#FF6B2C';
-      roundRectPath(ctx, boxX, boxY, boxW, boxH, 10);
+    if (project.hookStyle === 'impact-bar') {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.22));
+      ctx.strokeStyle = 'rgba(0,0,0,0.94)';
+      ctx.shadowColor = 'rgba(0,0,0,0.95)';
+      ctx.shadowBlur = Math.max(6, Math.round(width * 0.01));
+      ctx.shadowOffsetY = 3;
+      lines.forEach((line, idx) => {
+        const ly = boxY + lineH * (idx + 0.5);
+        ctx.strokeText(line, width / 2, ly);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillText(line, width / 2, ly);
+      });
+      // Crisp electric yellow bar accent
+      ctx.shadowBlur = 0;
+      const barW = Math.min(width * 0.22, 130);
+      const barH = Math.max(4, Math.round(width * 0.008));
+      ctx.fillStyle = '#FFD93D';
+      roundRectPath(
+        ctx,
+        (width - barW) / 2,
+        boxY + lines.length * lineH + barH * 0.8,
+        barW,
+        barH,
+        barH / 2
+      );
       ctx.fill();
-      ctx.fillStyle = '#0A0B0D';
-    } else if (project.hookStyle === 'minimal') {
-      ctx.shadowColor = 'rgba(0,0,0,0.9)';
-      ctx.shadowBlur = 12;
+    } else if (project.hookStyle === 'pill-marker') {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const pillPadX = Math.round(fontSize * 0.42);
+      const pillH = Math.round(fontSize * 1.28);
+      lines.forEach((line, idx) => {
+        const lw = Math.min(maxW, ctx.measureText(line).width + pillPadX * 2);
+        const ly = boxY + idx * (pillH + 4);
+        ctx.fillStyle = '#FFD93D';
+        roundRectPath(ctx, (width - lw) / 2, ly, lw, pillH, 6);
+        ctx.fill();
+        ctx.fillStyle = '#0B0C0E';
+        ctx.fillText(line, width / 2, ly + pillH / 2);
+      });
+    } else if (project.hookStyle === 'cinema-stack') {
+      const boxH = lines.length * lineH + padY * 1.2;
+      const boxW = Math.min(maxW, maxLineW + padX * 1.4);
+      const boxX = (width - boxW) / 2;
+      const stripeW = Math.max(4, Math.round(width * 0.009));
+      ctx.fillStyle = 'rgba(0,0,0,0.80)';
+      ctx.fillRect(boxX, boxY, boxW, boxH);
+      ctx.fillStyle = '#FF5A1F';
+      ctx.fillRect(boxX, boxY, stripeW, boxH);
       ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      lines.forEach((line, idx) => {
+        ctx.fillText(
+          line,
+          boxX + stripeW + padX * 0.55,
+          boxY + padY * 0.6 + lineH * (idx + 0.5)
+        );
+      });
     } else {
-      ctx.fillStyle = 'rgba(10,11,13,0.68)';
-      roundRectPath(ctx, boxX, boxY, boxW, boxH, 10);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = '#FFFFFF';
-    }
+      const boxH = lines.length * lineH + padY * 1.5;
+      const boxW = Math.min(maxW, maxLineW + padX * 1.4);
+      const boxX = (width - boxW) / 2;
+      if (project.hookStyle === 'accent') {
+        ctx.fillStyle = '#FF5A1F';
+        roundRectPath(ctx, boxX, boxY, boxW, boxH, 12);
+        ctx.fill();
+        ctx.fillStyle = '#0B0C0E';
+      } else if (project.hookStyle === 'minimal') {
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = Math.max(3, Math.round(fontSize * 0.16));
+        ctx.strokeStyle = 'rgba(0,0,0,0.88)';
+        ctx.shadowColor = 'rgba(0,0,0,0.95)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 2;
+        ctx.fillStyle = '#FFFFFF';
+      } else {
+        ctx.fillStyle = 'rgba(0,0,0,0.80)';
+        roundRectPath(ctx, boxX, boxY, boxW, boxH, 12);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+        ctx.lineWidth = Math.max(1, Math.round(width / 540));
+        ctx.stroke();
+        ctx.fillStyle = '#FFFFFF';
+      }
 
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    lines.forEach((line, idx) => {
-      ctx.fillText(line, width / 2, boxY + padX * 0.4 + lineH * (idx + 0.5));
-    });
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      lines.forEach((line, idx) => {
+        const ly = boxY + padY * 0.75 + lineH * (idx + 0.5);
+        if (project.hookStyle === 'minimal') {
+          ctx.strokeText(line, width / 2, ly);
+        }
+        ctx.fillText(line, width / 2, ly);
+      });
+    }
     ctx.restore();
   }
 
-  // Dynamic subtitle positioned at user-controlled Y (never collides with baked-in subs!)
+  // Dynamic subtitle positioned at exact user-controlled Y (matches PreviewStage font, scale, uppercase & stroke)
   const activeSub = getActiveSubtitleAtTime(project.subtitles, seqTime);
   if (activeSub && activeSub.text.trim()) {
-    const words = activeSub.text.trim().split(/\s+/).filter(Boolean);
+    const subMeta = getOverlayFontCanvas(project.subtitleFont ?? 'poppins');
+    const subScale = SUBTITLE_SIZE_SCALE[project.subtitleSize ?? 'md'];
+    const subTextRaw = project.subtitleUppercase
+      ? activeSub.text.trim().toUpperCase()
+      : activeSub.text.trim();
+    const words = subTextRaw.split(/\s+/).filter(Boolean);
     const activeWordIdx = getActiveWordIndex(activeSub, seqTime);
-    const baseY = height * Math.max(0.22, Math.min(0.84, project.subtitlePositionY));
-    const fontSize = Math.round(
-      Math.max(15, width * (project.aspectRatio === '16:9' ? 0.033 : 0.048))
-    );
-    ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+    const baseY = height * Math.max(0.18, Math.min(0.84, project.subtitlePositionY));
+    const fontMult =
+      (project.subtitleFont === 'bebas' ? 0.064 : project.aspectRatio === '16:9' ? 0.036 : 0.052) *
+      subScale;
+    const fontSize = Math.round(Math.max(18, width * fontMult));
+    ctx.font = `${subMeta.weight} ${fontSize}px ${subMeta.canvasFamily}`;
     ctx.textBaseline = 'middle';
-    const maxLineW = width * 0.84;
+    const maxLineW = width * 0.92;
 
     if (project.captionStyle === 'bold-pop' || project.captionStyle === 'karaoke-amber') {
       const lines: Array<Array<{ word: string; idx: number }>> = [];
@@ -230,7 +325,7 @@ function drawOverlays(
       });
       if (currentLine.length > 0) lines.push(currentLine);
 
-      const lineH = fontSize * 1.3;
+      const lineH = fontSize * 1.18;
       const startY = baseY - ((lines.length - 1) * lineH) / 2;
       const spaceW = ctx.measureText(' ').width;
 
@@ -248,33 +343,40 @@ function drawOverlays(
 
           ctx.save();
           ctx.textAlign = 'left';
+          ctx.lineJoin = 'round';
+          ctx.miterLimit = 2;
+          ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.22));
+          ctx.strokeStyle = 'rgba(0,0,0,0.95)';
           ctx.shadowColor = 'rgba(0,0,0,0.95)';
-          ctx.shadowBlur = 8;
+          ctx.shadowBlur = Math.max(5, Math.round(width * 0.01));
           ctx.shadowOffsetY = 2;
+          ctx.strokeText(item.word, cx, y);
           ctx.fillStyle =
             project.captionStyle === 'bold-pop'
               ? isActive
-                ? '#FDE047'
+                ? '#FFD93D'
                 : isKw
-                  ? '#FF824D'
+                  ? '#FF8A5C'
                   : '#FFFFFF'
               : isPassed
-                ? '#FF6B2C'
-                : 'rgba(255,255,255,0.68)';
+                ? '#FF5A1F'
+                : 'rgba(255,255,255,0.75)';
           ctx.fillText(item.word, cx, y);
           ctx.restore();
           cx += ctx.measureText(item.word).width + spaceW;
         });
       });
     } else if (project.captionStyle === 'box-highlight') {
-      const lines = wrapLines(ctx, activeSub.text.trim(), maxLineW - 24);
-      const lineH = fontSize * 1.35;
+      const boxFont = Math.round(fontSize * 0.84);
+      ctx.font = `${Math.min(800, subMeta.weight)} ${boxFont}px ${subMeta.canvasFamily}`;
+      const lines = wrapLines(ctx, subTextRaw, maxLineW - 24);
+      const lineH = boxFont * 1.38;
       const startY = baseY - ((lines.length - 1) * lineH) / 2;
       lines.forEach((line, idx) => {
-        const w = ctx.measureText(line).width + fontSize * 0.85;
-        const h = fontSize * 1.24;
+        const w = ctx.measureText(line).width + boxFont * 0.9;
+        const h = boxFont * 1.28;
         const y = startY + idx * lineH;
-        ctx.fillStyle = 'rgba(10,11,13,0.82)';
+        ctx.fillStyle = 'rgba(0,0,0,0.86)';
         roundRectPath(ctx, (width - w) / 2, y - h / 2, w, h, 8);
         ctx.fill();
         ctx.fillStyle = '#FFFFFF';
@@ -283,43 +385,46 @@ function drawOverlays(
       });
     } else {
       const cleanFont = Math.round(fontSize * 0.82);
-      ctx.font = `600 ${cleanFont}px "Plus Jakarta Sans", sans-serif`;
-      const lines = wrapLines(ctx, activeSub.text.trim(), maxLineW);
-      const lineH = cleanFont * 1.34;
+      ctx.font = `${Math.min(700, subMeta.weight)} ${cleanFont}px ${subMeta.canvasFamily}`;
+      const lines = wrapLines(ctx, subTextRaw, maxLineW);
+      const lineH = cleanFont * 1.32;
       const startY = baseY - ((lines.length - 1) * lineH) / 2;
+      ctx.save();
       ctx.textAlign = 'center';
       ctx.fillStyle = '#FFFFFF';
-      ctx.shadowColor = 'rgba(0,0,0,0.92)';
-      ctx.shadowBlur = 10;
+      ctx.shadowColor = 'rgba(0,0,0,0.95)';
+      ctx.shadowBlur = Math.max(6, Math.round(width * 0.01));
+      ctx.shadowOffsetY = 2;
       lines.forEach((line, idx) => ctx.fillText(line, width / 2, startY + idx * lineH));
-      ctx.shadowBlur = 0;
+      ctx.restore();
     }
   }
 
-  // Refined end CTA card (dark glass, non-jarring)
+  // Refined end CTA card (matches PreviewStage bottom-4 bg-black/82)
   if (
     project.showCtaEndCard &&
     project.ctaBannerText.trim() &&
     seqTime >= Math.max(0, totalDuration - project.ctaEndDurationSec)
   ) {
-    const ctaSize = Math.round(Math.max(12, width * 0.031));
+    const ctaSize = Math.round(Math.max(13, width * 0.032));
     ctx.font = `600 ${ctaSize}px "Plus Jakarta Sans", sans-serif`;
-    const lines = wrapLines(ctx, project.ctaBannerText.trim(), width * 0.8);
+    const lines = wrapLines(ctx, project.ctaBannerText.trim(), width * 0.84);
     const lh = ctaSize * 1.32;
-    const bh = lines.length * lh + 16;
-    const bw = Math.min(width * 0.88, Math.max(...lines.map((l) => ctx.measureText(l).width)) + 32);
+    const padV = Math.round(ctaSize * 0.65);
+    const bh = lines.length * lh + padV * 2;
+    const bw = Math.min(width * 0.9, Math.max(...lines.map((l) => ctx.measureText(l).width)) + ctaSize * 2.1);
     const bx = (width - bw) / 2;
-    const by = height * 0.84;
-    ctx.fillStyle = 'rgba(10,11,13,0.8)';
-    roundRectPath(ctx, bx, by, bw, bh, 10);
+    const by = height - bh - height * 0.04;
+    ctx.fillStyle = 'rgba(0,0,0,0.82)';
+    roundRectPath(ctx, bx, by, bw, bh, 12);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+    ctx.lineWidth = Math.max(1, Math.round(width / 540));
     ctx.stroke();
     ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    lines.forEach((l, idx) => ctx.fillText(l, width / 2, by + 8 + lh * (idx + 0.5)));
+    lines.forEach((l, idx) => ctx.fillText(l, width / 2, by + padV + lh * (idx + 0.5)));
   }
 }
 
@@ -346,6 +451,7 @@ export async function exportSequenceToVideo({
   project,
   assets,
   resolution,
+  format = 'webm',
   previewCanvas,
   shouldCancel,
   onProgress,
@@ -353,6 +459,7 @@ export async function exportSequenceToVideo({
   project: SequenceProject;
   assets: MediaAsset[];
   resolution: 720 | 1080;
+  format?: ExportFormatPreference;
   previewCanvas?: HTMLCanvasElement | null;
   shouldCancel: () => boolean;
   onProgress: (info: ExportProgress) => void;
@@ -371,8 +478,7 @@ export async function exportSequenceToVideo({
     throw new Error('Durasi total sequence terlalu pendek.');
   }
 
-  const baseH = resolution === 1080 ? 1280 : 960;
-  const dims = getCanvasDimensions(project.aspectRatio, baseH);
+  const dims = getCanvasDimensions(project.aspectRatio, resolution);
 
   // Use the visible live modal preview canvas when supplied so Chromium never throttles rendering!
   const canvas = previewCanvas ?? document.createElement('canvas');
@@ -398,11 +504,19 @@ export async function exportSequenceToVideo({
   ]);
   const audioDest = audioCtx.createMediaStreamDestination();
 
-  // DOM-attached hidden staging container so Chromium's hardware decoder NEVER freezes/throttles!
+  // Ensure custom Google Fonts (Anton, Bebas Neue, Montserrat, Poppins) are loaded before drawing frame 1
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    await Promise.race([
+      document.fonts.ready.catch(() => {}),
+      new Promise<void>((r) => setTimeout(r, 1500)),
+    ]);
+  }
+
+  // Non-occluded staging element so Chromium's compositor NEVER freezes video textures during export!
   const stagingEl = document.createElement('div');
   stagingEl.setAttribute('aria-hidden', 'true');
   stagingEl.style.cssText =
-    'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;';
+    'position:fixed;right:2px;bottom:2px;width:96px;height:96px;opacity:0.03;pointer-events:none;overflow:hidden;z-index:9999;';
   document.body.appendChild(stagingEl);
 
   const videoEl = document.createElement('video') as VideoWithRVFC;
@@ -441,16 +555,29 @@ export async function exportSequenceToVideo({
     }
   }
 
-  // Pick rock-solid browser MediaRecorder codec (WebM VP8/VP9 muxers are far more reliable than Chrome's experimental MP4 MediaRecorder)
-  const mimeCandidates = [
-    'video/webm;codecs=vp8,opus',
-    'video/webm;codecs=vp9,opus',
-    'video/webm',
+  // Pick codec respecting user preference with honest fallback
+  const mp4Candidates = [
     'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
     'video/mp4',
   ];
+  const webmCandidates = [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ];
+  const mimeCandidates =
+    format === 'mp4'
+      ? [...mp4Candidates, ...webmCandidates]
+      : format === 'auto'
+        ? [...webmCandidates, ...mp4Candidates]
+        : [...webmCandidates, ...mp4Candidates];
+
   const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
   const ext: 'mp4' | 'webm' = chosenMime.includes('mp4') ? 'mp4' : 'webm';
+  const fallbackNotice =
+    format === 'mp4' && ext !== 'mp4'
+      ? 'Browser ini belum mendukung rekaman MP4 langsung, otomatis diekspor ke WebM.'
+      : undefined;
 
   const canvasStream = canvas.captureStream(30);
   const videoTrack = canvasStream.getVideoTracks()[0] as MediaStreamTrack & {
@@ -463,7 +590,7 @@ export async function exportSequenceToVideo({
 
   const recorder = new MediaRecorder(outStream, {
     mimeType: chosenMime,
-    videoBitsPerSecond: resolution === 1080 ? 4_500_000 : 2_600_000,
+    videoBitsPerSecond: resolution === 1080 ? 6_000_000 : 3_500_000,
     audioBitsPerSecond: 128_000,
   });
 
@@ -480,7 +607,7 @@ export async function exportSequenceToVideo({
     recorder.onstop = () => resolve(new Blob(chunks, { type: chosenMime }));
   });
 
-  ctx.fillStyle = '#0A0B0D';
+  ctx.fillStyle = '#0B0C0E';
   ctx.fillRect(0, 0, dims.width, dims.height);
 
   recorder.start(250);
@@ -561,7 +688,7 @@ export async function exportSequenceToVideo({
           const localOffset = Math.max(0, (videoEl.currentTime - clip.startTime) / (clip.speed || 1));
           const seqTime = Math.min(totalDuration, seqTimeBase + localOffset);
 
-          ctx.fillStyle = '#0A0B0D';
+          ctx.fillStyle = '#0B0C0E';
           ctx.fillRect(0, 0, dims.width, dims.height);
 
           if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
@@ -607,7 +734,10 @@ export async function exportSequenceToVideo({
             });
           }
 
-          const stalledTooLong = now - lastProgressWall > 3000;
+          if (now - lastProgressWall > 1100 && videoEl.paused && !videoEl.ended) {
+            videoEl.play().catch(() => {});
+          }
+          const stalledTooLong = now - lastProgressWall > 4500;
           if (
             localOffset >= clipDurSec - 0.03 ||
             videoEl.currentTime >= clip.endTime - 0.03 ||
@@ -658,5 +788,8 @@ export async function exportSequenceToVideo({
     durationSec: totalDuration,
     sizeBytes: blob.size,
     renderedFrames,
+    width: dims.width,
+    height: dims.height,
+    fallbackNotice,
   };
 }

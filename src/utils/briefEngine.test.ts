@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzeMaterialReadiness,
+  applyAutoPunchZoom,
   autoBuildSequenceFromBrief,
   buildSequenceSlots,
   calculateCpmEarnings,
@@ -9,11 +10,13 @@ import {
   formatSrtTime,
   formatTime,
   generateSrtContent,
+  getCanvasDimensions,
   getHookDurationRatio,
   getSequenceDuration,
   inferAssetCategory,
   parseRawBriefText,
   resolveClipAtSequenceTime,
+  shouldWarnHeavyFile,
   validateProjectAgainstBrief,
 } from './briefEngine';
 import type { CampaignBrief, MediaAsset, SequenceProject, TimelineClip } from '../types/clip';
@@ -334,4 +337,112 @@ test('autoBuildSequenceFromBrief orders clips correctly, caps hook <=40%, and ke
   assert.ok(getHookDurationRatio(built.clips) <= masaIndahBrief.maxHookPercent);
   assert.equal(built.suppressOverlaysOnBumper, true);
 });
+
+test('getCanvasDimensions returns true even HD dimensions for 720p and 1080p', () => {
+  assert.deepEqual(getCanvasDimensions('9:16', 720), { width: 720, height: 1280 });
+  assert.deepEqual(getCanvasDimensions('9:16', 1080), { width: 1080, height: 1920 });
+  assert.deepEqual(getCanvasDimensions('4:5', 720), { width: 720, height: 900 });
+  assert.deepEqual(getCanvasDimensions('4:5', 1080), { width: 1080, height: 1350 });
+  assert.deepEqual(getCanvasDimensions('1:1', 1080), { width: 1080, height: 1080 });
+  assert.deepEqual(getCanvasDimensions('16:9', 720), { width: 1280, height: 720 });
+  assert.deepEqual(getCanvasDimensions('16:9', 1080), { width: 1920, height: 1080 });
+});
+
+test('applyAutoPunchZoom alternates 1.0x and 1.1x while keeping bumper at 1.0x', () => {
+  const zoomed = applyAutoPunchZoom(baseClips, 1.1);
+  assert.equal(zoomed[0].zoom, 1);
+  assert.equal(zoomed[1].zoom, 1.1);
+  assert.equal(zoomed[2].zoom, 1);
+  assert.equal(zoomed[3].category, 'bumper');
+  assert.equal(zoomed[3].zoom, 1);
+});
+
+test('shouldWarnHeavyFile flags 4K and >120MB files accurately', () => {
+  assert.equal(shouldWarnHeavyFile({ sizeBytes: 15 * 1024 * 1024, width: 1080, height: 1920 }), null);
+  assert.ok(shouldWarnHeavyFile({ sizeBytes: 40 * 1024 * 1024, width: 3840, height: 2160 })?.includes('3840'));
+  assert.ok(shouldWarnHeavyFile({ sizeBytes: 150 * 1024 * 1024, width: 1080, height: 1920 })?.includes('150 MB'));
+});
+
+test('250-iteration randomized stress test on autoBuildSequenceFromBrief & applyAutoPunchZoom', () => {
+  // Deterministic LCG PRNG so test is fast, reproducible, and exercises 250 edge cases
+  let seed = 20261229;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const modes: CampaignBrief['mode'][] = ['universal', 'film', 'podcast', 'reaksi', 'gaming', 'affiliate'];
+
+  for (let i = 0; i < 250; i++) {
+    const mode = modes[Math.floor(rand() * modes.length)];
+    const maxHookPercent = i % 5 === 0 ? 0 : 20 + Math.floor(rand() * 35); // 20..54%
+    const maxDuration = 20 + Math.floor(rand() * 100); // 20..119s
+    const brief: CampaignBrief = {
+      ...masaIndahBrief,
+      mode,
+      maxHookPercent,
+      minDuration: 8,
+      maxDuration,
+      bannedWords: ['falcon', 'remake', 'hoaks'],
+    };
+
+    const assets: MediaAsset[] = [];
+    const hasHook = rand() > 0.3;
+    const hasBumper = rand() > 0.25;
+    if (hasHook) {
+      assets.push(makeAsset(`h-${i}`, `Hook_${i}.mp4`, 'hook', 3 + rand() * 45));
+    }
+    const reaksiCount = 1 + Math.floor(rand() * 3);
+    for (let r = 0; r < reaksiCount; r++) {
+      assets.push(makeAsset(`r-${i}-${r}`, `Reaksi_${r}.mp4`, 'reaksi', 4 + rand() * 25));
+    }
+    if (rand() > 0.4) {
+      assets.push(makeAsset(`t-${i}`, `Trailer_${i}.mp4`, 'trailer', 5 + rand() * 30));
+    }
+    if (hasBumper) {
+      assets.push(makeAsset(`b-${i}`, `Bumper_Ending_${i}.mp4`, 'bumper', 2 + rand() * 4));
+    }
+
+    const built = autoBuildSequenceFromBrief(brief, assets, {
+      hookText: 'Ini hook film remake dari falcon banget',
+      caption: 'Keren banget film remake dari falcon',
+      hashtags: [],
+    });
+
+    assert.ok(built.clips.length >= 1, `iter ${i}: must produce clips`);
+    if (hasBumper) {
+      assert.equal(
+        built.clips[built.clips.length - 1].category,
+        'bumper',
+        `iter ${i}: bumper must stay strictly last`
+      );
+    }
+
+    if (maxHookPercent > 0 && hasHook) {
+      const ratio = getHookDurationRatio(built.clips);
+      assert.ok(
+        ratio <= maxHookPercent + 1.5,
+        `iter ${i}: hook ratio ${ratio.toFixed(1)}% exceeded cap ${maxHookPercent}%`
+      );
+    }
+
+    const totalDur = getSequenceDuration(built.clips);
+    assert.ok(
+      totalDur <= maxDuration + 1.5,
+      `iter ${i}: totalDur ${totalDur.toFixed(1)}s exceeded maxDuration ${maxDuration}s`
+    );
+
+    assert.equal(built.hookText.toLowerCase().includes('falcon'), false);
+    assert.equal(built.caption.toLowerCase().includes('falcon'), false);
+    assert.equal(built.caption.toLowerCase().includes('remake'), false);
+
+    const zoomed = applyAutoPunchZoom(built.clips, 1.1);
+    for (const c of zoomed) {
+      if (c.category === 'bumper') {
+        assert.equal(c.zoom, 1, `iter ${i}: bumper must never zoom`);
+      }
+      assert.ok(c.endTime > c.startTime, `iter ${i}: clip must have positive duration`);
+    }
+  }
+});
+
 

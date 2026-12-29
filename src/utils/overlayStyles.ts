@@ -1,0 +1,478 @@
+import type {
+  CampaignBrief,
+  CaptionStyle,
+  ClippingMode,
+  HookStyle,
+  OverlayFontId,
+  SubtitleSegment,
+  SubtitleSize,
+} from '../types/clip';
+
+export interface OverlayFontMeta {
+  id: OverlayFontId;
+  label: string;
+  cssFamily: string;
+  canvasFamily: string;
+  weight: number;
+  letterSpacing: string;
+  defaultUppercase: boolean;
+  recommendedFor: string;
+}
+
+export const OVERLAY_FONTS: Record<OverlayFontId, OverlayFontMeta> = {
+  jakarta: {
+    id: 'jakarta',
+    label: 'Plus Jakarta Sans',
+    cssFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
+    canvasFamily: '"Plus Jakarta Sans", sans-serif',
+    weight: 800,
+    letterSpacing: '-0.02em',
+    defaultUppercase: false,
+    recommendedFor: 'Editorial / Edukasi',
+  },
+  montserrat: {
+    id: 'montserrat',
+    label: 'Montserrat Black',
+    cssFamily: '"Montserrat", "Plus Jakarta Sans", sans-serif',
+    canvasFamily: '"Montserrat", sans-serif',
+    weight: 900,
+    letterSpacing: '-0.02em',
+    defaultUppercase: true,
+    recommendedFor: 'Hormozi / Podcast Viral',
+  },
+  poppins: {
+    id: 'poppins',
+    label: 'Poppins Bold',
+    cssFamily: '"Poppins", "Plus Jakarta Sans", sans-serif',
+    canvasFamily: '"Poppins", sans-serif',
+    weight: 800,
+    letterSpacing: '-0.01em',
+    defaultUppercase: false,
+    recommendedFor: 'TikTok ID / Reaksi & UGC',
+  },
+  anton: {
+    id: 'anton',
+    label: 'Anton Punch',
+    cssFamily: '"Anton", Impact, sans-serif',
+    canvasFamily: '"Anton", Impact, sans-serif',
+    weight: 400,
+    letterSpacing: '0.02em',
+    defaultUppercase: true,
+    recommendedFor: 'Hook Keras / Gaming / Klip Cepat',
+  },
+  bebas: {
+    id: 'bebas',
+    label: 'Bebas Neue',
+    cssFamily: '"Bebas Neue", Impact, sans-serif',
+    canvasFamily: '"Bebas Neue", Impact, sans-serif',
+    weight: 400,
+    letterSpacing: '0.04em',
+    defaultUppercase: true,
+    recommendedFor: 'Film / Trailer / Cinema',
+  },
+};
+
+export const OVERLAY_FONT_LIST: OverlayFontMeta[] = [
+  OVERLAY_FONTS.montserrat,
+  OVERLAY_FONTS.anton,
+  OVERLAY_FONTS.bebas,
+  OVERLAY_FONTS.poppins,
+  OVERLAY_FONTS.jakarta,
+];
+
+export const HOOK_STYLE_META: Array<{ id: HookStyle; label: string; hint: string }> = [
+  { id: 'impact-bar', label: 'Impact', hint: 'Stroke tebal kontras tinggi' },
+  { id: 'pill-marker', label: 'Marker', hint: 'Stabilo kuning gaya TikTok' },
+  { id: 'cinema-stack', label: 'Cinema', hint: 'Tebal bersih + garis aksen' },
+  { id: 'glass', label: 'Gelap', hint: 'Kotak hitam transparan' },
+  { id: 'accent', label: 'Aksen', hint: 'Blok oranye tajam' },
+  { id: 'minimal', label: 'Minimal', hint: 'Teks putih + bayangan' },
+];
+
+export const SUBTITLE_SIZE_SCALE: Record<SubtitleSize, number> = {
+  sm: 0.86,
+  md: 1.0,
+  lg: 1.18,
+};
+
+export interface ModeStylePreset {
+  hookFont: OverlayFontId;
+  hookStyle: HookStyle;
+  subtitleFont: OverlayFontId;
+  captionStyle: CaptionStyle;
+  subtitleUppercase: boolean;
+  subtitlePositionY: number;
+  subtitleSize: SubtitleSize;
+}
+
+export function getDefaultFontsForMode(mode: ClippingMode): ModeStylePreset {
+  switch (mode) {
+    case 'film':
+      return {
+        hookFont: 'bebas',
+        hookStyle: 'cinema-stack',
+        subtitleFont: 'poppins',
+        captionStyle: 'bold-pop',
+        subtitleUppercase: false,
+        subtitlePositionY: 0.68,
+        subtitleSize: 'md',
+      };
+    case 'podcast':
+      return {
+        hookFont: 'montserrat',
+        hookStyle: 'impact-bar',
+        subtitleFont: 'montserrat',
+        captionStyle: 'bold-pop',
+        subtitleUppercase: true,
+        subtitlePositionY: 0.65,
+        subtitleSize: 'md',
+      };
+    case 'reaksi':
+      return {
+        hookFont: 'poppins',
+        hookStyle: 'pill-marker',
+        subtitleFont: 'poppins',
+        captionStyle: 'bold-pop',
+        subtitleUppercase: false,
+        subtitlePositionY: 0.66,
+        subtitleSize: 'md',
+      };
+    case 'gaming':
+      return {
+        hookFont: 'anton',
+        hookStyle: 'impact-bar',
+        subtitleFont: 'anton',
+        captionStyle: 'bold-pop',
+        subtitleUppercase: true,
+        subtitlePositionY: 0.66,
+        subtitleSize: 'lg',
+      };
+    case 'affiliate':
+      return {
+        hookFont: 'poppins',
+        hookStyle: 'pill-marker',
+        subtitleFont: 'montserrat',
+        captionStyle: 'karaoke-amber',
+        subtitleUppercase: true,
+        subtitlePositionY: 0.66,
+        subtitleSize: 'md',
+      };
+    default:
+      return {
+        hookFont: 'montserrat',
+        hookStyle: 'impact-bar',
+        subtitleFont: 'poppins',
+        captionStyle: 'bold-pop',
+        subtitleUppercase: false,
+        subtitlePositionY: 0.66,
+        subtitleSize: 'md',
+      };
+  }
+}
+
+export function getOverlayFontCss(fontId?: OverlayFontId): string {
+  return (fontId && OVERLAY_FONTS[fontId]?.cssFamily) || OVERLAY_FONTS.jakarta.cssFamily;
+}
+
+export function getOverlayFontCanvas(fontId?: OverlayFontId): OverlayFontMeta {
+  return (fontId && OVERLAY_FONTS[fontId]) || OVERLAY_FONTS.jakarta;
+}
+
+function parseSrtTimestamp(raw: string): number | null {
+  const m = raw.trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+  if (!m) return null;
+  const hrs = Number(m[1]);
+  const mins = Number(m[2]);
+  const secs = Number(m[3]);
+  const ms = Number(m[4].padEnd(3, '0'));
+  if (![hrs, mins, secs, ms].every(Number.isFinite)) return null;
+  return hrs * 3600 + mins * 60 + secs + ms / 1000;
+}
+
+/**
+ * Parses standard .SRT (or WebVTT-like timestamped) text into clean SubtitleSegments.
+ * Tolerates CRLF, comma or dot decimal ms, inline HTML tags, and extra blank lines.
+ */
+export function parseSrtContent(raw: string): SubtitleSegment[] {
+  const cleaned = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const blocks = cleaned.split(/\n{2,}/);
+  const segments: SubtitleSegment[] = [];
+
+  for (let i = 0; i < blocks.length; i++) {
+    const lines = blocks[i]
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+
+    // Skip WEBVTT header
+    if (lines[0].toUpperCase().startsWith('WEBVTT')) continue;
+
+    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
+    if (arrowIdx < 0) continue;
+
+    const [startRaw, endRaw] = lines[arrowIdx].split('-->');
+    if (!startRaw || !endRaw) continue;
+
+    const start = parseSrtTimestamp(startRaw);
+    const end = parseSrtTimestamp(endRaw.trim().split(/\s+/)[0]);
+    if (start === null || end === null || end <= start) continue;
+
+    const text = lines
+      .slice(arrowIdx + 1)
+      .join(' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) continue;
+
+    segments.push({
+      id: `srt-${Date.now()}-${i}`,
+      start: Number(start.toFixed(2)),
+      end: Number(end.toFixed(2)),
+      text,
+    });
+  }
+
+  return segments.sort((a, b) => a.start - b.start);
+}
+
+const INDONESIAN_STOPWORDS = new Set([
+  'yang',
+  'dan',
+  'di',
+  'ke',
+  'dari',
+  'itu',
+  'ini',
+  'dengan',
+  'untuk',
+  'ada',
+  'atau',
+  'aja',
+  'sih',
+  'kok',
+  'ya',
+  'nya',
+  'aku',
+  'kamu',
+  'dia',
+  'juga',
+  'bisa',
+  'akan',
+  'karena',
+  'pada',
+  'saat',
+  'tapi',
+  'kalau',
+  'jadi',
+  'udah',
+  'sudah',
+  'yg',
+]);
+
+function pickHighlightWord(words: string[]): string | undefined {
+  let best: string | undefined;
+  let bestScore = -1;
+  for (const w of words) {
+    const clean = w.replace(/[^a-zA-Z0-9]/g, '');
+    if (clean.length < 3) continue;
+    const lower = clean.toLowerCase();
+    let score = clean.length;
+    if (/\d/.test(clean)) score += 6; // numbers pop hard in hooks/subs
+    if (INDONESIAN_STOPWORDS.has(lower)) score -= 8;
+    if (score > bestScore) {
+      bestScore = score;
+      best = clean;
+    }
+  }
+  return bestScore > 0 ? best : undefined;
+}
+
+/**
+ * Splits long subtitle sentences into snappy viral 2–3 word chunks (Hormozi style)
+ * while preserving exact start/end span proportionally by character weight.
+ */
+export function chunkSubtitlesForViral(
+  segments: SubtitleSegment[],
+  maxWords = 3
+): SubtitleSegment[] {
+  const safeMax = Math.max(1, Math.min(6, Math.round(maxWords)));
+  const out: SubtitleSegment[] = [];
+
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const seg = segments[sIdx];
+    const words = seg.text.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) continue;
+
+    if (words.length <= safeMax) {
+      out.push({
+        ...seg,
+        highlightWord: seg.highlightWord || pickHighlightWord(words),
+      });
+      continue;
+    }
+
+    const groups: string[][] = [];
+    for (let i = 0; i < words.length; i += safeMax) {
+      groups.push(words.slice(i, i + safeMax));
+    }
+    // Avoid lonely 1-word trailing orphan when previous chunk can stay balanced
+    if (groups.length >= 2 && groups[groups.length - 1].length === 1 && groups[groups.length - 2].length >= 3) {
+      const moved = groups[groups.length - 2].pop();
+      if (moved) groups[groups.length - 1].unshift(moved);
+    }
+
+    const totalChars = groups.reduce((acc, g) => acc + g.join(' ').length, 0) || 1;
+    const start = Math.max(0, seg.start);
+    const totalDur = Math.max(0.4, seg.end - start);
+    let cursor = start;
+
+    groups.forEach((group, gIdx) => {
+      const chunkText = group.join(' ');
+      const weight = chunkText.length / totalChars;
+      const chunkEnd =
+        gIdx === groups.length - 1
+          ? Math.max(cursor + 0.15, seg.end)
+          : Number(Math.min(seg.end, cursor + totalDur * weight).toFixed(2));
+      out.push({
+        id: `${seg.id}-c${gIdx}`,
+        start: Number(cursor.toFixed(2)),
+        end: Number(chunkEnd.toFixed(2)),
+        text: chunkText,
+        highlightWord: pickHighlightWord(group),
+      });
+      cursor = chunkEnd;
+    });
+  }
+
+  return out;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Removes any brief-banned words, @mentions, or #hashtags cleanly without leaving ugly double spaces.
+ */
+export function scrubBannedWords(
+  text: string,
+  bannedWords: string[]
+): { clean: string; removed: string[] } {
+  let clean = text;
+  const removed: string[] = [];
+
+  const normalized = Array.from(
+    new Set(
+      bannedWords
+        .map((w) => w.trim())
+        .filter((w) => w.length >= 2)
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  for (const term of normalized) {
+    const isPrefixed = term.startsWith('@') || term.startsWith('#');
+    const pattern = isPrefixed
+      ? new RegExp(`${escapeRegExp(term)}(?=$|[\\s.,!?;:)"'])`, 'gi')
+      : new RegExp(`(?<=^|[\\s.,!?;:("'#@])${escapeRegExp(term)}(?=$|[\\s.,!?;:)"'])`, 'gi');
+    if (pattern.test(clean)) {
+      removed.push(term);
+      clean = clean.replace(pattern, '');
+    }
+  }
+
+  clean = clean
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .trim();
+
+  return { clean, removed };
+}
+
+function normalizeTagLocal(tag: string): string {
+  const c = tag.trim().replace(/^#+/, '').replace(/\s+/g, '');
+  return c ? `#${c}` : '';
+}
+
+/**
+ * Guarantees caption obeys active brief: zero banned words, includes required CTA & required hashtags.
+ */
+export function enforceBriefCaption(caption: string, brief: CampaignBrief): string {
+  let { clean } = scrubBannedWords(caption || '', brief.bannedWords || []);
+
+  const cta = (brief.requiredCta || '').trim();
+  if (cta) {
+    const ctaLower = cta.toLowerCase();
+    const tokens = ctaLower.split(/\s+/).filter((t) => t.length > 3);
+    const hasCta =
+      clean.toLowerCase().includes(ctaLower) ||
+      (tokens.length > 0 &&
+        tokens.filter((t) => clean.toLowerCase().includes(t)).length >=
+          Math.max(2, Math.ceil(tokens.length * 0.7)));
+    if (!hasCta) {
+      clean = clean ? `${clean}\n\n${cta}` : cta;
+    }
+  }
+
+  const reqTags = Array.from(
+    new Set((brief.requiredHashtags || []).map(normalizeTagLocal).filter(Boolean))
+  );
+  const missingTags = reqTags.filter(
+    (tag) => !clean.toLowerCase().includes(tag.toLowerCase())
+  );
+  if (missingTags.length > 0) {
+    clean = clean ? `${clean}\n\n${missingTags.join(' ')}` : missingTags.join(' ');
+  }
+
+  return clean;
+}
+
+/**
+ * Safely reads a fetch Response as JSON, giving clear Indonesian error messages
+ * when Vercel/proxy returns HTML or empty 413/504 responses instead of JSON.
+ */
+export async function readJsonSafe<T = Record<string, unknown>>(
+  response: Response
+): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+  const text = await response.text();
+  if (!text.trim()) {
+    return {
+      ok: false,
+      status: response.status,
+      data: null,
+      error:
+        response.status === 413
+          ? 'Ukuran audio/data terlalu besar untuk server (maks 4 MB). Potong klip lebih pendek.'
+          : response.status === 504
+            ? 'Waktu proses AI habis (timeout). Coba ulangi dengan klip lebih singkat.'
+            : `Respons server kosong (HTTP ${response.status}).`,
+    };
+  }
+  try {
+    const data = JSON.parse(text) as T & { error?: string };
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        data,
+        error: data?.error || `Permintaan gagal (HTTP ${response.status}).`,
+      };
+    }
+    return { ok: true, status: response.status, data };
+  } catch {
+    return {
+      ok: false,
+      status: response.status,
+      data: null,
+      error:
+        response.status === 413
+          ? 'Audio terlalu besar (batas upload server 4.5 MB). Potong durasi klip terlebih dahulu.'
+          : response.status >= 500
+            ? `Server sedang bermasalah (HTTP ${response.status}). Coba lagi dalam beberapa detik.`
+            : 'Respons server bukan format JSON valid. Pastikan API sudah aktif.',
+    };
+  }
+}

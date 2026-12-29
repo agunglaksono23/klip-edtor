@@ -18,10 +18,24 @@ import type {
 } from './types/clip';
 import {
   analyzeMaterialReadiness,
+  applyAutoPunchZoom,
   autoBuildSequenceFromBrief,
   inferAssetCategory,
   resolveClipAtSequenceTime,
 } from './utils/briefEngine';
+import {
+  chunkSubtitlesForViral,
+  enforceBriefCaption,
+  getDefaultFontsForMode,
+  parseSrtContent,
+  readJsonSafe,
+  scrubBannedWords,
+} from './utils/overlayStyles';
+import {
+  detectClipSilenceIntervals,
+  extractAudioWav16kBase64,
+  splitClipBySpeechIntervals,
+} from './utils/audioTools';
 import {
   captureVideoThumbnail,
   fastProbeMedia,
@@ -32,6 +46,7 @@ const STORAGE_BRIEFS_KEY = 'klipsiap_custom_briefs_v3';
 const STORAGE_QUEUE_KEY = 'klipsiap_sequence_queue_v3';
 
 function createInitialProject(brief: CampaignBrief): SequenceProject {
+  const preset = getDefaultFontsForMode(brief.mode);
   return {
     id: `proj-${Date.now()}`,
     title: 'Klip Baru',
@@ -42,10 +57,14 @@ function createInitialProject(brief: CampaignBrief): SequenceProject {
     bgmVolume: 0.25,
     bgmStartOffset: 0,
     subtitles: [],
-    captionStyle: brief.defaultCaptionStyle,
-    subtitlePositionY: 0.76,
+    captionStyle: preset.captionStyle,
+    subtitlePositionY: preset.subtitlePositionY,
+    subtitleFont: preset.subtitleFont,
+    subtitleSize: preset.subtitleSize,
+    subtitleUppercase: preset.subtitleUppercase,
     hookText: '',
-    hookStyle: 'glass',
+    hookStyle: preset.hookStyle,
+    hookFont: preset.hookFont,
     showHookBanner: false,
     hookDurationSec: 3.5,
     persistentLabel: brief.optionalScreenLabel,
@@ -65,8 +84,12 @@ function createInitialProject(brief: CampaignBrief): SequenceProject {
 function normalizeLoadedProject(raw: SequenceProject): SequenceProject {
   return {
     ...raw,
-    subtitlePositionY: typeof raw.subtitlePositionY === 'number' ? raw.subtitlePositionY : 0.76,
-    hookStyle: raw.hookStyle ?? 'glass',
+    subtitlePositionY: typeof raw.subtitlePositionY === 'number' ? raw.subtitlePositionY : 0.66,
+    hookStyle: raw.hookStyle ?? 'impact-bar',
+    hookFont: raw.hookFont ?? 'montserrat',
+    subtitleFont: raw.subtitleFont ?? 'poppins',
+    subtitleSize: raw.subtitleSize ?? 'md',
+    subtitleUppercase: raw.subtitleUppercase ?? false,
     suppressOverlaysOnBumper: raw.suppressOverlaysOnBumper ?? true,
   };
 }
@@ -115,6 +138,9 @@ export default function App() {
 
   const [transcript, setTranscript] = useState<string>('');
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [isExtractingAudio, setIsExtractingAudio] = useState<boolean>(false);
+  const [isCuttingSilence, setIsCuttingSilence] = useState<boolean>(false);
+  const [pacingNotice, setPacingNotice] = useState<string | null>(null);
   const [analyzeStatus, setAnalyzeStatus] = useState<string | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [autoEditNotice, setAutoEditNotice] = useState<string | null>(null);
@@ -371,14 +397,22 @@ export default function App() {
 
   const applyBriefToProject = useCallback((brief: CampaignBrief) => {
     setActiveBrief(brief);
+    const preset = getDefaultFontsForMode(brief.mode);
     setProject((prev) => ({
       ...prev,
       briefId: brief.id,
       aspectRatio: brief.aspectRatio,
-      captionStyle: brief.defaultCaptionStyle,
+      captionStyle: preset.captionStyle,
+      hookFont: preset.hookFont,
+      hookStyle: preset.hookStyle,
+      subtitleFont: preset.subtitleFont,
+      subtitleSize: preset.subtitleSize,
+      subtitleUppercase: preset.subtitleUppercase,
+      subtitlePositionY: preset.subtitlePositionY,
       persistentLabel: brief.optionalScreenLabel,
       showPersistentLabel: Boolean(brief.optionalScreenLabel),
       ctaBannerText: brief.requiredCta,
+      caption: enforceBriefCaption(prev.caption || brief.requiredCta || '', brief),
       hashtags: brief.requiredHashtags.length > 0 ? [...brief.requiredHashtags] : prev.hashtags,
     }));
   }, []);
@@ -406,6 +440,12 @@ export default function App() {
       bgmAssetId: built.bgmAssetId ?? prev.bgmAssetId,
       aspectRatio: built.aspectRatio,
       captionStyle: built.captionStyle,
+      hookFont: built.hookFont,
+      hookStyle: built.hookStyle,
+      subtitleFont: built.subtitleFont,
+      subtitleSize: built.subtitleSize,
+      subtitleUppercase: built.subtitleUppercase,
+      subtitlePositionY: built.subtitlePositionY,
       persistentLabel: built.persistentLabel,
       showPersistentLabel: built.showPersistentLabel,
       ctaBannerText: built.ctaBannerText,
@@ -419,8 +459,8 @@ export default function App() {
     if (built.clips[0]) setSelectedClipId(built.clips[0].id);
     setAutoEditNotice(
       built.trimmedForMaxDuration
-        ? `Timeline disusun (${built.clips.length} klip) & dipangkas otomatis ke batas durasi brief.`
-        : `Timeline disusun otomatis (${built.clips.length} klip) sesuai aturan brief!`
+        ? `Timeline disusun (${built.clips.length} klip), gaya font diselaraskan & dipangkas ke batas durasi brief.`
+        : `Timeline disusun otomatis (${built.clips.length} klip) + gaya viral sesuai brief!`
     );
   }, [readiness.canAutoEdit, activeBrief, assets, project]);
 
@@ -444,9 +484,9 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rawBrief }),
     });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data?.error || 'Gagal mengurai brief.');
-    return data as Partial<CampaignBrief> & { latencyMs?: number };
+    const parsed = await readJsonSafe<Partial<CampaignBrief> & { latencyMs?: number }>(response);
+    if (!parsed.ok || !parsed.data) throw new Error(parsed.error || 'Gagal mengurai brief.');
+    return parsed.data;
   }, []);
 
   const handleAiParseIntoActiveBrief = useCallback(
@@ -491,38 +531,60 @@ export default function App() {
           sourceTitle: project.title,
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error || 'Analisis gagal diproses.');
+      const res = await readJsonSafe<{
+        clips?: Array<Record<string, unknown>>;
+        latencyMs?: number;
+      }>(response);
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Analisis gagal diproses.');
       }
 
-      const firstClip = Array.isArray(data.clips) ? data.clips[0] : null;
+      const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
       if (firstClip) {
+        const cleanHook = scrubBannedWords(
+          String(firstClip.hookText || ''),
+          activeBrief.bannedWords
+        ).clean;
+        const rawSubs =
+          hasRealTranscript && Array.isArray(firstClip.subtitles)
+            ? firstClip.subtitles.map((s: Record<string, unknown>, i: number) => ({
+                id: `sub-ai-${Date.now()}-${i}`,
+                start: Math.max(0, Number(s.start) || i * 2.5),
+                end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
+                text: String(s.text || ''),
+                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+              }))
+            : [];
+        const viralSubs = rawSubs.length > 0 ? chunkSubtitlesForViral(rawSubs, 3) : [];
+        const enforcedCap = enforceBriefCaption(
+          String(firstClip.caption || project.caption),
+          activeBrief
+        );
+        const mergedTags = Array.from(
+          new Set([
+            ...activeBrief.requiredHashtags,
+            ...(Array.isArray(firstClip.hashtags)
+              ? firstClip.hashtags.map((h: unknown) => String(h))
+              : []),
+          ])
+        );
+
         setProject((prev) => ({
           ...prev,
-          hookText: String(firstClip.hookText || prev.hookText),
+          hookText: cleanHook || prev.hookText,
           showHookBanner: true,
-          caption: String(firstClip.caption || prev.caption),
-          hashtags:
-            Array.isArray(firstClip.hashtags) && firstClip.hashtags.length > 0
-              ? firstClip.hashtags.map((h: unknown) => String(h))
-              : prev.hashtags,
-          subtitles:
-            hasRealTranscript && Array.isArray(firstClip.subtitles) && firstClip.subtitles.length > 0
-              ? firstClip.subtitles.map((s: Record<string, unknown>, i: number) => ({
-                  id: `sub-ai-${Date.now()}-${i}`,
-                  start: Math.max(0, Number(s.start) || i * 3),
-                  end: Math.max(1, Number(s.end) || (i + 1) * 3),
-                  text: String(s.text || ''),
-                  highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-                }))
-              : prev.subtitles,
+          caption: enforcedCap,
+          hashtags: mergedTags.length > 0 ? mergedTags : prev.hashtags,
+          subtitles: viralSubs.length > 0 ? viralSubs : prev.subtitles,
         }));
-        const lat = typeof data.latencyMs === 'number' ? ` (${(data.latencyMs / 1000).toFixed(1)} dtk)` : '';
+        const lat =
+          typeof res.data.latencyMs === 'number'
+            ? ` (${(res.data.latencyMs / 1000).toFixed(1)} dtk)`
+            : '';
         setAnalyzeStatus(
-          hasRealTranscript
-            ? `Selesai${lat}: hook, caption & subtitle siap.`
-            : `Selesai${lat}: hook & caption siap (tanpa subtitle palsu).`
+          viralSubs.length > 0
+            ? `Selesai${lat}: hook, caption brief & ${viralSubs.length} subtitle pendek siap.`
+            : `Selesai${lat}: hook & caption sinkron brief siap (tanpa subtitle palsu).`
         );
       }
     } catch (err) {
@@ -531,7 +593,7 @@ export default function App() {
     } finally {
       setIsAnalyzing(false);
     }
-  }, [transcript, project.clips, project.title, activeBrief]);
+  }, [transcript, project.clips, project.title, project.caption, activeBrief]);
 
   const handleRewriteHookAi = useCallback(async () => {
     const response = await fetch('/api/rewrite-hook', {
@@ -540,21 +602,38 @@ export default function App() {
       body: JSON.stringify({
         currentHook: project.hookText,
         clipTitle: project.title,
+        briefTitle: activeBrief.title,
         briefObjective: activeBrief.objective || activeBrief.rawBrief,
         mode: activeBrief.mode,
         platform: activeBrief.allowedPlatforms.join(', '),
         requiredHashtags: activeBrief.requiredHashtags,
         requiredCta: activeBrief.requiredCta,
         bannedWords: activeBrief.bannedWords,
+        narratives: activeBrief.narratives,
+        recommendedHooks: activeBrief.recommendedHooks,
+        castList: activeBrief.castList,
+        optionalScreenLabel: activeBrief.optionalScreenLabel,
+        maxHookPercent: activeBrief.maxHookPercent,
+        minDuration: activeBrief.minDuration,
+        maxDuration: activeBrief.maxDuration,
       }),
     });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data?.error || 'Gagal membuat variasi hook.');
-    return data as {
+    const res = await readJsonSafe<{
       hooks: string[];
       caption: string;
       suggestedHashtags?: string[];
       latencyMs?: number;
+    }>(response);
+    if (!res.ok || !res.data) throw new Error(res.error || 'Gagal membuat variasi hook.');
+
+    const cleanHooks = (res.data.hooks || [])
+      .map((h) => scrubBannedWords(String(h), activeBrief.bannedWords).clean)
+      .filter(Boolean);
+    const enforcedCaption = enforceBriefCaption(res.data.caption || '', activeBrief);
+    return {
+      ...res.data,
+      hooks: cleanHooks,
+      caption: enforcedCaption,
     };
   }, [project.hookText, project.title, activeBrief]);
 
@@ -565,7 +644,333 @@ export default function App() {
     });
   }, [project]);
 
+  const handleSaveHookVariantsToQueue = useCallback(
+    (hooks: string[]) => {
+      const picked = hooks.map((h) => h.trim()).filter(Boolean).slice(0, 3);
+      if (picked.length === 0) return 0;
+      const labels = ['A', 'B', 'C'];
+      const now = Date.now();
+      const variants: SequenceProject[] = picked.map((hook, idx) => ({
+        ...project,
+        id: `proj-ab-${now}-${idx}`,
+        title: `${project.title.slice(0, 30)} · Hook ${labels[idx] || idx + 1}`,
+        hookText: hook,
+        showHookBanner: true,
+        createdAt: now + idx,
+      }));
+      setQueue((prev) => [...variants, ...prev]);
+      return variants.length;
+    },
+    [project]
+  );
+
+  const handleAutoSubtitleFromAudio = useCallback(async () => {
+    setAnalyzeError(null);
+    setAnalyzeStatus(null);
+    const candidateClip =
+      project.clips.find((c) => c.id === selectedClipId && c.category !== 'bumper') ??
+      project.clips.find((c) => c.category !== 'bumper') ??
+      project.clips[0];
+    if (!candidateClip) {
+      setAnalyzeError('Tambahkan minimal 1 video ke timeline untuk ekstrak subtitle otomatis.');
+      return;
+    }
+    const asset = assets.find((a) => a.id === candidateClip.assetId);
+    if (!asset) {
+      setAnalyzeError('File video sumber tidak ditemukan.');
+      return;
+    }
+
+    setIsExtractingAudio(true);
+    setAnalyzeStatus('Mengekstrak audio ringan dari video...');
+    try {
+      const extracted = await extractAudioWav16kBase64(asset.file, 120);
+      setAnalyzeStatus(
+        `Audio siap (${Math.round(extracted.sizeBytes / 1024)} KB, ${Math.round(extracted.sampleRate / 1000)} kHz) — menyusun subtitle AI...`
+      );
+      const response = await fetch('/api/analyze-brief', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          brief: activeBrief,
+          audioBase64: extracted.base64,
+          audioMimeType: extracted.mimeType,
+          durationSeconds: extracted.durationSec,
+          niche: activeBrief.mode,
+          sourceTitle: project.title,
+        }),
+      });
+      const res = await readJsonSafe<{
+        clips?: Array<Record<string, unknown>>;
+        latencyMs?: number;
+      }>(response);
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Gagal membuat subtitle dari suara video.');
+      }
+
+      const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
+      const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+      if (aiSubs.length === 0) {
+        setAnalyzeStatus('Tidak terdeteksi dialog ucapan yang jelas pada audio ini.');
+        return;
+      }
+
+      const mappedSubs = aiSubs.map((s: Record<string, unknown>, i: number) => ({
+        id: `sub-wav-${Date.now()}-${i}`,
+        start: Math.max(0, Number(s.start) || i * 2.5),
+        end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
+        text: String(s.text || ''),
+        highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+      }));
+      const viralSubs = chunkSubtitlesForViral(mappedSubs, 3);
+      const preset = getDefaultFontsForMode(activeBrief.mode);
+
+      setProject((prev) => ({
+        ...prev,
+        hookText:
+          prev.hookText.trim() ||
+          scrubBannedWords(String(firstClip?.hookText || ''), activeBrief.bannedWords).clean,
+        showHookBanner: prev.showHookBanner || Boolean(firstClip?.hookText),
+        caption: enforceBriefCaption(
+          prev.caption.trim() || String(firstClip?.caption || ''),
+          activeBrief
+        ),
+        subtitleFont: prev.subtitleFont ?? preset.subtitleFont,
+        captionStyle: preset.captionStyle,
+        subtitles: viralSubs,
+      }));
+      const lat =
+        typeof res.data.latencyMs === 'number'
+          ? ` (${(res.data.latencyMs / 1000).toFixed(1)} dtk)`
+          : '';
+      setAnalyzeStatus(`${viralSubs.length} baris subtitle pendek dibuat dari audio asli${lat}.`);
+    } catch (err) {
+      setAnalyzeError(
+        err instanceof Error ? err.message : 'Gagal mengekstrak audio dari file video.'
+      );
+      setAnalyzeStatus(null);
+    } finally {
+      setIsExtractingAudio(false);
+    }
+  }, [project.clips, project.title, selectedClipId, assets, activeBrief]);
+
+  const handleAutoJumpCutSilence = useCallback(async () => {
+    setPacingNotice(null);
+    if (project.clips.length === 0) {
+      setPacingNotice('Masukkan minimal 1 video ke timeline dulu.');
+      return;
+    }
+    setIsCuttingSilence(true);
+    try {
+      const nextClips: TimelineClip[] = [];
+      let totalSaved = 0;
+      for (const clip of project.clips) {
+        if (clip.category === 'bumper') {
+          nextClips.push(clip);
+          continue;
+        }
+        const asset = assets.find((a) => a.id === clip.assetId);
+        if (!asset) {
+          nextClips.push(clip);
+          continue;
+        }
+        try {
+          const detected = await detectClipSilenceIntervals(
+            asset.file,
+            clip.startTime,
+            clip.endTime
+          );
+          if (detected.intervals.length > 0 && detected.savedSec >= 0.4) {
+            totalSaved += detected.savedSec;
+            nextClips.push(...splitClipBySpeechIntervals(clip, detected.intervals));
+          } else {
+            nextClips.push(clip);
+          }
+        } catch {
+          nextClips.push(clip);
+        }
+      }
+
+      if (totalSaved >= 0.4) {
+        setProject((prev) => ({ ...prev, clips: nextClips }));
+        if (nextClips[0]) setSelectedClipId(nextClips[0].id);
+        setPacingNotice(
+          `Jeda hening dipangkas: hemat ${totalSaved.toFixed(1)} dtk (${nextClips.length} klip).`
+        );
+      } else {
+        setPacingNotice('Tidak ada jeda hening panjang (≥0.45 dtk) yang perlu dipotong.');
+      }
+    } finally {
+      setIsCuttingSilence(false);
+    }
+  }, [project.clips, assets]);
+
+  const handleApplyAutoPunchZoom = useCallback(() => {
+    if (project.clips.length === 0) {
+      setPacingNotice('Masukkan minimal 1 video ke timeline dulu.');
+      return;
+    }
+    const hasAnyZoom = project.clips.some((c) => c.category !== 'bumper' && c.zoom > 1.01);
+    setProject((prev) => ({
+      ...prev,
+      clips: hasAnyZoom
+        ? prev.clips.map((c) => ({ ...c, zoom: 1 }))
+        : applyAutoPunchZoom(prev.clips, 1.1),
+    }));
+    setPacingNotice(
+      hasAnyZoom
+        ? 'Zoom dinamis direset ke 1.0× normal.'
+        : 'Zoom dinamis 1.0× ↔ 1.1× aktif pada klip isi (bumper tetap 1.0×).'
+    );
+  }, [project.clips]);
+
+  const handleImportSrt = useCallback(
+    (rawText: string) => {
+      const parsed = parseSrtContent(rawText);
+      if (parsed.length === 0) return { count: 0 };
+      const chunked = chunkSubtitlesForViral(parsed, 3);
+      const preset = getDefaultFontsForMode(activeBrief.mode);
+      setProject((prev) => ({
+        ...prev,
+        subtitles: chunked,
+        captionStyle: preset.captionStyle,
+        subtitleFont: prev.subtitleFont ?? preset.subtitleFont,
+        subtitlePositionY: prev.subtitlePositionY || preset.subtitlePositionY,
+      }));
+      return { count: chunked.length };
+    },
+    [activeBrief.mode]
+  );
+
+  const handleChunkSubtitles = useCallback(() => {
+    const chunked = chunkSubtitlesForViral(project.subtitles, 3);
+    setProject((prev) => ({ ...prev, subtitles: chunked }));
+    return chunked.length;
+  }, [project.subtitles]);
+
+  const handleOneClickFullAutoCut = useCallback(async () => {
+    setPacingNotice(null);
+    if (project.clips.length === 0 && assets.filter((a) => a.kind === 'video').length === 0) {
+      setPacingNotice('Upload minimal 1 video dulu untuk potong & rapikan otomatis.');
+      return;
+    }
+    setIsCuttingSilence(true);
+    try {
+      // 1) Order & cap clips by brief rules when assets are available
+      const workingClipsInput =
+        assets.some((a) => a.kind === 'video') && readiness.canAutoEdit
+          ? autoBuildSequenceFromBrief(activeBrief, assets, project).clips
+          : [...project.clips];
+
+      // 2) Strip dead air / silence >= 0.45s on non-bumper clips
+      const cutClips: TimelineClip[] = [];
+      let totalSaved = 0;
+      for (const clip of workingClipsInput) {
+        if (clip.category === 'bumper') {
+          cutClips.push(clip);
+          continue;
+        }
+        const asset = assets.find((a) => a.id === clip.assetId);
+        if (!asset) {
+          cutClips.push(clip);
+          continue;
+        }
+        try {
+          const detected = await detectClipSilenceIntervals(
+            asset.file,
+            clip.startTime,
+            clip.endTime
+          );
+          if (detected.intervals.length > 0 && detected.savedSec >= 0.4) {
+            totalSaved += detected.savedSec;
+            cutClips.push(...splitClipBySpeechIntervals(clip, detected.intervals));
+          } else {
+            cutClips.push(clip);
+          }
+        } catch {
+          cutClips.push(clip);
+        }
+      }
+
+      // 3) Guarantee bumper stays strictly last + rhythmic 1.0x/1.1x punch-in zoom
+      const ordered = [...cutClips].sort((a, b) => {
+        if (a.category === 'bumper' && b.category !== 'bumper') return 1;
+        if (a.category !== 'bumper' && b.category === 'bumper') return -1;
+        return 0;
+      });
+      const zoomed = applyAutoPunchZoom(ordered, 1.1);
+
+      // 4) Sync viral font/style preset, chunk & clamp subtitles to new trimmed body duration, enforce brief caption
+      const preset = getDefaultFontsForMode(activeBrief.mode);
+      const bodyDuration = Math.max(
+        1,
+        zoomed
+          .filter((c) => c.category !== 'bumper')
+          .reduce((acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)), 0)
+      );
+      const rawChunkedSubs =
+        project.subtitles.length > 0 ? chunkSubtitlesForViral(project.subtitles, 3) : [];
+      const nextSubs = rawChunkedSubs
+        .filter((s) => s.start < bodyDuration - 0.15)
+        .map((s) => ({
+          ...s,
+          end: Number(Math.min(bodyDuration, s.end).toFixed(2)),
+        }))
+        .filter((s) => s.end > s.start + 0.15);
+      const enforcedCap = enforceBriefCaption(
+        project.caption || activeBrief.requiredCta || '',
+        activeBrief
+      );
+      const cleanHook = scrubBannedWords(
+        project.hookText.trim() || activeBrief.recommendedHooks[0] || '',
+        activeBrief.bannedWords
+      ).clean;
+
+      setProject((prev) => ({
+        ...prev,
+        clips: zoomed,
+        aspectRatio: activeBrief.aspectRatio,
+        captionStyle: preset.captionStyle,
+        hookFont: preset.hookFont,
+        hookStyle: preset.hookStyle,
+        subtitleFont: preset.subtitleFont,
+        subtitleSize: preset.subtitleSize,
+        subtitleUppercase: preset.subtitleUppercase,
+        subtitlePositionY: preset.subtitlePositionY,
+        subtitles: nextSubs,
+        hookText: cleanHook,
+        showHookBanner: Boolean(cleanHook),
+        caption: enforcedCap,
+        hashtags:
+          activeBrief.requiredHashtags.length > 0
+            ? Array.from(new Set([...activeBrief.requiredHashtags, ...prev.hashtags]))
+            : prev.hashtags,
+        persistentLabel: activeBrief.optionalScreenLabel,
+        showPersistentLabel: Boolean(activeBrief.optionalScreenLabel),
+        ctaBannerText: activeBrief.requiredCta,
+        suppressOverlaysOnBumper: true,
+      }));
+      if (zoomed[0]) setSelectedClipId(zoomed[0].id);
+
+      setPacingNotice(
+        `Selesai! ${zoomed.length} klip dirapikan` +
+          (totalSaved >= 0.4 ? ` (hemat ${totalSaved.toFixed(1)} dtk hening)` : '') +
+          `, zoom 1.1×, font ${preset.hookFont.toUpperCase()} & caption sinkron brief.`
+      );
+    } finally {
+      setIsCuttingSilence(false);
+    }
+  }, [project, assets, activeBrief, readiness.canAutoEdit]);
+
   const getCurrentPlayhead = useCallback(() => playheadRefValue.current, []);
+
+  const stageLoadingText = isCuttingSilence
+    ? 'Memotong jeda hening & merapikan klip...'
+    : isExtractingAudio
+      ? 'Mengekstrak suara & menyusun subtitle AI...'
+      : isAnalyzing
+        ? 'AI sedang menyinkronkan hook & brief...'
+        : null;
 
   return (
     <div className="flex min-h-screen flex-col bg-[#0B0C0E] text-[#F4F5F7] lg:h-screen lg:overflow-hidden">
@@ -614,7 +1019,7 @@ export default function App() {
             />
           </div>
 
-          <div className="order-1 flex min-w-0 flex-col lg:order-2 lg:min-h-0">
+          <div className="order-1 flex min-w-0 flex-col lg:order-2 lg:min-h-0 lg:overflow-y-auto">
             <PreviewStage
               project={project}
               assets={assets}
@@ -622,6 +1027,7 @@ export default function App() {
               readiness={readiness}
               selectedClipId={selectedClipId}
               maxHookPercent={activeBrief.maxHookPercent}
+              stageLoadingText={stageLoadingText}
               onSelectClip={setSelectedClipId}
               onUpdateClip={handleUpdateClip}
               onSplitClipAtTime={handleSplitClipAtTime}
@@ -641,13 +1047,24 @@ export default function App() {
             <InspectorPanel
               project={project}
               brief={activeBrief}
+              activeModeLabel={CLIPPING_MODE_META[activeBrief.mode].shortLabel}
               transcript={transcript}
               isAnalyzing={isAnalyzing}
+              isExtractingAudio={isExtractingAudio}
+              isCuttingSilence={isCuttingSilence}
+              pacingNotice={pacingNotice}
               analyzeStatus={analyzeStatus}
               analyzeError={analyzeError}
               getCurrentPlayhead={getCurrentPlayhead}
               onChangeTranscript={setTranscript}
               onRunAiAnalysis={handleRunAiAnalysis}
+              onAutoSubtitleFromAudio={handleAutoSubtitleFromAudio}
+              onAutoJumpCutSilence={handleAutoJumpCutSilence}
+              onApplyAutoPunchZoom={handleApplyAutoPunchZoom}
+              onOneClickFullAutoCut={handleOneClickFullAutoCut}
+              onImportSrt={handleImportSrt}
+              onChunkSubtitles={handleChunkSubtitles}
+              onSaveHookVariantsToQueue={handleSaveHookVariantsToQueue}
               onUpdateProject={handleUpdateProject}
               onSaveToQueue={handleSaveToQueue}
               onRewriteHookAi={handleRewriteHookAi}

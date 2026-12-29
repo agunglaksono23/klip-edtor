@@ -1,0 +1,126 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  chunkSubtitlesForViral,
+  enforceBriefCaption,
+  getDefaultFontsForMode,
+  OVERLAY_FONTS,
+  parseSrtContent,
+  scrubBannedWords,
+} from './overlayStyles';
+import type { CampaignBrief, ClippingMode } from '../types/clip';
+
+const sampleBrief: CampaignBrief = {
+  id: 'b-test',
+  title: 'Test Film Brief',
+  version: 'v2',
+  mode: 'film',
+  createdDate: '2026',
+  platform: 'Campaign',
+  allowedPlatforms: ['TikTok', 'Instagram'],
+  objective: 'Test',
+  rawBrief: 'Test',
+  aspectRatio: '9:16',
+  minDuration: 10,
+  maxDuration: 120,
+  maxHookPercent: 40,
+  requireReactionFootage: true,
+  requireMixingAsset: true,
+  requireBumperEnding: true,
+  bumperLabel: 'Bumper',
+  requiredHashtags: ['#MasaIndahLainnya', '#filmmasaindahlainnya'],
+  requiredCta: 'Nonton Masa Indah Lainnya 14 Januari 2027 di Bioskop',
+  optionalScreenLabel: '',
+  bannedWords: ['falcon', '@falcon', '#falcon', 'remake', 'hoaks'],
+  narratives: [],
+  recommendedHooks: [],
+  castList: [],
+  materialSlots: [],
+  defaultCaptionStyle: 'bold-pop',
+};
+
+test('parseSrtContent handles comma/dot timestamps, HTML tags, and multiline cues', () => {
+  const srt = `\uFEFF1\r\n00:00:00,000 --> 00:00:03,200\r\n<i>Halo semua</i> penonton\r\nsetia bioskop\r\n\r\n2\n00:00:03.500 --> 00:00:06.800\nChemistry Tora & Vino pecah banget!\n\nINVALID BLOCK\n\n3\n00:00:08,000 --> 00:00:07,000\nReversed ignored\n`;
+  const parsed = parseSrtContent(srt);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].text, 'Halo semua penonton setia bioskop');
+  assert.equal(parsed[0].start, 0);
+  assert.equal(parsed[0].end, 3.2);
+  assert.equal(parsed[1].start, 3.5);
+  assert.equal(parsed[1].end, 6.8);
+});
+
+test('chunkSubtitlesForViral splits sentences into <=3-word balanced chunks preserving timing', () => {
+  const input = [
+    { id: 's1', start: 0, end: 6, text: 'Dua orang dari dunia yang berbeda jauh justru jadi sahabat terbaik' },
+  ];
+  const chunks = chunkSubtitlesForViral(input, 3);
+  assert.ok(chunks.length >= 3);
+  assert.equal(chunks[0].start, 0);
+  assert.equal(chunks[chunks.length - 1].end, 6);
+  for (let i = 0; i < chunks.length; i++) {
+    const wc = chunks[i].text.split(/\s+/).length;
+    assert.ok(wc >= 1 && wc <= 3, `Expected 1..3 words, got ${wc}: "${chunks[i].text}"`);
+    assert.ok(chunks[i].end > chunks[i].start, 'Each chunk must have positive duration');
+    if (i > 0) assert.ok(chunks[i].start >= chunks[i - 1].end - 0.01, 'Chunks must stay ordered');
+  }
+});
+
+test('scrubBannedWords removes bare words, @mentions, and #hashtags cleanly', () => {
+  const res = scrubBannedWords(
+    'Film remake keren dari @falcon dan #falcon yang wajib ditonton!',
+    ['falcon', '@falcon', '#falcon', 'remake']
+  );
+  assert.equal(res.clean.toLowerCase().includes('falcon'), false);
+  assert.equal(res.clean.toLowerCase().includes('remake'), false);
+  assert.ok(res.clean.includes('keren'));
+  assert.ok(res.removed.length >= 3);
+});
+
+test('enforceBriefCaption guarantees zero banned words, required CTA, and required hashtags', () => {
+  const raw = 'Film remake kocak dari @falcon banget!';
+  const out = enforceBriefCaption(raw, sampleBrief);
+  assert.equal(out.toLowerCase().includes('falcon'), false);
+  assert.equal(out.toLowerCase().includes('remake'), false);
+  assert.ok(out.includes('Nonton Masa Indah Lainnya 14 Januari 2027 di Bioskop'));
+  assert.ok(out.includes('#MasaIndahLainnya'));
+  assert.ok(out.includes('#filmmasaindahlainnya'));
+});
+
+test('all clipping modes map to valid font/style presets', () => {
+  const modes: ClippingMode[] = ['universal', 'film', 'podcast', 'reaksi', 'gaming', 'affiliate', 'custom'];
+  for (const mode of modes) {
+    const preset = getDefaultFontsForMode(mode);
+    assert.ok(OVERLAY_FONTS[preset.hookFont]);
+    assert.ok(OVERLAY_FONTS[preset.subtitleFont]);
+    assert.ok(preset.subtitlePositionY >= 0.5 && preset.subtitlePositionY <= 0.8);
+  }
+});
+
+test('150-iteration stress test for SRT parsing + viral chunking + banned-word scrubbing', () => {
+  const sampleWords = ['Tora', 'Vino', 'bikin', 'ngakak', 'dan', 'terharu', 'banget', 'di', 'bioskop', '14', 'Januari'];
+  for (let i = 0; i < 150; i++) {
+    const len = 2 + (i % 12);
+    const words = Array.from({ length: len }, (_, k) => sampleWords[(i + k) % sampleWords.length]);
+    const dur = 1.5 + (i % 8);
+    const start = i * 0.5;
+    const end = start + dur;
+    const chunked = chunkSubtitlesForViral(
+      [{ id: `t-${i}`, start, end, text: words.join(' ') }],
+      3
+    );
+    assert.ok(chunked.length >= 1);
+    assert.equal(chunked[0].start, Number(start.toFixed(2)));
+    assert.equal(chunked[chunked.length - 1].end, Number(end.toFixed(2)));
+    for (const c of chunked) {
+      assert.ok(c.text.split(/\s+/).length <= 3);
+      assert.ok(c.end > c.start);
+    }
+
+    const polluted = `${words.join(' ')} remake @falcon #falcon`;
+    const clean = enforceBriefCaption(polluted, sampleBrief);
+    assert.equal(clean.toLowerCase().includes('falcon'), false);
+    assert.equal(clean.toLowerCase().includes('remake'), false);
+    assert.ok(clean.includes('#MasaIndahLainnya'));
+  }
+});

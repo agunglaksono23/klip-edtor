@@ -5,10 +5,17 @@ import {
   composeFullCaption,
   formatBytes,
   generateSrtContent,
+  getCanvasDimensions,
   getSequenceDuration,
   validateProjectAgainstBrief,
 } from '../utils/briefEngine';
-import { exportSequenceToVideo, type ExportProgress, type ExportResult } from '../utils/videoExporter';
+import {
+  exportSequenceToVideo,
+  isMp4RecordingSupported,
+  type ExportFormatPreference,
+  type ExportProgress,
+  type ExportResult,
+} from '../utils/videoExporter';
 
 interface ExportModalProps {
   open: boolean;
@@ -26,6 +33,7 @@ export function ExportModal({
   onClose,
 }: ExportModalProps) {
   const [resolution, setResolution] = useState<720 | 1080>(720);
+  const [format, setFormat] = useState<ExportFormatPreference>('webm');
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
@@ -58,6 +66,9 @@ export function ExportModal({
 
   const compliance = validateProjectAgainstBrief(project, brief);
   const totalDuration = getSequenceDuration(project.clips);
+  const dims720 = getCanvasDimensions(project.aspectRatio, 720);
+  const dims1080 = getCanvasDimensions(project.aspectRatio, 1080);
+  const mp4Supported = isMp4RecordingSupported();
 
   const handleDownloadSrt = () => {
     const srt = generateSrtContent(project.subtitles, totalDuration);
@@ -86,6 +97,7 @@ export function ExportModal({
         startSec: c.startTime,
         endSec: c.endTime,
         fitMode: c.fitMode,
+        zoom: c.zoom,
       })),
       hookText: project.hookText,
       cta: project.ctaBannerText,
@@ -126,6 +138,7 @@ export function ExportModal({
         project,
         assets,
         resolution,
+        format,
         previewCanvas: liveCanvasRef.current,
         shouldCancel: () => cancelRef.current,
         onProgress: (info) => setProgress(info),
@@ -163,7 +176,7 @@ export function ExportModal({
               onClose();
             }}
             aria-label="Tutup dialog ekspor"
-            className="rounded-md p-1 text-[#A1A1AA] hover:bg-[#1F2229] hover:text-[#F4F4F5]"
+            className="rounded-md p-1 text-[#9CA3B0] hover:bg-[#181B21] hover:text-[#F4F5F7]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -171,68 +184,111 @@ export function ExportModal({
 
         <div className="space-y-4 p-5">
           <div className="flex items-baseline justify-between gap-2">
-            <p className="truncate text-sm font-semibold text-[#F4F4F5]">{project.title}</p>
-            <p className="shrink-0 font-mono text-[11px] text-[#A1A1AA] tabular-nums">
+            <p className="truncate text-sm font-semibold text-[#F4F5F7]">{project.title}</p>
+            <p className="shrink-0 font-mono text-[11px] text-[#9CA3B0] tabular-nums">
               {project.clips.length} klip · {totalDuration.toFixed(1)} dtk · {project.aspectRatio}
             </p>
           </div>
 
           {!compliance.ready && project.clips.length > 0 && (
-            <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 px-3 py-2 text-xs text-[#FCD34D]">
+            <div className="rounded-lg border border-[#F59E0B]/35 bg-[#1D160B] px-3 py-2 text-xs text-[#FCD34D]">
               {compliance.totalCount - compliance.passedCount} aturan brief belum lengkap — tetap bisa dirender sebagai draf.
             </div>
           )}
 
-          {/* Resolution selector */}
+          {/* Resolution selector with exact pixel dimensions */}
           <div className="grid grid-cols-2 gap-2">
-            {([720, 1080] as const).map((res) => (
+            {([720, 1080] as const).map((res) => {
+              const d = res === 720 ? dims720 : dims1080;
+              return (
+                <button
+                  key={res}
+                  type="button"
+                  disabled={exporting}
+                  onClick={() => setResolution(res)}
+                  className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                    resolution === res
+                      ? 'border-[#FF5A1F] bg-[#181B21] text-[#F4F5F7]'
+                      : 'border-[#232730] bg-[#0B0C0E] text-[#9CA3B0] hover:text-[#F4F5F7]'
+                  }`}
+                >
+                  <span className="block font-mono font-semibold tabular-nums">
+                    {res === 720 ? 'HD 720p' : 'Full HD 1080p'} · {d.width}×{d.height}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-[#6E7685]">
+                    {res === 720 ? 'Cepat & stabil untuk Reels/TikTok' : 'Tajam maksimal (30 fps)'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Output format selector */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[#9CA3B0]">Format File</span>
+              {!mp4Supported && (
+                <span className="text-[#6E7685]">Browser ini pakai WebM stabil</span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
               <button
-                key={res}
                 type="button"
                 disabled={exporting}
-                onClick={() => setResolution(res)}
-                className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
-                  resolution === res
-                    ? 'border-[#FF6B2C] bg-[#181A1F] text-[#F4F4F5]'
-                    : 'border-[#23262E] bg-[#0A0B0D] text-[#A1A1AA] hover:text-[#F4F4F5]'
+                onClick={() => setFormat('webm')}
+                className={`rounded-lg border px-3 py-1.5 text-left text-xs transition-colors ${
+                  format === 'webm'
+                    ? 'border-[#FF5A1F] bg-[#181B21] text-[#F4F5F7]'
+                    : 'border-[#232730] bg-[#0B0C0E] text-[#9CA3B0] hover:text-[#F4F5F7]'
                 }`}
               >
-                <span className="block font-mono font-semibold tabular-nums">
-                  {res === 720 ? 'HD Cepat (720p)' : 'Full HD (1080p)'}
-                </span>
-                <span className="mt-0.5 block text-[11px] text-[#71717A]">
-                  {res === 720 ? 'Paling lancar & cepat' : 'Ukuran file lebih besar'}
+                <span className="font-mono font-semibold">WebM (Stabil)</span>
+                <span className="ml-1.5 text-[10px] text-[#6E7685]">VP9/VP8</span>
+              </button>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => setFormat('mp4')}
+                className={`rounded-lg border px-3 py-1.5 text-left text-xs transition-colors ${
+                  format === 'mp4'
+                    ? 'border-[#FF5A1F] bg-[#181B21] text-[#F4F5F7]'
+                    : 'border-[#232730] bg-[#0B0C0E] text-[#9CA3B0] hover:text-[#F4F5F7]'
+                }`}
+              >
+                <span className="font-mono font-semibold">MP4 (Beta)</span>
+                <span className="ml-1.5 text-[10px] text-[#6E7685]">
+                  {mp4Supported ? 'H.264' : 'Auto WebM'}
                 </span>
               </button>
-            ))}
+            </div>
           </div>
 
           {/* Live Rendering Preview Canvas (visible while exporting so user sees real smooth frames!) */}
           <div className={exporting ? 'flex justify-center' : 'hidden'}>
             <canvas
               ref={liveCanvasRef}
-              className="max-h-[240px] w-auto rounded-lg border border-[#23262E] bg-black shadow-lg"
+              className="max-h-[240px] w-auto rounded-lg border border-[#232730] bg-black shadow-lg"
             />
           </div>
 
           {exporting && progress && (
-            <div className="space-y-1.5 rounded-lg bg-[#181A1F] p-3">
-              <div className="flex items-center justify-between gap-2 text-xs text-[#F4F4F5]">
+            <div className="space-y-1.5 rounded-lg bg-[#181B21] p-3">
+              <div className="flex items-center justify-between gap-2 text-xs text-[#F4F5F7]">
                 <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#FF6B2C]" aria-hidden="true" />
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#FF5A1F]" aria-hidden="true" />
                   <span className="truncate">
                     Klip {progress.clipIndex}/{progress.clipCount}: {progress.currentClipTitle}
                   </span>
                 </span>
                 <span className="shrink-0 font-mono tabular-nums">{Math.round(progress.percent)}%</span>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#272A33]">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#232730]">
                 <div
-                  className="h-full rounded-full bg-[#FF6B2C] transition-all duration-150"
+                  className="h-full rounded-full bg-[#FF5A1F] transition-all duration-150"
                   style={{ width: `${progress.percent}%` }}
                 />
               </div>
-              <p className="font-mono text-[11px] text-[#A1A1AA] tabular-nums">
+              <p className="font-mono text-[11px] text-[#9CA3B0] tabular-nums">
                 {progress.elapsedSec.toFixed(1)}/{progress.totalSec.toFixed(1)} dtk · {progress.fps} fps · {formatBytes(progress.encodedBytes)}
               </p>
             </div>
@@ -253,18 +309,21 @@ export function ExportModal({
                 playsInline
                 className="mx-auto max-h-[240px] w-auto rounded-md bg-black"
               />
+              {result.fallbackNotice && (
+                <p className="text-[11px] text-[#FCD34D]">{result.fallbackNotice}</p>
+              )}
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-medium text-[#86EFAC]">
-                  Selesai · {formatBytes(result.sizeBytes)} · {result.renderedFrames} frame
+                  Selesai · {result.width}×{result.height} · {formatBytes(result.sizeBytes)} · {result.renderedFrames} frame
                 </span>
-                <span className="font-mono text-[11px] text-[#A1A1AA]">
+                <span className="font-mono text-[11px] text-[#9CA3B0]">
                   .{result.extension.toUpperCase()}
                 </span>
               </div>
               <a
                 href={resultUrl}
                 download={`${project.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${result.extension}`}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#22C55E] px-4 py-2 text-xs font-semibold text-[#0A0B0D] hover:bg-[#4ADE80]"
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#22C55E] px-4 py-2 text-xs font-semibold text-[#0B0C0E] hover:bg-[#4ADE80]"
               >
                 <Download className="h-4 w-4" aria-hidden="true" />
                 Unduh Video Final (.{result.extension.toUpperCase()})
@@ -272,11 +331,11 @@ export function ExportModal({
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-2 border-t border-[#23262E] pt-3">
+          <div className="grid grid-cols-3 gap-2 border-t border-[#232730] pt-3">
             <button
               type="button"
               onClick={handleDownloadSrt}
-              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#23262E] bg-[#181A1F] px-2 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#FF6B2C]"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-xs font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
             >
               <FileText className="h-3.5 w-3.5" aria-hidden="true" />
               .SRT
@@ -284,7 +343,7 @@ export function ExportModal({
             <button
               type="button"
               onClick={handleDownloadEdl}
-              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#23262E] bg-[#181A1F] px-2 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#FF6B2C]"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-xs font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
             >
               <FileCode className="h-3.5 w-3.5" aria-hidden="true" />
               EDL JSON
@@ -292,7 +351,7 @@ export function ExportModal({
             <button
               type="button"
               onClick={handleCopyCaption}
-              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#23262E] bg-[#181A1F] px-2 py-1.5 text-xs font-medium text-[#F4F4F5] hover:border-[#FF6B2C]"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-xs font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
             >
               {copiedCaption ? (
                 <>
@@ -309,14 +368,14 @@ export function ExportModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-[#23262E] px-5 py-3">
+        <div className="flex items-center justify-end gap-2 border-t border-[#232730] px-5 py-3">
           <button
             type="button"
             onClick={() => {
               cancelRef.current = true;
               onClose();
             }}
-            className="rounded-lg border border-[#23262E] px-4 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#F4F4F5]"
+            className="rounded-lg border border-[#232730] px-4 py-1.5 text-xs font-medium text-[#9CA3B0] hover:text-[#F4F5F7]"
           >
             {exporting ? 'Batalkan' : 'Tutup'}
           </button>
@@ -324,7 +383,7 @@ export function ExportModal({
             type="button"
             disabled={exporting || project.clips.length === 0}
             onClick={handleStartRender}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#FF6B2C] px-4 py-1.5 text-xs font-semibold text-[#0A0B0D] hover:bg-[#FF824D] disabled:opacity-45"
+            className="inline-flex items-center gap-2 rounded-lg bg-[#FF5A1F] px-4 py-1.5 text-xs font-semibold text-[#0B0C0E] hover:bg-[#FF7340] disabled:opacity-45"
           >
             {exporting ? 'Merender...' : resultUrl ? 'Render Ulang' : 'Mulai Render'}
           </button>

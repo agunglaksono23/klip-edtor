@@ -68,8 +68,36 @@ function sanitizeJsonText(text: string): string {
   return trimmed;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function scrubServerText(text: string, bannedWords: string[]): string {
+  let clean = text;
+  const sorted = Array.from(new Set(bannedWords.map((w) => w.trim()).filter((w) => w.length >= 2))).sort(
+    (a, b) => b.length - a.length
+  );
+  for (const term of sorted) {
+    const isPrefixed = term.startsWith('@') || term.startsWith('#');
+    const pat = isPrefixed
+      ? new RegExp(`${escapeRegExp(term)}(?=$|[\\s.,!?;:)"'])`, 'gi')
+      : new RegExp(`(?<=^|[\\s.,!?;:("'#@])${escapeRegExp(term)}(?=$|[\\s.,!?;:)"'])`, 'gi');
+    clean = clean.replace(pat, '');
+  }
+  return clean.replace(/[ \t]{2,}/g, ' ').replace(/\s+([.,!?;:])/g, '$1').trim();
+}
+
 const app = express();
 app.use(express.json({ limit: '16mb' }));
+app.use((err: { type?: string; status?: number }, _req: Request, res: Response, next: express.NextFunction) => {
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    res.status(413).json({
+      error: 'Ukuran audio/data terlalu besar untuk server. Potong durasi klip terlebih dahulu.',
+    });
+    return;
+  }
+  next(err);
+});
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
@@ -153,32 +181,78 @@ app.post('/api/parse-brief', async (req: Request, res: Response) => {
   }
 });
 
-// 2. Ultra-fast hook + caption generator (sub-second on gemini-3.5-flash-lite!)
+// 2. Ultra-fast brief-synced hook + caption generator (sub-second on gemini-3.5-flash-lite!)
 app.post('/api/rewrite-hook', async (req: Request, res: Response) => {
   const t0 = Date.now();
   try {
     const {
       currentHook,
       clipTitle,
+      briefTitle,
       briefObjective,
       mode,
       platform,
       requiredHashtags,
       requiredCta,
       bannedWords,
+      narratives,
+      recommendedHooks,
+      castList,
+      optionalScreenLabel,
+      maxHookPercent,
+      minDuration,
+      maxDuration,
     } = req.body ?? {};
 
-    if (!clipTitle && !currentHook && !briefObjective) {
+    if (!clipTitle && !currentHook && !briefObjective && !briefTitle) {
       res.status(400).json({ error: 'Isi judul klip, hook, atau ringkasan brief terlebih dahulu.' });
       return;
     }
 
+    const bannedList = Array.isArray(bannedWords)
+      ? bannedWords.map((b: unknown) => String(b).trim()).filter(Boolean)
+      : [];
+    const reqTags = Array.isArray(requiredHashtags)
+      ? requiredHashtags.map((t: unknown) => String(t).trim()).filter(Boolean)
+      : [];
+    const narList = Array.isArray(narratives)
+      ? narratives.map((n: unknown) => String(n).trim()).filter(Boolean).slice(0, 6)
+      : [];
+    const refHooks = Array.isArray(recommendedHooks)
+      ? recommendedHooks.map((h: unknown) => String(h).trim()).filter(Boolean).slice(0, 5)
+      : [];
+    const cast = Array.isArray(castList)
+      ? castList.map((c: unknown) => String(c).trim()).filter(Boolean).slice(0, 10)
+      : [];
+
     const ai = getGeminiClient();
     const interaction = await ai.interactions.create({
       model: FAST_MODEL,
-      system_instruction:
-        'Kamu penulis hook video pendek Indonesia (TikTok, Reels, Shorts) untuk semua jenis konten: podcast, reaksi, film, gaming, affiliate, edukasi. Hasilkan 4 hook pembuka berbeda (tajam, natural, maks 10 kata) dan 1 caption siap posting yang patuh CTA, hashtag, dan larangan.',
-      input: `Mode Konten: ${String(mode || 'universal')}\nJudul Klip: ${String(clipTitle || '-')}\nHook Saat Ini: ${String(currentHook || '-')}\nBrief / Konteks: ${String(briefObjective || '-')}\nPlatform: ${String(platform || 'TikTok, Instagram, Shorts')}\nHashtag Wajib: ${Array.isArray(requiredHashtags) && requiredHashtags.length ? requiredHashtags.join(', ') : '-'}\nCTA Wajib: ${String(requiredCta || '-')}\nKata Terlarang: ${Array.isArray(bannedWords) && bannedWords.length ? bannedWords.join(', ') : '-'}`,
+      system_instruction: `Kamu spesialis hook viral video pendek Indonesia (TikTok, Reels, Shorts) untuk kampanye clipping.
+Buat 4 hook pembuka yang tajam, natural, dan siap tampil di layar 3 detik pertama:
+1) Pola Kontras / Plot Twist (maks 8 kata)
+2) Pola In Media Res / Kalimat Langsung (maks 8 kata)
+3) Pola Curiosity Gap / Bikin Penasaran (maks 9 kata)
+4) Pola Spesifik / Reaksi Nyata (maks 9 kata)
+ATURAN WAJIB:
+- Sinkron 100% dengan brief, narasi, cast, dan mode kampanye.
+- JANGAN tulis kalimat generik membosankan ("Jangan lupa tonton", "Video ini seru banget").
+- JANGAN sebut atau selipkan kata/tag/@akun terlarang.
+- Caption harus menyertakan CTA wajib & hashtag wajib persis bila ada.`,
+      input: `Campaign: ${String(briefTitle || '-')}
+Mode Konten: ${String(mode || 'universal')}
+Durasi Target: ${Number(minDuration) || 10}–${Number(maxDuration) || 60} detik (Hook luar maks ${Number(maxHookPercent) || 40}%)
+Judul Klip: ${String(clipTitle || '-')}
+Hook Saat Ini: ${String(currentHook || '-')}
+Brief / Tujuan: ${String(briefObjective || '-').slice(0, 1800)}
+Label Layar: ${String(optionalScreenLabel || '-')}
+Narasi Wajib/Rekomendasi: ${narList.length ? narList.join(' | ') : '-'}
+Cast / Tokoh: ${cast.length ? cast.join(', ') : '-'}
+Referensi Hook Brief: ${refHooks.length ? refHooks.join(' | ') : '-'}
+Platform: ${String(platform || 'TikTok, Instagram, Shorts')}
+Hashtag Wajib: ${reqTags.length ? reqTags.join(' ') : '-'}
+CTA Wajib: ${String(requiredCta || '-')}
+KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(', ') : '-'}`,
       generation_config: {
         thinking_level: 'minimal',
       },
@@ -198,8 +272,31 @@ app.post('/api/rewrite-hook', async (req: Request, res: Response) => {
       },
     });
 
-    const parsed = JSON.parse(sanitizeJsonText(interaction.output_text ?? '{}'));
-    res.json({ ...parsed, latencyMs: Date.now() - t0 });
+    const parsed = JSON.parse(sanitizeJsonText(interaction.output_text ?? '{}')) as {
+      hooks?: unknown[];
+      caption?: unknown;
+      suggestedHashtags?: unknown[];
+    };
+
+    const cleanHooks = Array.isArray(parsed.hooks)
+      ? parsed.hooks
+          .map((h) => scrubServerText(String(h ?? ''), bannedList))
+          .filter((h) => h.length >= 4)
+          .slice(0, 4)
+      : [];
+    const cleanCaption = scrubServerText(String(parsed.caption ?? ''), bannedList);
+    const cleanTags = Array.isArray(parsed.suggestedHashtags)
+      ? parsed.suggestedHashtags
+          .map((t) => scrubServerText(String(t ?? ''), bannedList))
+          .filter((t) => t.length >= 2)
+      : [];
+
+    res.json({
+      hooks: cleanHooks,
+      caption: cleanCaption,
+      suggestedHashtags: cleanTags,
+      latencyMs: Date.now() - t0,
+    });
   } catch (err) {
     const mapped = mapGeminiError(err);
     res.status(mapped.status).json({ error: mapped.message });
@@ -245,19 +342,30 @@ app.post('/api/analyze-brief', async (req: Request, res: Response) => {
       ? brief.bannedWords.filter(Boolean).join(', ')
       : '';
 
+    const narratives = Array.isArray(brief.narratives)
+      ? brief.narratives.filter(Boolean).slice(0, 5).join(' | ')
+      : '';
+    const castList = Array.isArray(brief.castList)
+      ? brief.castList.filter(Boolean).slice(0, 10).join(', ')
+      : '';
+    const maxHookPct = Number(brief.maxHookPercent) || 40;
+
     const systemInstruction = `Kamu editor video vertikal profesional untuk semua niche clipping Indonesia (podcast, reaksi, film, gaming, affiliate, edukasi).
 Aturan ketat:
-- Durasi target ${minClip}-${maxClip} detik (maks total sumber ${maxDuration} detik).
-- Hook pembuka maksimal 9 kata, langsung memicu rasa penasaran tanpa clickbait bohong.
-- Field subtitles: HANYA isi jika ada transkrip dialog/audio nyata. Jika hanya berisi catatan nama klip tanpa dialog, kembalikan array kosong []. JANGAN mengarang subtitle dan JANGAN pernah menaruh instruksi brief ke dalam subtitle!
+- Durasi target ${minClip}-${maxClip} detik (maks total sumber ${maxDuration} detik, hook luar maks ${maxHookPct}%).
+- Hook pembuka maksimal 8 kata, tajam (kontras / in media res / rasa penasaran) dan sinkron 100% dengan brief.
+- Field subtitles: HANYA isi jika ada transkrip dialog/audio nyata. Pecah per 2–4 kata per baris agar ritme cepat gaya TikTok/Reels. Jika hanya berisi catatan nama klip tanpa dialog, kembalikan array kosong []. JANGAN mengarang subtitle dan JANGAN pernah menaruh instruksi brief ke dalam subtitle!
 - Masukkan hashtag wajib (${requiredHashtags || 'bebas'}) & CTA wajib (${brief.requiredCta || 'bebas'}) di caption.
-- Hindari kata terlarang: ${bannedWords || 'tidak ada'}.`;
+- Hindari kata/tag terlarang: ${bannedWords || 'tidak ada'}.`;
 
-    const promptText = `Mode: ${String(brief.mode || niche || 'universal')}
+    const promptText = `Campaign: ${String(brief.title || '-')}
+Mode: ${String(brief.mode || niche || 'universal')}
 Judul: ${String(sourceTitle || 'Klip')}
 Durasi: ${maxDuration}s
 Brief: ${String(brief.objective || brief.rawBrief || '-').slice(0, 2000)}
-${hasTranscript ? `\nTranskrip / Catatan:\n${transcript.trim().slice(0, 10000)}` : '\nAnalisis dari audio terlampir.'}`;
+${narratives ? `Narasi: ${narratives}` : ''}
+${castList ? `Cast / Tokoh: ${castList}` : ''}
+${hasTranscript ? `\nTranskrip / Catatan:\n${transcript.trim().slice(0, 10000)}` : '\nTranskripsikan dialog nyata dari audio terlampir ke subtitle pendek 2–4 kata dengan timestamp detik yang presisi.'}`;
 
     const inputBlocks: Array<
       | { type: 'text'; text: string }

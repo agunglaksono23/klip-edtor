@@ -2,12 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Disc3,
   Eye,
   EyeOff,
   Film,
+  Heart,
+  Loader2,
   Maximize2,
+  MessageCircle,
   Minimize2,
   Play,
+  Share2,
   Upload,
 } from 'lucide-react';
 import type {
@@ -24,8 +29,13 @@ import {
   getActiveWordIndex,
   getSequenceDuration,
   resolveSlotFast,
+  shouldWarnHeavyFile,
   type MaterialReadinessResult,
 } from '../utils/briefEngine';
+import {
+  getOverlayFontCanvas,
+  SUBTITLE_SIZE_SCALE,
+} from '../utils/overlayStyles';
 import { TimelineDock } from './TimelineDock';
 
 interface PreviewStageProps {
@@ -35,6 +45,7 @@ interface PreviewStageProps {
   readiness: MaterialReadinessResult;
   selectedClipId: string | null;
   maxHookPercent: number;
+  stageLoadingText?: string | null;
   onSelectClip: (clipId: string) => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
   onSplitClipAtTime: (seqTime: number) => void;
@@ -72,6 +83,7 @@ export function PreviewStage({
   readiness,
   selectedClipId,
   maxHookPercent,
+  stageLoadingText,
   onSelectClip,
   onUpdateClip,
   onSplitClipAtTime,
@@ -99,6 +111,29 @@ export function PreviewStage({
   const [isMuted, setIsMuted] = useState(false);
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const bufferingTimerRef = useRef<number | null>(null);
+
+  const scheduleBuffering = useCallback((next: boolean, delayMs = 120) => {
+    if (bufferingTimerRef.current !== null) {
+      window.clearTimeout(bufferingTimerRef.current);
+      bufferingTimerRef.current = null;
+    }
+    if (!next) {
+      setIsBuffering(false);
+      return;
+    }
+    bufferingTimerRef.current = window.setTimeout(() => {
+      setIsBuffering(true);
+      bufferingTimerRef.current = null;
+    }, delayMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (bufferingTimerRef.current !== null) window.clearTimeout(bufferingTimerRef.current);
+    };
+  }, []);
 
   const isScrubbingRef = useRef(false);
   const lastScrubSeekRef = useRef(0);
@@ -710,9 +745,28 @@ export function PreviewStage({
 
   const showMissingBanner =
     assets.length > 0 && !readiness.canAutoEdit && readiness.warningMessage;
+  const heavyFileWarning = activeAsset
+    ? shouldWarnHeavyFile({
+        sizeBytes: activeAsset.sizeBytes,
+        width: activeAsset.width,
+        height: activeAsset.height,
+      })
+    : null;
+
+  const hookFontMeta = getOverlayFontCanvas(project.hookFont ?? 'montserrat');
+  const subFontMeta = getOverlayFontCanvas(project.subtitleFont ?? 'poppins');
+  const subScale = SUBTITLE_SIZE_SCALE[project.subtitleSize ?? 'md'];
+  const subUpper = Boolean(project.subtitleUppercase);
+  const hookUpper =
+    project.hookFont === 'anton' ||
+    project.hookFont === 'bebas' ||
+    project.hookStyle === 'impact-bar';
 
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#0B0C0E]">
+    <main
+      data-testid="studio-middle-scroll"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[#0B0C0E]"
+    >
       {bgmAsset && (
         <audio ref={bgmAudioRef} src={bgmAsset.objectUrl} loop preload="auto" className="hidden" />
       )}
@@ -799,6 +853,17 @@ export function PreviewStage({
         </div>
       </div>
 
+      {/* Honest 4K / Heavy File warning strip */}
+      {heavyFileWarning && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center gap-2 border-b border-[#3A4150] bg-[#181B21] px-3 py-1 text-[11px] text-[#E2E8F0]"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+          <span className="truncate">{heavyFileWarning}</span>
+        </div>
+      )}
+
       {/* Clear inline warning strip when uploaded materials don't satisfy the active brief */}
       {showMissingBanner && (
         <div
@@ -821,8 +886,8 @@ export function PreviewStage({
         </div>
       )}
 
-      {/* Pure Matte Obsidian Double-Buffered Video Stage */}
-      <div className="relative flex min-h-[300px] flex-1 items-center justify-center overflow-hidden bg-[#0B0C0E] p-3 sm:p-5">
+      {/* Pure Matte Obsidian Double-Buffered Video Stage (scrollable container!) */}
+      <div className="relative flex h-[clamp(300px,58vh,540px)] shrink-0 items-center justify-center bg-[#0B0C0E] p-3 sm:p-5">
         {project.clips.length === 0 ? (
           <div
             style={stageAspectStyle}
@@ -877,16 +942,41 @@ export function PreviewStage({
                   preload="auto"
                   data-deck={idx}
                   data-active={isActive ? 'true' : 'false'}
-                  onSeeked={() => handleDeckSeeked(idx)}
+                  onLoadStart={() => {
+                    if (isActive) scheduleBuffering(true, 180);
+                  }}
+                  onWaiting={() => {
+                    if (isActive) scheduleBuffering(true, 120);
+                  }}
+                  onStalled={() => {
+                    if (isActive) scheduleBuffering(true, 180);
+                  }}
+                  onSeeking={() => {
+                    if (isActive) scheduleBuffering(true, 180);
+                  }}
+                  onSeeked={() => {
+                    if (isActive) scheduleBuffering(false);
+                    handleDeckSeeked(idx);
+                  }}
+                  onCanPlay={() => {
+                    if (isActive) scheduleBuffering(false);
+                  }}
+                  onPlaying={() => {
+                    if (isActive) scheduleBuffering(false);
+                  }}
                   onError={() => {
                     if (isActive) {
+                      scheduleBuffering(false);
                       setMediaError(
                         'Codec video ini tidak didukung langsung browser. Gunakan MP4 (H.264) atau WebM.'
                       );
                     }
                   }}
                   onLoadedData={() => {
-                    if (isActive && activeClip?.fitMode === 'fit-blur') drawAmbientOnce();
+                    if (isActive) {
+                      scheduleBuffering(false);
+                      if (activeClip?.fitMode === 'fit-blur') drawAmbientOnce();
+                    }
                   }}
                   className={`video-hw-layer absolute inset-0 h-full w-full ${
                     activeClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
@@ -904,7 +994,21 @@ export function PreviewStage({
               );
             })}
 
-            {!isPlaying && !mediaError && (
+            {(isBuffering || stageLoadingText) && !mediaError && (
+              <div
+                data-testid="stage-buffering-indicator"
+                role="status"
+                aria-live="polite"
+                className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-black/35"
+              >
+                <div className="flex max-w-[85%] items-center gap-2 rounded-lg border border-white/15 bg-black/82 px-3 py-2 text-[11px] font-medium text-[#F4F5F7]">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#FF5A1F]" aria-hidden="true" />
+                  <span className="truncate">{stageLoadingText || 'Memuat frame video...'}</span>
+                </div>
+              </div>
+            )}
+
+            {!isPlaying && !mediaError && !isBuffering && !stageLoadingText && (
               <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
                 <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/55 text-white/90">
                   <Play className="h-5 w-5 translate-x-[1px] fill-current" aria-hidden="true" />
@@ -933,22 +1037,97 @@ export function PreviewStage({
                   showPersistentNow ? 'top-9' : 'top-4'
                 }`}
               >
-                <div
-                  className={`max-w-[90%] rounded-lg px-3 py-1.5 text-center text-xs font-semibold leading-snug sm:text-[13px] ${
-                    project.hookStyle === 'accent'
-                      ? 'bg-[#FF5A1F] text-[#0B0C0E]'
-                      : project.hookStyle === 'minimal'
-                        ? 'text-white'
-                        : 'border border-white/15 bg-black/78 text-white'
-                  }`}
-                  style={
-                    project.hookStyle === 'minimal'
-                      ? { textShadow: '0 2px 6px rgba(0,0,0,0.95)' }
-                      : undefined
-                  }
-                >
-                  {project.hookText}
-                </div>
+                {project.hookStyle === 'impact-bar' ? (
+                  <div className="max-w-[92%] text-center">
+                    <p
+                      className="leading-[1.08] tracking-tight text-white"
+                      style={{
+                        fontFamily: hookFontMeta.cssFamily,
+                        fontWeight: hookFontMeta.weight,
+                        letterSpacing: hookFontMeta.letterSpacing,
+                        fontSize: project.aspectRatio === '16:9' ? '15px' : '17px',
+                        textTransform: hookUpper ? 'uppercase' : 'none',
+                        WebkitTextStroke: '3px rgba(0,0,0,0.92)',
+                        paintOrder: 'stroke fill',
+                        textShadow: '0 3px 8px rgba(0,0,0,0.95)',
+                        textWrap: 'balance',
+                      }}
+                    >
+                      {project.hookText}
+                    </p>
+                    <span className="mx-auto mt-1 block h-[3px] w-14 rounded-full bg-[#FFD93D]" />
+                  </div>
+                ) : project.hookStyle === 'pill-marker' ? (
+                  <div className="max-w-[90%] text-center">
+                    <span
+                      className="rounded bg-[#FFD93D] px-2 py-0.5 leading-[1.38] text-[#0B0C0E]"
+                      style={{
+                        fontFamily: hookFontMeta.cssFamily,
+                        fontWeight: hookFontMeta.weight,
+                        letterSpacing: hookFontMeta.letterSpacing,
+                        fontSize: project.aspectRatio === '16:9' ? '12.5px' : '13.5px',
+                        textTransform: hookUpper ? 'uppercase' : 'none',
+                        boxDecorationBreak: 'clone',
+                        WebkitBoxDecorationBreak: 'clone',
+                      }}
+                    >
+                      {project.hookText}
+                    </span>
+                  </div>
+                ) : project.hookStyle === 'cinema-stack' ? (
+                  <div className="max-w-[90%] border-l-[3px] border-[#FF5A1F] bg-black/78 px-3 py-1.5 text-left">
+                    <p
+                      className="leading-[1.12] text-white"
+                      style={{
+                        fontFamily: hookFontMeta.cssFamily,
+                        fontWeight: hookFontMeta.weight,
+                        letterSpacing: hookFontMeta.letterSpacing,
+                        fontSize:
+                          project.hookFont === 'bebas'
+                            ? '19px'
+                            : project.aspectRatio === '16:9'
+                              ? '13px'
+                              : '14.5px',
+                        textTransform: hookUpper ? 'uppercase' : 'none',
+                        textWrap: 'balance',
+                      }}
+                    >
+                      {project.hookText}
+                    </p>
+                  </div>
+                ) : (
+                  <div
+                    className={`max-w-[90%] rounded-lg px-3 py-1.5 text-center leading-snug ${
+                      project.hookStyle === 'accent'
+                        ? 'bg-[#FF5A1F] text-[#0B0C0E]'
+                        : project.hookStyle === 'minimal'
+                          ? 'text-white'
+                          : 'border border-white/15 bg-black/80 text-white'
+                    }`}
+                    style={{
+                      fontFamily: hookFontMeta.cssFamily,
+                      fontWeight: hookFontMeta.weight,
+                      letterSpacing: hookFontMeta.letterSpacing,
+                      fontSize:
+                        project.hookFont === 'bebas'
+                          ? '18px'
+                          : project.aspectRatio === '16:9'
+                            ? '13px'
+                            : '14px',
+                      textTransform: hookUpper ? 'uppercase' : 'none',
+                      textWrap: 'balance',
+                      ...(project.hookStyle === 'minimal'
+                        ? {
+                            WebkitTextStroke: '2.5px rgba(0,0,0,0.88)',
+                            paintOrder: 'stroke fill',
+                            textShadow: '0 2px 8px rgba(0,0,0,0.95)',
+                          }
+                        : {}),
+                    }}
+                  >
+                    {project.hookText}
+                  </div>
+                )}
               </div>
             )}
 
@@ -958,20 +1137,50 @@ export function PreviewStage({
                 style={{ top: `${Math.round(project.subtitlePositionY * 100)}%` }}
               >
                 {project.captionStyle === 'box-highlight' ? (
-                  <p className="max-w-[92%] rounded bg-black/84 px-2.5 py-1 text-xs font-semibold leading-snug text-white sm:text-sm">
+                  <p
+                    className="max-w-[92%] rounded bg-black/86 px-2.5 py-1 leading-snug text-white"
+                    style={{
+                      fontFamily: subFontMeta.cssFamily,
+                      fontWeight: Math.min(800, subFontMeta.weight),
+                      letterSpacing: subFontMeta.letterSpacing,
+                      fontSize: `${Math.round(13.5 * subScale)}px`,
+                      textTransform: subUpper ? 'uppercase' : 'none',
+                      textWrap: 'balance',
+                    }}
+                  >
                     {activeSub.text}
                   </p>
                 ) : project.captionStyle === 'clean-editorial' ? (
                   <p
-                    className="max-w-[92%] text-xs font-semibold leading-snug text-white sm:text-sm"
-                    style={{ textShadow: '0 2px 6px rgba(0,0,0,0.95)' }}
+                    className="max-w-[92%] leading-snug text-white"
+                    style={{
+                      fontFamily: subFontMeta.cssFamily,
+                      fontWeight: Math.min(700, subFontMeta.weight),
+                      letterSpacing: subFontMeta.letterSpacing,
+                      fontSize: `${Math.round(13.5 * subScale)}px`,
+                      textTransform: subUpper ? 'uppercase' : 'none',
+                      textShadow: '0 2px 7px rgba(0,0,0,0.95)',
+                      textWrap: 'balance',
+                    }}
                   >
                     {activeSub.text}
                   </p>
                 ) : (
                   <p
-                    className="max-w-[92%] text-sm font-bold leading-tight text-white sm:text-[15px]"
-                    style={{ textShadow: '0 2px 5px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,1)' }}
+                    className="max-w-[94%] leading-[1.12] text-white"
+                    style={{
+                      fontFamily: subFontMeta.cssFamily,
+                      fontWeight: subFontMeta.weight,
+                      letterSpacing: subFontMeta.letterSpacing,
+                      fontSize: `${Math.round(
+                        (project.subtitleFont === 'bebas' ? 21 : 16) * subScale
+                      )}px`,
+                      textTransform: subUpper ? 'uppercase' : 'none',
+                      WebkitTextStroke: '3px rgba(0,0,0,0.94)',
+                      paintOrder: 'stroke fill',
+                      textShadow: '0 2px 6px rgba(0,0,0,0.95)',
+                      textWrap: 'balance',
+                    }}
                   >
                     {activeSub.text
                       .trim()
@@ -984,13 +1193,13 @@ export function PreviewStage({
                         const colorClass =
                           project.captionStyle === 'bold-pop'
                             ? idx === activeWordIdx
-                              ? 'text-[#FDE047]'
+                              ? 'text-[#FFD93D]'
                               : isKw
                                 ? 'text-[#FF8A5C]'
                                 : 'text-white'
                             : idx <= activeWordIdx
                               ? 'text-[#FF5A1F]'
-                              : 'text-white/70';
+                              : 'text-white/75';
                         return (
                           <span key={idx} className={colorClass}>
                             {word}{' '}
@@ -1011,10 +1220,42 @@ export function PreviewStage({
             )}
 
             {showSafeZone && project.aspectRatio === '9:16' && (
-              <div className="pointer-events-none absolute inset-x-[6%] bottom-[20%] top-[9%] right-[16%] z-20 rounded border border-dashed border-[#FF5A1F]/80">
-                <span className="absolute -bottom-5 left-0 whitespace-nowrap rounded bg-black/85 px-1.5 py-0.5 font-mono text-[9px] text-[#FFB094]">
-                  Area aman UI
-                </span>
+              <div
+                aria-hidden="true"
+                data-testid="safe-zone-overlay"
+                className="pointer-events-none absolute inset-0 z-20"
+              >
+                {/* Safe text boundary */}
+                <div className="absolute top-[9%] right-[17%] bottom-[20%] left-[6%] rounded border border-dashed border-[#FF5A1F]/85">
+                  <span className="absolute top-1 left-1 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[8.5px] font-medium text-[#FFB094]">
+                    Area aman teks
+                  </span>
+                </div>
+
+                {/* TikTok / Reels / Shorts right action rail wireframe */}
+                <div className="absolute right-2 bottom-[21%] flex flex-col items-center gap-2.5 text-white/75">
+                  <div className="flex h-6 w-6 items-center justify-center rounded-full border border-white/50 bg-black/45">
+                    <Heart className="h-3 w-3" />
+                  </div>
+                  <div className="flex h-6 w-6 items-center justify-center rounded-full border border-white/50 bg-black/45">
+                    <MessageCircle className="h-3 w-3" />
+                  </div>
+                  <div className="flex h-6 w-6 items-center justify-center rounded-full border border-white/50 bg-black/45">
+                    <Share2 className="h-3 w-3" />
+                  </div>
+                  <div className="flex h-6 w-6 items-center justify-center rounded-full border border-white/40 bg-black/60">
+                    <Disc3 className="h-3.5 w-3.5" />
+                  </div>
+                </div>
+
+                {/* Bottom caption & handle exclusion zone */}
+                <div className="absolute inset-x-0 bottom-0 h-[19%] border-t border-white/25 bg-black/45 px-2.5 py-2">
+                  <div className="h-1.5 w-20 rounded-full bg-white/45" />
+                  <div className="mt-1.5 h-1.5 w-36 rounded-full bg-white/30" />
+                  <span className="mt-1.5 block font-mono text-[8px] text-white/65">
+                    Zona caption TikTok / Reels
+                  </span>
+                </div>
               </div>
             )}
           </div>
