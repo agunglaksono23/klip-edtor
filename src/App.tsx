@@ -9,12 +9,14 @@ import { QueueView } from './components/QueueView';
 import { TopBar } from './components/TopBar';
 import { CLIPPING_MODE_META, INITIAL_BRIEFS } from './data/seedData';
 import type {
+  AiEditDirection,
   AppView,
   AssetCategory,
   CampaignBrief,
   MediaAsset,
   SequenceProject,
   TimelineClip,
+  ViralStylePresetId,
 } from './types/clip';
 import {
   analyzeMaterialReadiness,
@@ -33,6 +35,13 @@ import {
   scrubBannedWords,
 } from './utils/overlayStyles';
 import {
+  directionToProjectPatch,
+  getRecommendedPresetForMode,
+  getViralStylePreset,
+  presetToProjectPatch,
+  sanitizeAiEditDirection,
+} from './utils/viralStyles';
+import {
   detectClipSilenceIntervals,
   extractAudioWav16kBase64,
   splitClipBySpeechIntervals,
@@ -48,7 +57,8 @@ const STORAGE_BRIEFS_KEY = 'klipsiap_custom_briefs_v3';
 const STORAGE_QUEUE_KEY = 'klipsiap_sequence_queue_v3';
 
 function createInitialProject(brief: CampaignBrief): SequenceProject {
-  const preset = getDefaultFontsForMode(brief.mode);
+  const stylePreset = getRecommendedPresetForMode(brief.mode);
+  const stylePatch = presetToProjectPatch(stylePreset);
   return {
     id: `proj-${Date.now()}`,
     title: 'Klip Baru',
@@ -59,14 +69,14 @@ function createInitialProject(brief: CampaignBrief): SequenceProject {
     bgmVolume: 0.25,
     bgmStartOffset: 0,
     subtitles: [],
-    captionStyle: preset.captionStyle,
-    subtitlePositionY: preset.subtitlePositionY,
-    subtitleFont: preset.subtitleFont,
-    subtitleSize: preset.subtitleSize,
-    subtitleUppercase: preset.subtitleUppercase,
+    captionStyle: stylePreset.captionStyle,
+    subtitlePositionY: stylePreset.subtitlePositionY,
+    subtitleFont: stylePreset.subtitleFont,
+    subtitleSize: stylePreset.subtitleSize,
+    subtitleUppercase: stylePreset.subtitleUppercase,
     hookText: '',
-    hookStyle: preset.hookStyle,
-    hookFont: preset.hookFont,
+    hookStyle: stylePreset.hookStyle,
+    hookFont: stylePreset.hookFont,
     showHookBanner: false,
     hookDurationSec: 3.5,
     persistentLabel: brief.optionalScreenLabel,
@@ -75,6 +85,7 @@ function createInitialProject(brief: CampaignBrief): SequenceProject {
     showCtaEndCard: false,
     ctaEndDurationSec: 3,
     suppressOverlaysOnBumper: true,
+    ...stylePatch,
     watermarkText: '',
     caption: brief.requiredCta || '',
     hashtags: [...brief.requiredHashtags],
@@ -84,15 +95,28 @@ function createInitialProject(brief: CampaignBrief): SequenceProject {
 }
 
 function normalizeLoadedProject(raw: SequenceProject): SequenceProject {
+  const fallback = getRecommendedPresetForMode('universal');
   return {
     ...raw,
     subtitlePositionY: typeof raw.subtitlePositionY === 'number' ? raw.subtitlePositionY : 0.66,
-    hookStyle: raw.hookStyle ?? 'impact-bar',
-    hookFont: raw.hookFont ?? 'montserrat',
-    subtitleFont: raw.subtitleFont ?? 'poppins',
-    subtitleSize: raw.subtitleSize ?? 'md',
-    subtitleUppercase: raw.subtitleUppercase ?? false,
+    hookStyle: raw.hookStyle ?? fallback.hookStyle,
+    hookFont: raw.hookFont ?? fallback.hookFont,
+    subtitleFont: raw.subtitleFont ?? fallback.subtitleFont,
+    subtitleSize: raw.subtitleSize ?? fallback.subtitleSize,
+    subtitleUppercase: raw.subtitleUppercase ?? fallback.subtitleUppercase,
     suppressOverlaysOnBumper: raw.suppressOverlaysOnBumper ?? true,
+    viralStylePreset: raw.viralStylePreset ?? fallback.id,
+    colorGrade: raw.colorGrade ?? fallback.colorGrade,
+    transitionStyle: raw.transitionStyle ?? fallback.transitionStyle,
+    sfxPack: raw.sfxPack ?? fallback.sfxPack,
+    sfxVolume: typeof raw.sfxVolume === 'number' ? raw.sfxVolume : fallback.sfxVolume,
+    bgmDucking: raw.bgmDucking ?? fallback.bgmDucking,
+    showProgressBar: raw.showProgressBar ?? fallback.showProgressBar,
+    progressBarColor: raw.progressBarColor ?? fallback.progressBarColor,
+    vignetteIntensity:
+      typeof raw.vignetteIntensity === 'number' ? raw.vignetteIntensity : fallback.vignetteIntensity,
+    letterboxBars: raw.letterboxBars ?? fallback.letterboxBars,
+    cutShake: raw.cutShake ?? fallback.cutShake,
   };
 }
 
@@ -436,24 +460,29 @@ export default function App() {
 
   const applyBriefToProject = useCallback((brief: CampaignBrief) => {
     setActiveBrief(brief);
-    const preset = getDefaultFontsForMode(brief.mode);
+    const stylePreset = getRecommendedPresetForMode(brief.mode);
     setProject((prev) => ({
       ...prev,
       briefId: brief.id,
       aspectRatio: brief.aspectRatio,
-      captionStyle: preset.captionStyle,
-      hookFont: preset.hookFont,
-      hookStyle: preset.hookStyle,
-      subtitleFont: preset.subtitleFont,
-      subtitleSize: preset.subtitleSize,
-      subtitleUppercase: preset.subtitleUppercase,
-      subtitlePositionY: preset.subtitlePositionY,
+      ...presetToProjectPatch(stylePreset),
       persistentLabel: brief.optionalScreenLabel,
       showPersistentLabel: Boolean(brief.optionalScreenLabel),
       ctaBannerText: brief.requiredCta,
       caption: enforceBriefCaption(prev.caption || brief.requiredCta || '', brief),
       hashtags: brief.requiredHashtags.length > 0 ? [...brief.requiredHashtags] : prev.hashtags,
     }));
+  }, []);
+
+  const handleApplyViralPreset = useCallback((presetId: ViralStylePresetId) => {
+    const preset = getViralStylePreset(presetId);
+    setProject((prev) => ({
+      ...prev,
+      ...presetToProjectPatch(preset),
+      clips: prev.clips.length > 0 ? applyAutoPunchZoom(prev.clips, preset.recommendedZoom) : prev.clips,
+      aiDirectorNote: undefined,
+    }));
+    setPacingNotice(`Gaya "${preset.label}" aktif — warna, transisi, SFX & zoom otomatis diselaraskan.`);
   }, []);
 
   const handleSelectBriefTemplate = useCallback(
@@ -479,6 +508,7 @@ export default function App() {
       suggestedHook: string;
       suggestedCaption: string;
       hasAnyBakedSubtitles: boolean;
+      editDirection: AiEditDirection;
       latencyMs?: number;
     }> => {
       const videos = targetAssets.filter((a) => a.kind === 'video').slice(0, 12);
@@ -535,6 +565,7 @@ export default function App() {
         overallSummary?: string;
         suggestedHook?: string;
         suggestedCaption?: string;
+        editDirection?: Record<string, unknown>;
         latencyMs?: number;
         assets?: Array<{
           id: string;
@@ -588,12 +619,15 @@ export default function App() {
         ? enforceBriefCaption(String(parsed.data.suggestedCaption), targetBrief)
         : '';
 
+      const editDirection = sanitizeAiEditDirection(parsed.data.editDirection, targetBrief.mode);
+
       return {
         updatedAssets,
         overallSummary: String(parsed.data.overallSummary || '').trim(),
         suggestedHook: cleanHook,
         suggestedCaption: enforcedCaption,
         hasAnyBakedSubtitles,
+        editDirection,
         latencyMs: parsed.data.latencyMs,
       };
     },
@@ -613,7 +647,7 @@ export default function App() {
       const scan = await runAiAssetScan(activeBrief, assets);
       setAssets(scan.updatedAssets);
 
-      // Sync categories & baked-subtitle guard onto current project
+      // Sync categories, AI Creative Director style/FX/SFX & baked-subtitle guard onto current project
       const catByAsset = new Map(scan.updatedAssets.map((a) => [a.id, a.category]));
       setProject((prev) => ({
         ...prev,
@@ -621,6 +655,7 @@ export default function App() {
           const nextCat = catByAsset.get(c.assetId);
           return nextCat ? { ...c, category: nextCat } : c;
         }),
+        ...directionToProjectPatch(scan.editDirection),
         hookText: prev.hookText.trim() || scan.suggestedHook,
         showHookBanner: prev.showHookBanner || Boolean(scan.suggestedHook),
         caption: prev.caption.trim() || scan.suggestedCaption,
@@ -1077,16 +1112,18 @@ export default function App() {
       let scanHook = '';
       let scanCaption = '';
       let scanBaked = false;
+      let aiDirection: AiEditDirection | null = null;
       const needsScan = videoAssets.some((v) => !v.aiScanned);
 
       if (needsScan) {
-        setFullAutoStageText('2/4 AI sedang melihat & menganalisa isi video...');
+        setFullAutoStageText('2/4 AI Director melihat frame & merancang efek/SFX...');
         try {
           const scan = await runAiAssetScan(effectiveBrief, assets);
           workingAssets = scan.updatedAssets;
           scanHook = scan.suggestedHook;
           scanCaption = scan.suggestedCaption;
           scanBaked = scan.hasAnyBakedSubtitles;
+          aiDirection = scan.editDirection;
           setAssets(workingAssets);
           if (scan.overallSummary) {
             setAiScanSummary(
@@ -1149,17 +1186,26 @@ export default function App() {
         }
       }
 
-      // Guarantee bumper stays strictly last + rhythmic 1.0x <-> 1.1x punch-in zoom
+      // Resolve Creative Director plan (AI Vision decision when available, smart preset fallback otherwise)
+      const fallbackPreset = getRecommendedPresetForMode(effectiveBrief.mode);
+      const finalDirection = aiDirection ?? sanitizeAiEditDirection(null, effectiveBrief.mode);
+      const finalStylePatch = aiDirection
+        ? directionToProjectPatch(finalDirection)
+        : {
+            ...presetToProjectPatch(fallbackPreset),
+            aiDirectorNote: finalDirection.directorNote,
+          };
+
+      // Guarantee bumper stays strictly last + AI-chosen rhythmic punch-in zoom
       const ordered = [...cutClips].sort((a, b) => {
         if (a.category === 'bumper' && b.category !== 'bumper') return 1;
         if (a.category !== 'bumper' && b.category === 'bumper') return -1;
         return 0;
       });
-      const zoomed = applyAutoPunchZoom(ordered, 1.1);
+      const zoomed = applyAutoPunchZoom(ordered, finalDirection.punchZoom);
 
       // 5) Final hook, caption & style sync (anti double-subtitle guard!)
-      setFullAutoStageText('4/4 Menyusun hook, gaya viral & caption brief...');
-      const preset = getDefaultFontsForMode(effectiveBrief.mode);
+      setFullAutoStageText('4/4 Memasang filter warna, transisi, SFX & hook viral...');
       const bodyDuration = Math.max(
         1,
         zoomed
@@ -1192,13 +1238,7 @@ export default function App() {
         clips: zoomed,
         bgmAssetId: built.bgmAssetId ?? prev.bgmAssetId,
         aspectRatio: effectiveBrief.aspectRatio,
-        captionStyle: preset.captionStyle,
-        hookFont: preset.hookFont,
-        hookStyle: preset.hookStyle,
-        subtitleFont: preset.subtitleFont,
-        subtitleSize: preset.subtitleSize,
-        subtitleUppercase: preset.subtitleUppercase,
-        subtitlePositionY: preset.subtitlePositionY,
+        ...finalStylePatch,
         subtitles: nextSubs,
         hookText: finalHook,
         showHookBanner: Boolean(finalHook),
@@ -1216,12 +1256,13 @@ export default function App() {
       }));
       if (zoomed[0]) setSelectedClipId(zoomed[0].id);
 
+      const presetLabel = getViralStylePreset(finalDirection.viralStylePreset).label;
       const savedMsg = totalSaved >= 0.4 ? ` (hemat ${totalSaved.toFixed(1)} dtk hening)` : '';
       const bakedMsg = suppressBaked ? ' · subtitle ganda dicegah' : '';
       const warnSuffix = !updatedReadiness.canAutoEdit
         ? ` · Peringatan: ${updatedReadiness.warningMessage}`
         : '';
-      const finalMsg = `Selesai! ${zoomed.length} klip disusun AI${savedMsg}, zoom 1.1×, gaya ${preset.hookStyle}${bakedMsg}.${warnSuffix}`;
+      const finalMsg = `Selesai! ${zoomed.length} klip dirakit AI${savedMsg}, gaya ${presetLabel}, zoom ${finalDirection.punchZoom.toFixed(2)}×${bakedMsg}.${warnSuffix}`;
       setPacingNotice(finalMsg);
       setAutoEditNotice(finalMsg);
     } finally {
@@ -1310,6 +1351,7 @@ export default function App() {
               onMoveClip={handleMoveClip}
               onRemoveClip={handleRemoveClip}
               onUpdateProject={handleUpdateProject}
+              onApplyViralPreset={handleApplyViralPreset}
               onTriggerUpload={() => quickUploadRef.current?.click()}
               onJumpToMissing={handleJumpToMissing}
               onPlayheadChange={(t) => {
@@ -1349,6 +1391,7 @@ export default function App() {
               onChunkSubtitles={handleChunkSubtitles}
               onSaveHookVariantsToQueue={handleSaveHookVariantsToQueue}
               onUpdateProject={handleUpdateProject}
+              onApplyViralPreset={handleApplyViralPreset}
               onSaveToQueue={handleSaveToQueue}
               onRewriteHookAi={handleRewriteHookAi}
             />

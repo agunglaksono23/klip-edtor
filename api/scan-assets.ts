@@ -109,7 +109,15 @@ PANDUAN KLASIFIKASI:
 
 PENTING:
 - Deteksi "hasBakedSubtitles" = true bila pada frame gambar terlihat subtitle/teks dialog/tulisan besar bawaan yang sudah tertanam di area tengah/bawah video, agar sistem TIDAK menumpuk subtitle baru di atasnya!
-- "suggestedHook": WAJIB kalimat hook viral pendek (maks 8 kata) yang memancing penasaran/emosi/reaksi. JANGAN pernah awali dengan kata CTA seperti "Nonton", "Beli", atau "Jangan lupa".`;
+- "suggestedHook": WAJIB kalimat hook viral pendek (maks 8 kata) yang memancing penasaran/emosi/reaksi. JANGAN pernah awali dengan kata CTA seperti "Nonton", "Beli", atau "Jangan lupa".
+- "editDirection": Bertindaklah sebagai Creative Director video pendek viral kelas dunia (Opus Clip / Submagic / CapCut Pro). Berdasarkan MOOD VISUAL frame asli, pencahayaan, ekspresi, genre, dan brief, TENTUKAN paket edit viral paling tepat:
+  • Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", letterboxBars true, cutShake true, hookStyle "cinema-stack", hookFont "bebas".
+  • Film bioskop / trailer / reaksi penonton emosional -> preset "cinema-film", grade "cinema", transisi "flash-white", sfxPack "cinema", letterboxBars true, hookStyle "cinema-stack", hookFont "bebas".
+  • Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "whip-zoom", sfxPack "hype", hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
+  • Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", cutShake true, hookStyle "accent", hookFont "anton".
+  • Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "flash-white", sfxPack "subtle", hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
+  • Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "subtle", hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
+  • Isi "directorNote" dengan 1 kalimat Bahasa Indonesia singkat dan jelas tentang alasan pemilihan gaya, warna, transisi, SFX, dan ritme zoom.`;
 
     inputBlocks.push({ type: 'text', text: briefHeader });
 
@@ -139,7 +147,7 @@ PENTING:
     const interaction = await ai.interactions.create({
       model: FAST_MODEL,
       system_instruction:
-        'Analisa visual frame asli setiap klip video dengan presisi tinggi. Jangan mengarang isi yang tidak terlihat. Kembalikan JSON ketat sesuai schema.',
+        'Analisa visual frame asli setiap klip video dengan presisi tinggi dan bertindak sebagai Creative Director video viral. Jangan mengarang isi yang tidak terlihat. Kembalikan JSON ketat sesuai schema.',
       input: inputBlocks,
       generation_config: { thinking_level: 'minimal' },
       store: false,
@@ -152,6 +160,65 @@ PENTING:
             overallSummary: { type: 'string' },
             suggestedHook: { type: 'string' },
             suggestedCaption: { type: 'string' },
+            editDirection: {
+              type: 'object',
+              properties: {
+                viralStylePreset: {
+                  type: 'string',
+                  enum: ['hormozi', 'cinema-film', 'gaming-hype', 'ugc-affiliate', 'clean-editorial', 'drama-noir'],
+                },
+                colorGrade: {
+                  type: 'string',
+                  enum: ['none', 'cinema', 'punch', 'warm-ugc', 'noir-drama', 'cyber-gaming'],
+                },
+                transitionStyle: {
+                  type: 'string',
+                  enum: ['none', 'flash-white', 'flash-black', 'whip-zoom', 'crossfade', 'glitch-rgb'],
+                },
+                sfxPack: {
+                  type: 'string',
+                  enum: ['none', 'subtle', 'hype', 'cinema', 'gaming'],
+                },
+                sfxVolume: { type: 'number' },
+                bgmDucking: { type: 'boolean' },
+                showProgressBar: { type: 'boolean' },
+                progressBarColor: { type: 'string' },
+                vignetteIntensity: { type: 'number' },
+                letterboxBars: { type: 'boolean' },
+                cutShake: { type: 'boolean' },
+                hookStyle: {
+                  type: 'string',
+                  enum: ['glass', 'accent', 'minimal', 'impact-bar', 'pill-marker', 'cinema-stack'],
+                },
+                hookFont: {
+                  type: 'string',
+                  enum: ['jakarta', 'montserrat', 'poppins', 'anton', 'bebas'],
+                },
+                captionStyle: {
+                  type: 'string',
+                  enum: ['bold-pop', 'clean-editorial', 'box-highlight', 'karaoke-amber'],
+                },
+                subtitleFont: {
+                  type: 'string',
+                  enum: ['jakarta', 'montserrat', 'poppins', 'anton', 'bebas'],
+                },
+                subtitleUppercase: { type: 'boolean' },
+                punchZoom: { type: 'number' },
+                hookDurationSec: { type: 'number' },
+                directorNote: { type: 'string' },
+              },
+              required: [
+                'viralStylePreset',
+                'colorGrade',
+                'transitionStyle',
+                'sfxPack',
+                'hookStyle',
+                'hookFont',
+                'captionStyle',
+                'subtitleFont',
+                'directorNote',
+              ],
+            },
             assets: {
               type: 'array',
               items: {
@@ -179,7 +246,7 @@ PENTING:
               },
             },
           },
-          required: ['overallSummary', 'suggestedHook', 'suggestedCaption', 'assets'],
+          required: ['overallSummary', 'suggestedHook', 'suggestedCaption', 'editDirection', 'assets'],
         },
       },
     });

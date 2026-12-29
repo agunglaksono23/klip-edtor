@@ -7,6 +7,13 @@ import {
   getSequenceDuration,
 } from './briefEngine';
 import { getOverlayFontCanvas, SUBTITLE_SIZE_SCALE } from './overlayStyles';
+import {
+  computeBgmDuckMultiplier,
+  computeHookEntrance,
+  computeTransitionFrameFx,
+  getColorGradeMeta,
+} from './viralStyles';
+import { resolveCutSfx, triggerSfxOnContext } from './sfxEngine';
 
 export interface ExportProgress {
   percent: number;
@@ -131,7 +138,9 @@ function drawOverlays(
 
   // Exact PreviewStage parity: no unrequested dark scrims, exact obsidian/orange palette
 
-  // Persistent label pill (matches PreviewStage top-2.5 bg-black/72)
+  const letterboxActive = Boolean(project.letterboxBars) && clip.category !== 'bumper';
+
+  // Persistent label pill (matches PreviewStage top-2.5 / letterbox top-[9%])
   const showPersistent = project.showPersistentLabel && project.persistentLabel.trim().length > 0;
   if (showPersistent) {
     const lblSize = Math.round(Math.max(12, width * 0.025));
@@ -140,7 +149,7 @@ function drawOverlays(
     const lw = Math.min(width * 0.92, ctx.measureText(txt).width + lblSize * 1.4);
     const lh = lblSize * 1.75;
     const lx = (width - lw) / 2;
-    const ly = height * 0.024;
+    const ly = height * (letterboxActive ? 0.09 : 0.024);
     ctx.fillStyle = 'rgba(0,0,0,0.72)';
     roundRectPath(ctx, lx, ly, lw, lh, 6);
     ctx.fill();
@@ -183,9 +192,15 @@ function drawOverlays(
     const lines = wrapLines(ctx, displayHook, maxW - padX * 1.2).slice(0, 3);
     const lineH = fontSize * (project.hookStyle === 'impact-bar' ? 1.12 : 1.26);
     const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width), 80);
-    const boxY = height * (showPersistent ? 0.088 : 0.048);
+    const boxY = height * (letterboxActive ? (showPersistent ? 0.15 : 0.1) : showPersistent ? 0.088 : 0.048);
+    const hookAnim = computeHookEntrance(seqTime);
 
     ctx.save();
+    ctx.globalAlpha = hookAnim.opacity;
+    const pivotY = boxY + (lines.length * lineH) / 2;
+    ctx.translate(width / 2, pivotY + hookAnim.offsetY * (width / 720));
+    ctx.scale(hookAnim.scale, hookAnim.scale);
+    ctx.translate(-width / 2, -pivotY);
     if (project.hookStyle === 'impact-bar') {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -416,7 +431,7 @@ function drawOverlays(
     const bh = lines.length * lh + padV * 2;
     const bw = Math.min(width * 0.9, Math.max(...lines.map((l) => ctx.measureText(l).width)) + ctaSize * 2.1);
     const bx = (width - bw) / 2;
-    const by = height - bh - height * 0.04;
+    const by = height - bh - height * (letterboxActive ? 0.1 : 0.04);
     ctx.fillStyle = 'rgba(0,0,0,0.82)';
     roundRectPath(ctx, bx, by, bw, bh, 12);
     ctx.fill();
@@ -535,6 +550,8 @@ export async function exportSequenceToVideo({
   videoGain.connect(audioDest);
 
   let bgmEl: HTMLAudioElement | null = null;
+  let bgmGain: GainNode | null = null;
+  const baseBgmVolume = Math.max(0, Math.min(1, project.bgmVolume));
   if (project.bgmAssetId) {
     const bgmAsset = assetMap.get(project.bgmAssetId);
     if (bgmAsset) {
@@ -545,8 +562,8 @@ export async function exportSequenceToVideo({
       bgmEl.volume = 1;
       stagingEl.appendChild(bgmEl);
       const bgmSource = audioCtx.createMediaElementSource(bgmEl);
-      const bgmGain = audioCtx.createGain();
-      bgmGain.gain.value = Math.max(0, Math.min(1, project.bgmVolume));
+      bgmGain = audioCtx.createGain();
+      bgmGain.gain.value = baseBgmVolume;
       bgmSource.connect(bgmGain);
       bgmGain.connect(audioDest);
       try {
@@ -556,6 +573,11 @@ export async function exportSequenceToVideo({
       }
     }
   }
+
+  const gradeMeta = getColorGradeMeta(project.colorGrade);
+  const sfxVol = typeof project.sfxVolume === 'number' ? project.sfxVolume : 0.65;
+  const vigIntensity = Math.max(0, Math.min(0.6, project.vignetteIntensity ?? 0));
+  const barColor = project.progressBarColor || '#FF5A1F';
 
   // Pick codec respecting user preference with honest fallback
   const mp4Candidates = [
@@ -658,6 +680,26 @@ export async function exportSequenceToVideo({
       if (videoEl.readyState < 2) {
         await waitEvent(videoEl, 'canplay', 2000);
       }
+
+      const isBumperClip = clip.category === 'bumper';
+      if (bgmGain) {
+        const duckMult = computeBgmDuckMultiplier(project.bgmDucking, isBumperClip);
+        try {
+          bgmGain.gain.setTargetAtTime(baseBgmVolume * duckMult, audioCtx.currentTime, 0.12);
+        } catch {
+          bgmGain.gain.value = baseBgmVolume * duckMult;
+        }
+      }
+
+      const cutSfx = resolveCutSfx(project.sfxPack, i, isBumperClip);
+      if (cutSfx) {
+        try {
+          triggerSfxOnContext(audioCtx, audioDest, cutSfx, sfxVol);
+        } catch {
+          // Ignore transient audio scheduling issue
+        }
+      }
+
       await videoEl.play().catch(() => {});
 
       const clipDurSec = slot.effectiveDuration;
@@ -689,33 +731,109 @@ export async function exportSequenceToVideo({
 
           const localOffset = Math.max(0, (videoEl.currentTime - clip.startTime) / (clip.speed || 1));
           const seqTime = Math.min(totalDuration, seqTimeBase + localOffset);
+          const fx = computeTransitionFrameFx(
+            project.transitionStyle,
+            localOffset,
+            i,
+            Boolean(project.cutShake),
+            isBumperClip
+          );
 
           ctx.fillStyle = '#0B0C0E';
           ctx.fillRect(0, 0, dims.width, dims.height);
 
           if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+            const effZoom = Math.max(1, clip.zoom * fx.zoomBoost);
+            const shakePxX = fx.shakeX * dims.width * 0.012;
+            const shakePxY = fx.shakeY * dims.height * 0.012;
+
+            ctx.save();
+            if (gradeMeta.cssFilter !== 'none') {
+              ctx.filter = gradeMeta.cssFilter;
+            }
+            if (shakePxX !== 0 || shakePxY !== 0) {
+              ctx.translate(shakePxX, shakePxY);
+            }
             if (clip.fitMode === 'fit-blur' && blurCtx) {
               blurCtx.drawImage(videoEl, 0, 0, blurCanvas.width, blurCanvas.height);
-              ctx.save();
               ctx.imageSmoothingEnabled = true;
               ctx.imageSmoothingQuality = 'low';
               ctx.drawImage(blurCanvas, 0, 0, dims.width, dims.height);
+              ctx.filter = 'none';
               ctx.fillStyle = 'rgba(0,0,0,0.46)';
               ctx.fillRect(0, 0, dims.width, dims.height);
-              ctx.restore();
-
+              if (gradeMeta.cssFilter !== 'none') {
+                ctx.filter = gradeMeta.cssFilter;
+              }
               const scale =
                 Math.min(dims.width / videoEl.videoWidth, (dims.height * 0.68) / videoEl.videoHeight) *
-                Math.min(1.6, clip.zoom);
+                Math.min(1.6, effZoom);
               const fw = videoEl.videoWidth * scale;
               const fh = videoEl.videoHeight * scale;
               ctx.drawImage(videoEl, (dims.width - fw) / 2, (dims.height - fh) / 2, fw, fh);
             } else {
-              drawCover(ctx, videoEl, dims.width, dims.height, clip.focusX, clip.focusY, clip.zoom);
+              drawCover(ctx, videoEl, dims.width, dims.height, clip.focusX, clip.focusY, effZoom);
             }
+            ctx.restore();
+            ctx.filter = 'none';
+          }
+
+          // Cinematic radial vignette (skipped on mandatory bumper ending)
+          if (!isBumperClip && vigIntensity > 0.01) {
+            const cx = dims.width / 2;
+            const cy = dims.height / 2;
+            const outerR = Math.hypot(cx, cy);
+            const grad = ctx.createRadialGradient(cx, cy, outerR * 0.36, cx, cy, outerR);
+            grad.addColorStop(0, 'rgba(0,0,0,0)');
+            grad.addColorStop(1, `rgba(0,0,0,${vigIntensity.toFixed(3)})`);
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, dims.width, dims.height);
+          }
+
+          // Subtle 2.35:1 cinema letterbox bars
+          if (!isBumperClip && project.letterboxBars) {
+            const barH = Math.round(dims.height * 0.075);
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, dims.width, barH);
+            ctx.fillRect(0, dims.height - barH, dims.width, barH);
+          }
+
+          // Glitch RGB horizontal slice bars on cut
+          if (fx.glitchStrength > 0.02) {
+            ctx.save();
+            ctx.globalAlpha = Math.min(0.45, fx.glitchStrength * 0.5);
+            const sliceH = Math.round(dims.height * 0.05);
+            const y1 = Math.round(dims.height * (0.22 + (fx.glitchStrength * 0.19) % 0.15));
+            const y2 = Math.round(dims.height * (0.62 - (fx.glitchStrength * 0.17) % 0.14));
+            ctx.fillStyle = '#22D3EE';
+            ctx.fillRect(0, y1, dims.width, sliceH);
+            ctx.fillStyle = '#EF4444';
+            ctx.fillRect(0, y2, dims.width, Math.round(sliceH * 0.7));
+            ctx.restore();
           }
 
           drawOverlays(ctx, dims.width, dims.height, project, clip, seqTime, totalDuration);
+
+          // Animated retention progress bar
+          if (!isBumperClip && project.showProgressBar) {
+            const pRatio = Math.max(0, Math.min(1, seqTime / Math.max(0.1, totalDuration)));
+            const barH = Math.max(4, Math.round(dims.height * 0.006));
+            ctx.fillStyle = 'rgba(255,255,255,0.22)';
+            ctx.fillRect(0, dims.height - barH, dims.width, barH);
+            ctx.fillStyle = barColor;
+            ctx.fillRect(0, dims.height - barH, dims.width * pRatio, barH);
+          }
+
+          // Flash white / black cut transition overlays
+          if (fx.flashWhiteAlpha > 0.01) {
+            ctx.fillStyle = `rgba(255,255,255,${fx.flashWhiteAlpha.toFixed(3)})`;
+            ctx.fillRect(0, 0, dims.width, dims.height);
+          }
+          if (fx.flashBlackAlpha > 0.01) {
+            ctx.fillStyle = `rgba(0,0,0,${fx.flashBlackAlpha.toFixed(3)})`;
+            ctx.fillRect(0, 0, dims.width, dims.height);
+          }
+
           renderedFrames++;
           videoTrack.requestFrame?.();
 

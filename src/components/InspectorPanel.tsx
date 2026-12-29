@@ -14,16 +14,22 @@ import {
   Scissors,
   Sparkles,
   Trash2,
+  Volume2,
   Wand2,
   ZoomIn,
 } from 'lucide-react';
 import type {
   CampaignBrief,
   CaptionStyle,
+  ColorGradeId,
   OverlayFontId,
   SequenceProject,
+  SfxKind,
+  SfxPackId,
   SubtitleSegment,
   SubtitleSize,
+  TransitionId,
+  ViralStylePresetId,
 } from '../types/clip';
 import {
   composeFullCaption,
@@ -33,6 +39,13 @@ import {
   HOOK_STYLE_META,
   OVERLAY_FONT_LIST,
 } from '../utils/overlayStyles';
+import {
+  COLOR_GRADE_LIST,
+  SFX_PACK_LIST,
+  TRANSITION_LIST,
+  VIRAL_STYLE_PRESETS,
+} from '../utils/viralStyles';
+import { playLiveSfx } from '../utils/sfxEngine';
 
 type InspectorTab = 'edit' | 'ai' | 'check';
 
@@ -65,6 +78,7 @@ interface InspectorPanelProps {
   onChunkSubtitles: () => number;
   onSaveHookVariantsToQueue: (hooks: string[]) => number;
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
+  onApplyViralPreset: (presetId: ViralStylePresetId) => void;
   onSaveToQueue: () => void;
   onRewriteHookAi: () => Promise<{
     hooks: string[];
@@ -73,6 +87,15 @@ interface InspectorPanelProps {
     latencyMs?: number;
   } | null>;
 }
+
+const SFX_PREVIEW_BUTTONS: Array<{ kind: SfxKind; label: string }> = [
+  { kind: 'whoosh', label: 'Whoosh' },
+  { kind: 'boom', label: 'Boom' },
+  { kind: 'flash', label: 'Flash' },
+  { kind: 'pop', label: 'Pop' },
+  { kind: 'glitch', label: 'Glitch' },
+  { kind: 'riser', label: 'Riser' },
+];
 
 const CAPTION_PRESETS: Array<{ id: CaptionStyle; label: string; sampleClass: string }> = [
   { id: 'bold-pop', label: 'Hormozi', sampleClass: 'font-black text-[#FFD93D]' },
@@ -116,6 +139,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   onChunkSubtitles,
   onSaveHookVariantsToQueue,
   onUpdateProject,
+  onApplyViralPreset,
   onSaveToQueue,
   onRewriteHookAi,
 }: InspectorPanelProps) {
@@ -251,8 +275,209 @@ export const InspectorPanel = memo(function InspectorPanel({
       <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
         {tab === 'edit' && (
           <div className="space-y-4">
+            {/* Gaya Viral Pro — 6 one-click researched presets */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-[#F4F5F7]">Gaya Viral Pro</h2>
+                <span className="font-mono text-[9.5px] text-[#9CA3B0]">1-Klik</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5" data-testid="viral-preset-gallery">
+                {VIRAL_STYLE_PRESETS.map((preset) => {
+                  const active = (project.viralStylePreset ?? 'clean-editorial') === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`preset-card-${preset.id}`}
+                      onClick={() => onApplyViralPreset(preset.id)}
+                      className={`group rounded-md border px-2 py-1.5 text-left transition-colors ${
+                        active
+                          ? 'border-[#FF5A1F] bg-[#1E1512]'
+                          : 'border-[#232730] bg-[#181B21] hover:border-[#3A4150]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="h-2.5 w-1 shrink-0 rounded-full"
+                          style={{ backgroundColor: preset.accentColor }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-[11px] font-semibold text-[#F4F5F7]">
+                          {preset.label}
+                        </span>
+                      </div>
+                      <span className="mt-0.5 block truncate pl-2.5 text-[9.5px] text-[#9CA3B0]">
+                        {preset.niche}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Efek, Warna & Transisi */}
+            <div className="space-y-2 border-t border-[#232730] pt-3">
+              <h2 className="text-xs font-semibold text-[#F4F5F7]">Efek, Warna & Transisi</h2>
+              <div className="grid grid-cols-2 gap-1.5">
+                <div className="space-y-1">
+                  <label htmlFor="color-grade-select" className="block text-[10px] text-[#6E7685]">
+                    Filter Warna
+                  </label>
+                  <select
+                    id="color-grade-select"
+                    value={project.colorGrade ?? 'none'}
+                    onChange={(e) =>
+                      onUpdateProject({ colorGrade: e.target.value as ColorGradeId })
+                    }
+                    className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2 py-1 text-[11px] text-[#F4F5F7] focus:border-[#FF5A1F] focus:outline-none"
+                  >
+                    {COLOR_GRADE_LIST.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="transition-select" className="block text-[10px] text-[#6E7685]">
+                    Transisi Cut
+                  </label>
+                  <select
+                    id="transition-select"
+                    value={project.transitionStyle ?? 'none'}
+                    onChange={(e) =>
+                      onUpdateProject({ transitionStyle: e.target.value as TransitionId })
+                    }
+                    className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2 py-1 text-[11px] text-[#F4F5F7] focus:border-[#FF5A1F] focus:outline-none"
+                  >
+                    {TRANSITION_LIST.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10.5px] text-[#6E7685]">
+                  <span>Vignette Sinema</span>
+                  <span className="font-mono text-[#F4F5F7] tabular-nums">
+                    {Math.round((project.vignetteIntensity ?? 0) * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.55}
+                  step={0.02}
+                  value={project.vignetteIntensity ?? 0}
+                  onChange={(e) =>
+                    onUpdateProject({ vignetteIntensity: Number(e.target.value) })
+                  }
+                  aria-label="Intensitas Vignette"
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => onUpdateProject({ letterboxBars: !project.letterboxBars })}
+                  className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                    project.letterboxBars
+                      ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
+                      : 'border-[#232730] bg-[#181B21] text-[#9CA3B0]'
+                  }`}
+                >
+                  Letterbox
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateProject({ showProgressBar: !project.showProgressBar })}
+                  className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                    project.showProgressBar
+                      ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
+                      : 'border-[#232730] bg-[#181B21] text-[#9CA3B0]'
+                  }`}
+                >
+                  Progress Bar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateProject({ cutShake: !project.cutShake })}
+                  className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                    project.cutShake
+                      ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
+                      : 'border-[#232730] bg-[#181B21] text-[#9CA3B0]'
+                  }`}
+                >
+                  Shake Cut
+                </button>
+              </div>
+            </div>
+
+            {/* Sound Design & SFX */}
+            <div className="space-y-2 border-t border-[#232730] pt-3">
+              <div className="flex items-center justify-between">
+                <h2 className="flex items-center gap-1.5 text-xs font-semibold text-[#F4F5F7]">
+                  <Volume2 className="h-3.5 w-3.5 text-[#FF5A1F]" aria-hidden="true" />
+                  Sound Design & SFX
+                </h2>
+                <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-[#9CA3B0]">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(project.bgmDucking)}
+                    onChange={(e) => onUpdateProject({ bgmDucking: e.target.checked })}
+                    className="accent-[#FF5A1F]"
+                  />
+                  Auto-Duck
+                </label>
+              </div>
+              <div className="grid grid-cols-[1fr_auto] items-end gap-2">
+                <select
+                  aria-label="Paket SFX"
+                  value={project.sfxPack ?? 'none'}
+                  onChange={(e) => onUpdateProject({ sfxPack: e.target.value as SfxPackId })}
+                  className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2 py-1 text-[11px] text-[#F4F5F7] focus:border-[#FF5A1F] focus:outline-none"
+                >
+                  {SFX_PACK_LIST.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="pb-1 font-mono text-[10px] text-[#F4F5F7] tabular-nums">
+                  {Math.round((project.sfxVolume ?? 0.65) * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={project.sfxVolume ?? 0.65}
+                onChange={(e) => onUpdateProject({ sfxVolume: Number(e.target.value) })}
+                aria-label="Volume SFX"
+                className="studio-slider w-full"
+              />
+              <div className="grid grid-cols-3 gap-1">
+                {SFX_PREVIEW_BUTTONS.map((btn) => (
+                  <button
+                    key={btn.kind}
+                    type="button"
+                    data-testid={`sfx-preview-${btn.kind}`}
+                    onClick={() => playLiveSfx(btn.kind, project.sfxVolume ?? 0.65)}
+                    className="rounded border border-[#232730] bg-[#0B0C0E] px-1.5 py-1 text-[10px] font-medium text-[#D4D8E0] transition-colors hover:border-[#FF5A1F] hover:text-white"
+                  >
+                    ▶ {btn.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Project title */}
-            <div className="space-y-1">
+            <div className="space-y-1 border-t border-[#232730] pt-3">
               <label htmlFor="proj-title-input" className="block text-[11px] text-[#9CA3B0]">
                 Judul Klip
               </label>
@@ -673,8 +898,19 @@ export const InspectorPanel = memo(function InspectorPanel({
                 )}
               </button>
               <p className="text-[10px] leading-snug text-[#6E7685]">
-                Analisa isi video, cek kelengkapan brief, potong jeda hening, zoom 1.1×, jaga anti subtitle ganda, buat hook & caption siap upload.
+                AI melihat frame video & brief lalu otomatis memilih warna, transisi, SFX, auto-ducking BGM, letterbox, zoom dinamis, anti subtitle ganda, hook & caption siap viral.
               </p>
+              {project.aiDirectorNote && (
+                <div
+                  data-testid="inspector-ai-director-note"
+                  className="rounded-md border border-[#FF5A1F]/35 bg-[#1B130F] px-2.5 py-2 text-[10.5px] leading-snug text-[#FFD7C7]"
+                >
+                  <span className="mb-0.5 block font-semibold text-[#FF8A5C]">
+                    Arahan AI Director
+                  </span>
+                  {project.aiDirectorNote}
+                </div>
+              )}
               {aiScanSummary && (
                 <p className="text-[10.5px] leading-snug text-[#D4D8E0]" role="status">
                   {aiScanSummary}

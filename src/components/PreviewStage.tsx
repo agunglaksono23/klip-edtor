@@ -13,6 +13,7 @@ import {
   Minimize2,
   Play,
   Share2,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import type {
@@ -21,6 +22,7 @@ import type {
   MediaAsset,
   SequenceProject,
   TimelineClip,
+  ViralStylePresetId,
 } from '../types/clip';
 import {
   buildSequenceSlots,
@@ -36,6 +38,15 @@ import {
   getOverlayFontCanvas,
   SUBTITLE_SIZE_SCALE,
 } from '../utils/overlayStyles';
+import {
+  computeBgmDuckMultiplier,
+  computeHookEntrance,
+  computeTransitionFrameFx,
+  describeViralStyle,
+  getColorGradeMeta,
+  VIRAL_STYLE_PRESETS,
+} from '../utils/viralStyles';
+import { playLiveSfx, resolveCutSfx } from '../utils/sfxEngine';
 import { TimelineDock } from './TimelineDock';
 
 interface PreviewStageProps {
@@ -52,6 +63,7 @@ interface PreviewStageProps {
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onRemoveClip: (clipId: string) => void;
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
+  onApplyViralPreset: (presetId: ViralStylePresetId) => void;
   onTriggerUpload: () => void;
   onJumpToMissing?: () => void;
   onPlayheadChange?: (t: number) => void;
@@ -90,6 +102,7 @@ export function PreviewStage({
   onMoveClip,
   onRemoveClip,
   onUpdateProject,
+  onApplyViralPreset,
   onTriggerUpload,
   onJumpToMissing,
   onPlayheadChange,
@@ -105,6 +118,12 @@ export function PreviewStage({
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
   const timeTextRef = useRef<HTMLSpanElement | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const flashWhiteRef = useRef<HTMLDivElement | null>(null);
+  const flashBlackRef = useRef<HTMLDivElement | null>(null);
+  const glitchLayerRef = useRef<HTMLDivElement | null>(null);
+  const stageMotionRef = useRef<HTMLDivElement | null>(null);
+  const lastCutClipIdRef = useRef<string>('');
 
   const [seqTime, setSeqTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -202,11 +221,16 @@ export function PreviewStage({
     onPlaybackActivityChange?.(isPlaying || isScrubbingRef.current);
   }, [isPlaying, onPlaybackActivityChange]);
 
-  // Direct GPU playhead + text update (ZERO React reconciliation!)
+  // Direct GPU playhead + progress bar + text update (ZERO React reconciliation!)
   const paintPlayheadGpu = useCallback((t: number, total: number, forceText = false) => {
-    if (playheadRef.current && total > 0) {
+    if (total > 0) {
       const pct = Math.min(100, Math.max(0, (t / total) * 100));
-      playheadRef.current.style.transform = `translate3d(${pct}%, 0, 0)`;
+      if (playheadRef.current) {
+        playheadRef.current.style.transform = `translate3d(${pct}%, 0, 0)`;
+      }
+      if (progressBarRef.current) {
+        progressBarRef.current.style.transform = `scaleX(${Math.max(0, Math.min(1, t / total))})`;
+      }
     }
     const now = performance.now();
     if (timeTextRef.current && (forceText || now - stateRef.current.lastDomTimePaint > 85)) {
@@ -214,6 +238,37 @@ export function PreviewStage({
       timeTextRef.current.textContent = `${formatTime(t)} / ${formatTime(total)}`;
     }
   }, []);
+
+  // Direct GPU transition, shake, and glitch envelope (zero React re-renders!)
+  const paintStageFxGpu = useCallback(
+    (
+      transition: SequenceProject['transitionStyle'],
+      localTimeSec: number,
+      clipIndex: number,
+      enableShake: boolean,
+      isBumper: boolean
+    ) => {
+      const fx = computeTransitionFrameFx(transition, localTimeSec, clipIndex, enableShake, isBumper);
+      if (flashWhiteRef.current) {
+        flashWhiteRef.current.style.opacity = String(fx.flashWhiteAlpha);
+      }
+      if (flashBlackRef.current) {
+        flashBlackRef.current.style.opacity = String(fx.flashBlackAlpha);
+      }
+      if (glitchLayerRef.current) {
+        glitchLayerRef.current.style.opacity = String(fx.glitchStrength > 0.02 ? Math.min(0.65, fx.glitchStrength * 0.7) : 0);
+      }
+      if (stageMotionRef.current) {
+        const tx = fx.shakeX * 5;
+        const ty = fx.shakeY * 4;
+        stageMotionRef.current.style.transform =
+          fx.zoomBoost > 1.001 || Math.abs(tx) > 0.05 || Math.abs(ty) > 0.05
+            ? `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${fx.zoomBoost})`
+            : 'translate3d(0, 0, 0) scale(1)';
+      }
+    },
+    []
+  );
 
   // Draw one tiny ambient background frame only when Fit mode is active
   const drawAmbientOnce = useCallback(() => {
@@ -478,6 +533,8 @@ export function PreviewStage({
       activeVid?.pause();
       standbyVid?.pause();
       bgm?.pause();
+      lastCutClipIdRef.current = '';
+      paintStageFxGpu(undefined, 9, 0, false, true);
       return;
     }
 
@@ -545,6 +602,41 @@ export function PreviewStage({
           Math.min(cur.slot.seqEnd, cur.slot.seqStart + localOffset)
         );
         s.localSeqTime = computed;
+
+        // Live procedural SFX trigger when entering a clip cut
+        if (lastCutClipIdRef.current !== clip.id) {
+          lastCutClipIdRef.current = clip.id;
+          if (!s.isMuted) {
+            const cutSfx = resolveCutSfx(
+              s.project.sfxPack,
+              cur.index,
+              clip.category === 'bumper'
+            );
+            if (cutSfx) {
+              playLiveSfx(cutSfx, s.project.sfxVolume ?? 0.65);
+            }
+          }
+        }
+
+        // Smooth live BGM auto-ducking under dialogue/body clips
+        if (bgmAudioRef.current) {
+          const targetVol =
+            Math.max(0, Math.min(1, s.project.bgmVolume)) *
+            computeBgmDuckMultiplier(s.project.bgmDucking, clip.category === 'bumper');
+          if (Math.abs(bgmAudioRef.current.volume - targetVol) > 0.01) {
+            bgmAudioRef.current.volume =
+              bgmAudioRef.current.volume + (targetVol - bgmAudioRef.current.volume) * 0.14;
+          }
+        }
+
+        // Live GPU transition, whip-zoom, glitch & impact shake
+        paintStageFxGpu(
+          s.project.transitionStyle,
+          localOffset,
+          cur.index,
+          Boolean(s.project.cutShake),
+          clip.category === 'bumper'
+        );
 
         if (clip.fitMode === 'fit-blur' && ambientCanvasRef.current && now - s.lastAmbientDraw > 1200) {
           s.lastAmbientDraw = now;
@@ -636,7 +728,7 @@ export function PreviewStage({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, bgmAsset?.id, slots.length, paintPlayheadGpu]);
+  }, [isPlaying, bgmAsset?.id, slots.length, paintPlayheadGpu, paintStageFxGpu]);
 
   // Scrubbing handlers — ZERO React re-renders while dragging!
   const handleScrubStart = useCallback(() => {
@@ -764,6 +856,10 @@ export function PreviewStage({
     project.hookFont === 'anton' ||
     project.hookFont === 'bebas' ||
     project.hookStyle === 'impact-bar';
+  const colorGrade = getColorGradeMeta(project.colorGrade);
+  const vignetteAlpha = Math.max(0, Math.min(0.6, project.vignetteIntensity ?? 0));
+  const hookAnim = computeHookEntrance(isPlaying ? seqTime : 1);
+  const styleSummary = describeViralStyle(project);
 
   return (
     <main
@@ -826,6 +922,20 @@ export function PreviewStage({
             </div>
           )}
 
+          <select
+            aria-label="Gaya Viral Pro"
+            data-testid="quick-viral-preset-select"
+            value={project.viralStylePreset ?? 'clean-editorial'}
+            onChange={(e) => onApplyViralPreset(e.target.value as ViralStylePresetId)}
+            className="rounded-md border border-[#232730] bg-[#0B0C0E] px-2 py-1 text-[11px] font-medium text-[#F4F5F7] focus:border-[#FF5A1F] focus:outline-none"
+          >
+            {VIRAL_STYLE_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+
           <span className="hidden text-[11px] text-[#6E7685] xl:inline">
             Mode: <span className="text-[#9CA3B0]">{activeModeLabel}</span>
           </span>
@@ -886,6 +996,20 @@ export function PreviewStage({
               Lengkapi
             </button>
           )}
+        </div>
+      )}
+
+      {/* AI Creative Director summary strip when 1-Click AI applied style/effects/SFX */}
+      {project.aiDirectorNote && (
+        <div
+          data-testid="ai-director-strip"
+          className="flex shrink-0 items-center gap-2 border-b border-[#FF5A1F]/25 bg-[#181310] px-3 py-1 text-[11px] text-[#FFD7C7]"
+        >
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#FF5A1F]" aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate">{project.aiDirectorNote}</span>
+          <span className="hidden shrink-0 font-mono text-[10px] text-[#FFB094] sm:inline">
+            {styleSummary}
+          </span>
         </div>
       )}
 
@@ -952,70 +1076,142 @@ export function PreviewStage({
               />
             )}
 
-            {/* Double-buffered video deck 0 & deck 1 — instant zero-flash clip switching! */}
-            {([0, 1] as const).map((idx) => {
-              const isActive = activeDeck === idx;
-              return (
-                <video
-                  key={idx}
-                  ref={(el) => {
-                    deckRefs.current[idx] = el as VideoWithFastSeek | null;
-                  }}
-                  playsInline
-                  preload="auto"
-                  data-deck={idx}
-                  data-active={isActive ? 'true' : 'false'}
-                  onLoadStart={() => {
-                    if (isActive) scheduleBuffering(true, 180);
-                  }}
-                  onWaiting={() => {
-                    if (isActive) scheduleBuffering(true, 120);
-                  }}
-                  onStalled={() => {
-                    if (isActive) scheduleBuffering(true, 180);
-                  }}
-                  onSeeking={() => {
-                    if (isActive) scheduleBuffering(true, 180);
-                  }}
-                  onSeeked={() => {
-                    if (isActive) scheduleBuffering(false);
-                    handleDeckSeeked(idx);
-                  }}
-                  onCanPlay={() => {
-                    if (isActive) scheduleBuffering(false);
-                  }}
-                  onPlaying={() => {
-                    if (isActive) scheduleBuffering(false);
-                  }}
-                  onError={() => {
-                    if (isActive) {
-                      scheduleBuffering(false);
-                      setMediaError(
-                        'Codec video ini tidak didukung langsung browser. Gunakan MP4 (H.264) atau WebM.'
-                      );
-                    }
-                  }}
-                  onLoadedData={() => {
-                    if (isActive) {
-                      scheduleBuffering(false);
-                      if (activeClip?.fitMode === 'fit-blur') drawAmbientOnce();
-                    }
-                  }}
-                  className={`video-hw-layer absolute inset-0 h-full w-full ${
-                    activeClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
-                  } ${isActive ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'}`}
+            {/* GPU-accelerated cut shake / whip-zoom wrapper */}
+            <div ref={stageMotionRef} className="absolute inset-0 h-full w-full will-change-transform">
+              {/* Double-buffered video deck 0 & deck 1 — instant zero-flash clip switching! */}
+              {([0, 1] as const).map((idx) => {
+                const isActive = activeDeck === idx;
+                return (
+                  <video
+                    key={idx}
+                    ref={(el) => {
+                      deckRefs.current[idx] = el as VideoWithFastSeek | null;
+                    }}
+                    playsInline
+                    preload="auto"
+                    data-deck={idx}
+                    data-active={isActive ? 'true' : 'false'}
+                    onLoadStart={() => {
+                      if (isActive) scheduleBuffering(true, 180);
+                    }}
+                    onWaiting={() => {
+                      if (isActive) scheduleBuffering(true, 120);
+                    }}
+                    onStalled={() => {
+                      if (isActive) scheduleBuffering(true, 180);
+                    }}
+                    onSeeking={() => {
+                      if (isActive) scheduleBuffering(true, 180);
+                    }}
+                    onSeeked={() => {
+                      if (isActive) scheduleBuffering(false);
+                      handleDeckSeeked(idx);
+                    }}
+                    onCanPlay={() => {
+                      if (isActive) scheduleBuffering(false);
+                    }}
+                    onPlaying={() => {
+                      if (isActive) scheduleBuffering(false);
+                    }}
+                    onError={() => {
+                      if (isActive) {
+                        scheduleBuffering(false);
+                        setMediaError(
+                          'Codec video ini tidak didukung langsung browser. Gunakan MP4 (H.264) atau WebM.'
+                        );
+                      }
+                    }}
+                    onLoadedData={() => {
+                      if (isActive) {
+                        scheduleBuffering(false);
+                        if (activeClip?.fitMode === 'fit-blur') drawAmbientOnce();
+                      }
+                    }}
+                    className={`video-hw-layer absolute inset-0 h-full w-full ${
+                      activeClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
+                    } ${isActive ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'}`}
+                    style={{
+                      objectPosition: activeClip
+                        ? `${Math.round(activeClip.focusX * 100)}% ${Math.round(activeClip.focusY * 100)}%`
+                        : '50% 50%',
+                      filter: colorGrade.cssFilter,
+                      transform:
+                        isActive && activeClip && activeClip.zoom > 1
+                          ? `translateZ(0) scale(${activeClip.zoom})`
+                          : 'translateZ(0)',
+                    }}
+                  />
+                );
+              })}
+            </div>
+
+            {/* Radial vignette (skipped on mandatory ending bumper) */}
+            {!isBumperClip && vignetteAlpha > 0.01 && (
+              <div
+                aria-hidden="true"
+                data-testid="preview-vignette"
+                className="pointer-events-none absolute inset-0 z-[12]"
+                style={{
+                  background: `radial-gradient(circle at center, rgba(0,0,0,0) 38%, rgba(0,0,0,${vignetteAlpha}) 100%)`,
+                }}
+              />
+            )}
+
+            {/* 2.35:1 cinema letterbox bars */}
+            {!isBumperClip && project.letterboxBars && (
+              <>
+                <div
+                  aria-hidden="true"
+                  data-testid="preview-letterbox-top"
+                  className="pointer-events-none absolute inset-x-0 top-0 z-[14] h-[7.5%] bg-black"
+                />
+                <div
+                  aria-hidden="true"
+                  data-testid="preview-letterbox-bottom"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 z-[14] h-[7.5%] bg-black"
+                />
+              </>
+            )}
+
+            {/* Zero-re-render RGB glitch bars on cut */}
+            <div
+              ref={glitchLayerRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[26] opacity-0"
+            >
+              <div className="absolute inset-x-0 top-[24%] h-[5%] bg-[#22D3EE]/55" />
+              <div className="absolute inset-x-0 top-[62%] h-[3.5%] bg-[#EF4444]/55" />
+            </div>
+
+            {/* Zero-re-render white & black cut flash overlays */}
+            <div
+              ref={flashWhiteRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[28] bg-white opacity-0"
+            />
+            <div
+              ref={flashBlackRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[28] bg-black opacity-0"
+            />
+
+            {/* Animated retention progress bar (GPU scaleX from rAF!) */}
+            {!isBumperClip && project.showProgressBar && (
+              <div
+                aria-hidden="true"
+                data-testid="preview-progress-bar"
+                className="pointer-events-none absolute inset-x-0 bottom-0 z-[25] h-[3.5px] bg-white/20"
+              >
+                <div
+                  ref={progressBarRef}
+                  className="h-full w-full origin-left"
                   style={{
-                    objectPosition: activeClip
-                      ? `${Math.round(activeClip.focusX * 100)}% ${Math.round(activeClip.focusY * 100)}%`
-                      : '50% 50%',
-                    transform:
-                      isActive && activeClip && activeClip.zoom > 1
-                        ? `translateZ(0) scale(${activeClip.zoom})`
-                        : 'translateZ(0)',
+                    backgroundColor: project.progressBarColor || '#FF5A1F',
+                    transform: `scaleX(${totalDuration > 0 ? Math.max(0, Math.min(1, seqTime / totalDuration)) : 0})`,
                   }}
                 />
-              );
-            })}
+              </div>
+            )}
 
             {(isBuffering || stageLoadingText) && !mediaError && (
               <div
@@ -1047,7 +1243,11 @@ export function PreviewStage({
             )}
 
             {showPersistentNow && (
-              <div className="pointer-events-none absolute inset-x-2 top-2.5 z-20 flex justify-center">
+              <div
+                className={`pointer-events-none absolute inset-x-2 z-20 flex justify-center ${
+                  !isBumperClip && project.letterboxBars ? 'top-[9%]' : 'top-2.5'
+                }`}
+              >
                 <span className="max-w-[94%] truncate rounded bg-black/72 px-2 py-0.5 text-[10px] font-medium tracking-tight text-white/95">
                   {project.persistentLabel}
                 </span>
@@ -1056,9 +1256,19 @@ export function PreviewStage({
 
             {showHookNow && (
               <div
-                className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center ${
-                  showPersistentNow ? 'top-9' : 'top-4'
+                className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center transition-transform duration-150 ${
+                  !isBumperClip && project.letterboxBars
+                    ? showPersistentNow
+                      ? 'top-[15%]'
+                      : 'top-[10%]'
+                    : showPersistentNow
+                      ? 'top-9'
+                      : 'top-4'
                 }`}
+                style={{
+                  opacity: hookAnim.opacity,
+                  transform: `translate3d(0, ${hookAnim.offsetY}px, 0) scale(${hookAnim.scale})`,
+                }}
               >
                 {project.hookStyle === 'impact-bar' ? (
                   <div className="max-w-[92%] text-center">
@@ -1235,7 +1445,11 @@ export function PreviewStage({
             )}
 
             {showCtaNow && (
-              <div className="pointer-events-none absolute inset-x-3 bottom-4 z-20 flex justify-center">
+              <div
+                className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center ${
+                  !isBumperClip && project.letterboxBars ? 'bottom-[10%]' : 'bottom-4'
+                }`}
+              >
                 <div className="max-w-[92%] rounded-lg border border-white/15 bg-black/82 px-3 py-1.5 text-center text-[11px] font-semibold leading-snug text-white">
                   {project.ctaBannerText}
                 </div>

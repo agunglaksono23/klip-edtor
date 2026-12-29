@@ -87,6 +87,56 @@ export type HookStyle =
   | 'pill-marker'
   | 'cinema-stack';
 
+export type ColorGradeId =
+  | 'none'
+  | 'cinema'
+  | 'punch'
+  | 'warm-ugc'
+  | 'noir-drama'
+  | 'cyber-gaming';
+
+export type TransitionId =
+  | 'none'
+  | 'flash-white'
+  | 'flash-black'
+  | 'whip-zoom'
+  | 'crossfade'
+  | 'glitch-rgb';
+
+export type SfxPackId = 'none' | 'subtle' | 'hype' | 'cinema' | 'gaming';
+
+export type SfxKind = 'whoosh' | 'boom' | 'flash' | 'riser' | 'pop' | 'glitch';
+
+export type ViralStylePresetId =
+  | 'hormozi'
+  | 'cinema-film'
+  | 'gaming-hype'
+  | 'ugc-affiliate'
+  | 'clean-editorial'
+  | 'drama-noir';
+
+export interface AiEditDirection {
+  viralStylePreset: ViralStylePresetId;
+  colorGrade: ColorGradeId;
+  transitionStyle: TransitionId;
+  sfxPack: SfxPackId;
+  sfxVolume: number;
+  bgmDucking: boolean;
+  showProgressBar: boolean;
+  progressBarColor: string;
+  vignetteIntensity: number;
+  letterboxBars: boolean;
+  cutShake: boolean;
+  hookStyle: HookStyle;
+  hookFont: OverlayFontId;
+  captionStyle: CaptionStyle;
+  subtitleFont: OverlayFontId;
+  subtitleUppercase: boolean;
+  punchZoom: number;
+  hookDurationSec: number;
+  directorNote: string;
+}
+
 export interface SequenceProject {
   id: string;
   title: string;
@@ -114,6 +164,18 @@ export interface SequenceProject {
   ctaEndDurationSec: number;
   suppressOverlaysOnBumper: boolean;
   suppressSubtitlesForBaked?: boolean;
+  viralStylePreset?: ViralStylePresetId;
+  colorGrade?: ColorGradeId;
+  transitionStyle?: TransitionId;
+  sfxPack?: SfxPackId;
+  sfxVolume?: number;          // 0..1
+  bgmDucking?: boolean;
+  showProgressBar?: boolean;
+  progressBarColor?: string;
+  vignetteIntensity?: number;  // 0..0.6
+  letterboxBars?: boolean;
+  cutShake?: boolean;
+  aiDirectorNote?: string;
   watermarkText: string;
   caption: string;
   hashtags: string[];
