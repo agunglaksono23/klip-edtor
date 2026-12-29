@@ -715,6 +715,7 @@ export interface AutoBuildOutput {
   hookText: string;
   showHookBanner: boolean;
   suppressOverlaysOnBumper: boolean;
+  suppressSubtitlesForBaked: boolean;
   trimmedForMaxDuration: boolean;
 }
 
@@ -723,14 +724,22 @@ export function autoBuildSequenceFromBrief(
   assets: MediaAsset[],
   existingProject?: Pick<SequenceProject, 'hookText' | 'caption' | 'hashtags'>
 ): AutoBuildOutput {
-  const videos = assets.filter((a) => a.kind === 'video');
+  const allVideos = assets.filter((a) => a.kind === 'video');
+  // Filter out clips flagged off-brief by AI Vision ONLY when matching non-bumper footage exists
+  const hasMatchingBody = allVideos.some(
+    (v) => v.category !== 'bumper' && v.matchesBrief !== false
+  );
+  const videos = hasMatchingBody
+    ? allVideos.filter((v) => v.category === 'bumper' || v.matchesBrief !== false)
+    : allVideos;
+
   const musicAsset =
     assets.find((a) => a.kind === 'audio') ??
     assets.find((a) => a.category === 'music') ??
     null;
 
   // Deterministic brief-compliant ordering:
-  // 1) Hook (capped <= maxHookPercent), 2) Reaksi/Testimoni, 3) Trailer/Utama & Bloopers/B-Roll, 4) Lainnya, 5) Bumper Ending strictly LAST
+  // 1) Bumper strictly LAST, 2) AI Vision orderRank when scanned, 3) Category order
   const orderWeight: Record<AssetCategory, number> = {
     hook: 1,
     reaksi: 2,
@@ -741,7 +750,16 @@ export function autoBuildSequenceFromBrief(
     bumper: 99,
   };
 
-  const sorted = [...videos].sort((a, b) => orderWeight[a.category] - orderWeight[b.category]);
+  const sorted = [...videos].sort((a, b) => {
+    const aBumper = a.category === 'bumper';
+    const bBumper = b.category === 'bumper';
+    if (aBumper && !bBumper) return 1;
+    if (!aBumper && bBumper) return -1;
+    const rankA = typeof a.aiOrderRank === 'number' ? a.aiOrderRank : orderWeight[a.category] * 10;
+    const rankB = typeof b.aiOrderRank === 'number' ? b.aiOrderRank : orderWeight[b.category] * 10;
+    if (rankA !== rankB) return rankA - rankB;
+    return orderWeight[a.category] - orderWeight[b.category];
+  });
 
   const toClip = (a: MediaAsset, maxLen?: number): TimelineClip => {
     const safeDur = Math.max(0.5, a.duration);
@@ -849,6 +867,7 @@ export function autoBuildSequenceFromBrief(
     hookText: chosenHook,
     showHookBanner: Boolean(chosenHook),
     suppressOverlaysOnBumper: true,
+    suppressSubtitlesForBaked: videos.some((v) => v.category !== 'bumper' && Boolean(v.hasBakedSubtitles)),
     trimmedForMaxDuration,
   };
 }

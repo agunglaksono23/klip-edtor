@@ -35,6 +35,12 @@ export interface MediaAsset {
   width?: number;
   height?: number;
   thumbnailUrl?: string;
+  aiScanned?: boolean;
+  visualSummary?: string;
+  hasBakedSubtitles?: boolean;
+  aiOrderRank?: number;
+  matchesBrief?: boolean;
+  briefNote?: string;
   createdAt: number;
 }
 
@@ -107,6 +113,7 @@ export interface SequenceProject {
   showCtaEndCard: boolean;
   ctaEndDurationSec: number;
   suppressOverlaysOnBumper: boolean;
+  suppressSubtitlesForBaked?: boolean;
   watermarkText: string;
   caption: string;
   hashtags: string[];

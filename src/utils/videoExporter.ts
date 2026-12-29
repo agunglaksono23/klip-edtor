@@ -289,8 +289,10 @@ function drawOverlays(
     ctx.restore();
   }
 
-  // Dynamic subtitle positioned at exact user-controlled Y (matches PreviewStage font, scale, uppercase & stroke)
-  const activeSub = getActiveSubtitleAtTime(project.subtitles, seqTime);
+  // Dynamic subtitle positioned at exact user-controlled Y (hidden when baked-in subtitles are guarded!)
+  const activeSub = project.suppressSubtitlesForBaked
+    ? null
+    : getActiveSubtitleAtTime(project.subtitles, seqTime);
   if (activeSub && activeSub.text.trim()) {
     const subMeta = getOverlayFontCanvas(project.subtitleFont ?? 'poppins');
     const subScale = SUBTITLE_SIZE_SCALE[project.subtitleSize ?? 'md'];

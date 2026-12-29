@@ -445,4 +445,40 @@ test('250-iteration randomized stress test on autoBuildSequenceFromBrief & apply
   }
 });
 
-
+test('autoBuildSequenceFromBrief honors AI vision orderRank, skips off-brief clips, and enables baked-subtitle guard', () => {
+  const assets: MediaAsset[] = [
+    {
+      ...makeAsset('off', 'Random_Cat.mp4', 'other', 8),
+      aiScanned: true,
+      matchesBrief: false,
+      aiOrderRank: 1,
+    },
+    {
+      ...makeAsset('bumper', 'Ending.mp4', 'bumper', 4),
+      aiScanned: true,
+      matchesBrief: true,
+      aiOrderRank: 99,
+      hasBakedSubtitles: true, // bumper baked text should NOT suppress body subtitles alone
+    },
+    {
+      ...makeAsset('second', 'Trailer_Scene.mp4', 'trailer', 12),
+      aiScanned: true,
+      matchesBrief: true,
+      aiOrderRank: 20,
+      hasBakedSubtitles: true,
+    },
+    {
+      ...makeAsset('first', 'Reaksi_Utama.mp4', 'reaksi', 10),
+      aiScanned: true,
+      matchesBrief: true,
+      aiOrderRank: 10,
+      hasBakedSubtitles: false,
+    },
+  ];
+  const built = autoBuildSequenceFromBrief(masaIndahBrief, assets);
+  assert.deepEqual(
+    built.clips.map((c) => c.assetId),
+    ['first', 'second', 'bumper']
+  );
+  assert.equal(built.suppressSubtitlesForBaked, true);
+});

@@ -718,7 +718,10 @@ export function PreviewStage({
   }, [slots.length, handleSeek, onSplitClipAtTime]);
 
   const isBumperClip = activeClip?.category === 'bumper' && project.suppressOverlaysOnBumper;
-  const activeSub = isBumperClip ? null : getActiveSubtitleAtTime(project.subtitles, seqTime);
+  const activeSub =
+    isBumperClip || project.suppressSubtitlesForBaked
+      ? null
+      : getActiveSubtitleAtTime(project.subtitles, seqTime);
   const activeWordIdx = activeSub ? getActiveWordIndex(activeSub, seqTime) : -1;
   const showHookNow =
     !isBumperClip &&
@@ -883,6 +886,26 @@ export function PreviewStage({
               Lengkapi
             </button>
           )}
+        </div>
+      )}
+
+      {/* Guard strip when AI Vision detected baked-in subtitles in source footage */}
+      {project.suppressSubtitlesForBaked && project.subtitles.length > 0 && (
+        <div
+          data-testid="baked-subtitle-guard"
+          role="status"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[#3A4150] bg-[#161922] px-3 py-1 text-[11px] text-[#E2E8F0]"
+        >
+          <span className="truncate">
+            Subtitle bawaan terdeteksi di video — teks tambahan disembunyikan agar tidak tumpang tindih.
+          </span>
+          <button
+            type="button"
+            onClick={() => onUpdateProject({ suppressSubtitlesForBaked: false })}
+            className="shrink-0 whitespace-nowrap rounded bg-[#2A303E] px-2 py-0.5 font-medium text-[#F4F5F7] hover:bg-[#384054]"
+          >
+            Tetap tampilkan
+          </button>
         </div>
       )}
 

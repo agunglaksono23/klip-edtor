@@ -36,6 +36,10 @@ interface MediaBinPanelProps {
   allBriefs: CampaignBrief[];
   readiness: MaterialReadinessResult;
   autoEditNotice: string | null;
+  isScanningAssets: boolean;
+  isFullAutoRunning: boolean;
+  aiScanSummary: string | null;
+  aiScanError: string | null;
   uploadSectionRef?: React.RefObject<HTMLDivElement | null>;
   onUploadFiles: (files: FileList | File[], defaultCategory?: AssetCategory) => void;
   onUpdateAssetCategory: (assetId: string, category: AssetCategory) => void;
@@ -45,6 +49,7 @@ interface MediaBinPanelProps {
   onSelectBriefTemplate: (briefId: string) => void;
   onUpdateBrief: (patch: Partial<CampaignBrief>) => void;
   onAiParseBrief: (rawBrief: string) => Promise<{ latencyMs?: number }>;
+  onScanAssetsWithAi: () => void;
   onRunAutoEdit: () => void;
 }
 
@@ -65,6 +70,10 @@ export const MediaBinPanel = memo(function MediaBinPanel({
   allBriefs,
   readiness,
   autoEditNotice,
+  isScanningAssets,
+  isFullAutoRunning,
+  aiScanSummary,
+  aiScanError,
   uploadSectionRef,
   onUploadFiles,
   onUpdateAssetCategory,
@@ -74,6 +83,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
   onSelectBriefTemplate,
   onUpdateBrief,
   onAiParseBrief,
+  onScanAssetsWithAi,
   onRunAutoEdit,
 }: MediaBinPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -310,24 +320,53 @@ export const MediaBinPanel = memo(function MediaBinPanel({
           ref={uploadSectionRef}
           className="space-y-2.5 rounded-lg border border-[#232730] bg-[#15181E] p-2.5"
         >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
               <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#232730] text-[10px] font-bold text-[#F4F5F7]">
                 2
               </span>
-              <span className="text-xs font-semibold text-[#F4F5F7]">
+              <span className="whitespace-nowrap text-xs font-semibold text-[#F4F5F7]">
                 Bahan ({assets.length})
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => triggerUploadFor(undefined)}
-              className="inline-flex items-center gap-1 rounded bg-[#232730] px-2 py-1 text-[10.5px] font-medium text-[#F4F5F7] hover:bg-[#2F3542]"
-            >
-              <Upload className="h-3 w-3" aria-hidden="true" />
-              Upload
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              {assets.some((a) => a.kind === 'video') && (
+                <button
+                  type="button"
+                  disabled={isScanningAssets || isFullAutoRunning}
+                  onClick={onScanAssetsWithAi}
+                  title="AI membaca isi frame tiap video, mendeteksi subtitle bawaan & mengklasifikasikan sesuai brief"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[#FF5A1F]/45 bg-[#FF5A1F]/12 px-1.5 py-1 text-[10px] font-semibold text-[#FFB094] hover:bg-[#FF5A1F]/22 disabled:opacity-50"
+                >
+                  {isScanningAssets ? (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  Analisa
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => triggerUploadFor(undefined)}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-[#232730] px-2 py-1 text-[10.5px] font-medium text-[#F4F5F7] hover:bg-[#2F3542]"
+              >
+                <Upload className="h-3 w-3" aria-hidden="true" />
+                Upload
+              </button>
+            </div>
           </div>
+
+          {aiScanSummary && (
+            <p className="rounded border border-[#232730] bg-[#0B0C0E] px-2 py-1.5 text-[10.5px] leading-snug text-[#D4D8E0]" role="status">
+              {aiScanSummary}
+            </p>
+          )}
+          {aiScanError && (
+            <p className="rounded border border-[#EF4444]/35 bg-[#EF4444]/10 px-2 py-1.5 text-[10.5px] leading-snug text-[#FCA5A5]" role="alert">
+              {aiScanError}
+            </p>
+          )}
 
           {/* Required & Optional Material Checklist */}
           <ul className="divide-y divide-[#232730] rounded-md border border-[#232730] bg-[#0B0C0E] px-2">
@@ -399,8 +438,8 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                 : 'border-[#2E3440] bg-[#0B0C0E]/60 text-[#9CA3B0] hover:border-[#4B5364] hover:text-[#F4F5F7]'
             }`}
           >
-            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Tarik banyak file MP4 / WebM / MP3 ke sini</span>
+            <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">Tarik banyak file MP4 / WebM / MP3</span>
           </button>
 
           {/* Compact Uploaded Assets List */}
@@ -446,6 +485,11 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                         </p>
                         <p className="font-mono text-[9.5px] text-[#6E7685] tabular-nums">
                           {formatBytes(asset.sizeBytes)}
+                          {asset.aiScanned && (
+                            <span className={asset.matchesBrief === false ? ' text-[#FCA5A5]' : ' text-[#4ADE80]'}>
+                              {asset.matchesBrief === false ? ' · Kurang sesuai' : ' · AI OK'}
+                            </span>
+                          )}
                         </p>
                       </div>
 
@@ -458,6 +502,20 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                         <Trash2 className="h-3 w-3" aria-hidden="true" />
                       </button>
                     </div>
+
+                    {asset.aiScanned && (asset.visualSummary || asset.hasBakedSubtitles || asset.matchesBrief === false) && (
+                      <div className="space-y-0.5 border-t border-[#1D212A] pt-1 text-[10px] leading-snug">
+                        {asset.visualSummary && (
+                          <p className="line-clamp-2 text-[#B8BFCC]">{asset.visualSummary}</p>
+                        )}
+                        {asset.hasBakedSubtitles && (
+                          <p className="text-[#FCD34D]">Teks bawaan terdeteksi (anti tumpang tindih)</p>
+                        )}
+                        {asset.matchesBrief === false && asset.briefNote && (
+                          <p className="text-[#FCA5A5]">{asset.briefNote}</p>
+                        )}
+                      </div>
+                    )}
 
                     <div className="flex items-center gap-1">
                       <select
@@ -551,20 +609,33 @@ export const MediaBinPanel = memo(function MediaBinPanel({
 
           <button
             type="button"
-            disabled={!readiness.canAutoEdit}
+            disabled={isFullAutoRunning || isScanningAssets || !assets.some((a) => a.kind === 'video')}
             onClick={onRunAutoEdit}
             className={`flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${
-              readiness.canAutoEdit
-                ? 'bg-[#FF5A1F] text-[#0B0C0E] hover:bg-[#FF7340]'
+              assets.some((a) => a.kind === 'video') && !isFullAutoRunning
+                ? readiness.canAutoEdit
+                  ? 'bg-[#FF5A1F] text-[#0B0C0E] hover:bg-[#FF7340]'
+                  : 'border border-[#F59E0B]/55 bg-[#F59E0B]/18 text-[#FDE68A] hover:bg-[#F59E0B]/28'
                 : 'cursor-not-allowed border border-[#3A3120] bg-[#181B21] text-[#6E7685]'
             }`}
           >
-            <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-            Susun Otomatis Sesuai Brief
+            {isFullAutoRunning || isScanningAssets ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                Menyusun & Menganalisa...
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                {readiness.canAutoEdit
+                  ? '1-Klik Edit Viral (AI)'
+                  : 'Analisa & Cek Kelengkapan'}
+              </>
+            )}
           </button>
 
           {autoEditNotice && (
-            <p className="text-[10.5px] text-[#86EFAC]" role="status">
+            <p className="text-[10.5px] leading-snug text-[#86EFAC]" role="status">
               {autoEditNotice}
             </p>
           )}

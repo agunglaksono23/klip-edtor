@@ -159,6 +159,85 @@ export function captureVideoThumbnail(
   });
 }
 
+export function captureSampleFramesForAi(
+  url: string,
+  durationHint: number,
+  count = 2
+): Promise<string[]> {
+  return new Promise((resolve) => {
+    const safeDur = Number.isFinite(durationHint) && durationHint > 0.4 ? durationHint : 4;
+    const ratios = count <= 1 ? [0.3] : count === 2 ? [0.22, 0.62] : [0.15, 0.45, 0.78];
+    const targets = ratios.slice(0, count).map((r) => Math.max(0.08, Math.min(safeDur - 0.12, safeDur * r)));
+
+    const video = document.createElement('video');
+    video.preload = 'auto';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = url;
+
+    const frames: string[] = [];
+    let idx = 0;
+    let finished = false;
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      video.onloadeddata = null;
+      video.onseeked = null;
+      video.onerror = null;
+      video.removeAttribute('src');
+      video.load();
+      resolve(frames);
+    };
+
+    const timer = setTimeout(finish, 4800);
+    video.onerror = finish;
+
+    const drawFrame = () => {
+      try {
+        const w = video.videoWidth || 0;
+        const h = video.videoHeight || 0;
+        if (w > 0 && h > 0) {
+          const targetW = Math.min(320, w);
+          const targetH = Math.max(180, Math.round((targetW * h) / w));
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, targetW, targetH);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.62);
+            const b64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+            if (b64.length > 100) frames.push(b64);
+          }
+        }
+      } catch {
+        // Ignore single frame errors
+      }
+      idx++;
+      if (idx >= targets.length) {
+        finish();
+        return;
+      }
+      try {
+        video.currentTime = targets[idx];
+      } catch {
+        finish();
+      }
+    };
+
+    video.onloadeddata = () => {
+      video.onseeked = drawFrame;
+      try {
+        video.currentTime = targets[0];
+      } catch {
+        drawFrame();
+      }
+    };
+  });
+}
+
 export function isPlayheadInsideClip(
   seqTime: number,
   clipStart: number,

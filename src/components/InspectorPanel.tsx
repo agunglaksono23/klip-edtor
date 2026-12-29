@@ -44,6 +44,12 @@ interface InspectorPanelProps {
   isAnalyzing: boolean;
   isExtractingAudio: boolean;
   isCuttingSilence: boolean;
+  isScanningAssets: boolean;
+  isFullAutoRunning: boolean;
+  aiHealthError: string | null;
+  aiScanSummary: string | null;
+  aiScanError: string | null;
+  hasAnyVideoAsset: boolean;
   pacingNotice: string | null;
   analyzeStatus: string | null;
   analyzeError: string | null;
@@ -53,6 +59,7 @@ interface InspectorPanelProps {
   onAutoSubtitleFromAudio: () => void;
   onAutoJumpCutSilence: () => void;
   onApplyAutoPunchZoom: () => void;
+  onScanAssetsWithAi: () => void;
   onOneClickFullAutoCut: () => void;
   onImportSrt: (rawText: string) => { count: number };
   onChunkSubtitles: () => number;
@@ -88,6 +95,12 @@ export const InspectorPanel = memo(function InspectorPanel({
   isAnalyzing,
   isExtractingAudio,
   isCuttingSilence,
+  isScanningAssets,
+  isFullAutoRunning,
+  aiHealthError,
+  aiScanSummary,
+  aiScanError,
+  hasAnyVideoAsset,
   pacingNotice,
   analyzeStatus,
   analyzeError,
@@ -97,6 +110,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   onAutoSubtitleFromAudio,
   onAutoJumpCutSilence,
   onApplyAutoPunchZoom,
+  onScanAssetsWithAi,
   onOneClickFullAutoCut,
   onImportSrt,
   onChunkSubtitles,
@@ -460,6 +474,17 @@ export const InspectorPanel = memo(function InspectorPanel({
                 />
                 Sembunyikan teks di klip Ending / Bumper
               </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[#9CA3B0]">
+                <input
+                  type="checkbox"
+                  checked={Boolean(project.suppressSubtitlesForBaked)}
+                  onChange={(e) =>
+                    onUpdateProject({ suppressSubtitlesForBaked: e.target.checked })
+                  }
+                  className="accent-[#FF5A1F]"
+                />
+                Anti tumpang tindih (sembunyikan subtitle tambahan)
+              </label>
             </div>
 
             {/* Subtitle List + .SRT Import + 3-Word Viral Chunker */}
@@ -599,151 +624,164 @@ export const InspectorPanel = memo(function InspectorPanel({
         )}
 
         {tab === 'ai' && (
-          <div className="space-y-4">
-            {/* Active Brief Sync Summary */}
-            <div className="rounded-lg border border-[#232730] bg-[#181B21] px-2.5 py-2 text-[10.5px]">
+          <div className="space-y-3">
+            {aiHealthError && (
+              <div
+                role="alert"
+                className="flex items-start gap-1.5 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 p-2 text-[10.5px] leading-snug text-[#FCA5A5]"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{aiHealthError}</span>
+              </div>
+            )}
+
+            {/* Compact Brief Sync Header */}
+            <div className="rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-[10.5px]">
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate font-semibold text-[#F4F5F7]">
-                  Sinkron Brief: {brief.title}
+                  Brief: {brief.title}
                 </span>
                 <span className="shrink-0 font-mono text-[9.5px] text-[#FF8A5C]">
                   {activeModeLabel}
                 </span>
               </div>
-              <p className="mt-0.5 text-[#9CA3B0]">
-                {brief.minDuration}–{brief.maxDuration} dtk · {brief.requiredHashtags.length} hashtag ·{' '}
-                {brief.bannedWords.length} larangan disaring otomatis
+              <p className="mt-0.5 font-mono text-[9.5px] text-[#9CA3B0] tabular-nums">
+                {brief.minDuration}–{brief.maxDuration}s · {brief.requiredHashtags.length} tag ·{' '}
+                {brief.bannedWords.length} filter
               </p>
             </div>
 
-            {/* 1-Click Full Auto-Cut & Style Sync */}
+            {/* Primary Unified 1-Click AI Auto-Editor */}
             <section className="space-y-1.5">
               <button
                 type="button"
-                disabled={isCuttingSilence || project.clips.length === 0}
+                data-testid="one-click-ai-edit-btn"
+                disabled={isFullAutoRunning || isCuttingSilence || isScanningAssets || !hasAnyVideoAsset}
                 onClick={onOneClickFullAutoCut}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#FF5A1F] px-3 py-2 text-xs font-semibold text-[#0B0C0E] transition-colors hover:bg-[#FF7340] disabled:opacity-50"
               >
-                {isCuttingSilence ? (
+                {isFullAutoRunning || isCuttingSilence || isScanningAssets ? (
                   <>
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    Memotong & Menyelaraskan...
+                    AI Sedang Mengedit...
                   </>
                 ) : (
                   <>
                     <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    1-Klik Potong & Rapikan
+                    1-Klik Edit Viral (AI)
                   </>
                 )}
               </button>
-              <p className="text-[10.5px] leading-snug text-[#6E7685]">
-                Potong jeda hening, paskan durasi & hook, pasang bumper akhir, zoom 1.1×, plus sinkron font, subtitle & caption brief.
+              <p className="text-[10px] leading-snug text-[#6E7685]">
+                Analisa isi video, cek kelengkapan brief, potong jeda hening, zoom 1.1×, jaga anti subtitle ganda, buat hook & caption siap upload.
               </p>
-            </section>
-
-            <hr className="border-[#232730]" />
-
-            <section className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-[#F4F5F7]">Hook & Caption Instan</h2>
-                {hookLatency !== null && (
-                  <span className="font-mono text-[10px] text-[#4ADE80] tabular-nums">
-                    {(hookLatency / 1000).toFixed(1)} dtk
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={handleGenerateHooks}
-                disabled={hookLoading}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#FF5A1F]/60 bg-[#FF5A1F]/12 px-3 py-2 text-xs font-semibold text-[#FFB094] transition-colors hover:bg-[#FF5A1F]/22 disabled:opacity-60"
-              >
-                {hookLoading ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    Membuat...
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                    Buat 4 Hook & Caption
-                  </>
-                )}
-              </button>
-
-              {hookError && (
-                <p className="text-[11px] text-[#FCA5A5]" role="alert">
-                  {hookError}
+              {aiScanSummary && (
+                <p className="text-[10.5px] leading-snug text-[#D4D8E0]" role="status">
+                  {aiScanSummary}
                 </p>
               )}
-
-              {hookSuggestions.length > 0 && (
-                <div className="space-y-1.5 pt-1">
-                  {hookSuggestions.map((h, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => onUpdateProject({ hookText: h, showHookBanner: true })}
-                      className="block w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-2 text-left text-xs text-[#F4F5F7] transition-colors hover:border-[#FF5A1F]"
-                    >
-                      {h}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const saved = onSaveHookVariantsToQueue(hookSuggestions);
-                      if (saved > 0) {
-                        setAbSavedCount(saved);
-                        setTimeout(() => setAbSavedCount(null), 2600);
-                      }
-                    }}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#FF5A1F]/45 bg-[#FF5A1F]/12 px-2.5 py-1.5 text-[11px] font-semibold text-[#FFB094] hover:bg-[#FF5A1F]/20"
-                  >
-                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                    {abSavedCount
-                      ? `${abSavedCount} Variasi A/B Disimpan ke Antrean`
-                      : 'Simpan 3 Variasi A/B ke Antrean'}
-                  </button>
-                </div>
+              {aiScanError && (
+                <p className="text-[10.5px] leading-snug text-[#FCA5A5]" role="alert">
+                  {aiScanError}
+                </p>
               )}
-            </section>
-
-            <hr className="border-[#232730]" />
-
-            {/* Viral Pacing Tools: Jump-Cut Silence & Auto Punch-In Zoom */}
-            <section className="space-y-2">
-              <h2 className="text-xs font-semibold text-[#F4F5F7]">Ritme Viral</h2>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={isCuttingSilence || project.clips.length === 0}
-                  onClick={onAutoJumpCutSilence}
-                  className="flex items-center justify-center gap-1.5 rounded-lg border border-[#232730] bg-[#181B21] px-2.5 py-2 text-[11px] font-semibold text-[#F4F5F7] transition-colors hover:border-[#FF5A1F] disabled:opacity-45"
-                >
-                  {isCuttingSilence ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF5A1F]" aria-hidden="true" />
-                  ) : (
-                    <Scissors className="h-3.5 w-3.5 text-[#FF5A1F]" aria-hidden="true" />
-                  )}
-                  Potong Hening
-                </button>
-                <button
-                  type="button"
-                  disabled={project.clips.length === 0}
-                  onClick={onApplyAutoPunchZoom}
-                  className="flex items-center justify-center gap-1.5 rounded-lg border border-[#232730] bg-[#181B21] px-2.5 py-2 text-[11px] font-semibold text-[#F4F5F7] transition-colors hover:border-[#FF5A1F] disabled:opacity-45"
-                >
-                  <ZoomIn className="h-3.5 w-3.5 text-[#FF5A1F]" aria-hidden="true" />
-                  Zoom 1.1×
-                </button>
-              </div>
               {pacingNotice && (
-                <p className="text-[11px] leading-snug text-[#9CA3B0]" role="status">
+                <p className="text-[10.5px] leading-snug text-[#86EFAC]" role="status">
                   {pacingNotice}
                 </p>
               )}
             </section>
+
+            {/* Focused Quick Controls (compact 2-col grid above the fold) */}
+            <section className="grid grid-cols-2 gap-1.5 border-t border-[#232730] pt-2.5">
+              <button
+                type="button"
+                disabled={isScanningAssets || isFullAutoRunning || !hasAnyVideoAsset}
+                onClick={onScanAssetsWithAi}
+                className="flex items-center justify-center gap-1.5 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[10.5px] font-semibold text-[#F4F5F7] hover:border-[#FF5A1F] disabled:opacity-45"
+              >
+                {isScanningAssets ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#FF5A1F]" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3 w-3 text-[#FF5A1F]" aria-hidden="true" />
+                )}
+                Analisa Video
+              </button>
+              <button
+                type="button"
+                onClick={handleGenerateHooks}
+                disabled={hookLoading}
+                className="flex items-center justify-center gap-1.5 rounded-md border border-[#FF5A1F]/50 bg-[#FF5A1F]/12 px-2 py-1.5 text-[10.5px] font-semibold text-[#FFB094] hover:bg-[#FF5A1F]/22 disabled:opacity-55"
+              >
+                {hookLoading ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                )}
+                4 Hook AI
+              </button>
+              <button
+                type="button"
+                disabled={isCuttingSilence || project.clips.length === 0}
+                onClick={onAutoJumpCutSilence}
+                className="flex items-center justify-center gap-1.5 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[10.5px] font-semibold text-[#F4F5F7] hover:border-[#FF5A1F] disabled:opacity-45"
+              >
+                <Scissors className="h-3 w-3 text-[#FF5A1F]" aria-hidden="true" />
+                Potong Hening
+              </button>
+              <button
+                type="button"
+                disabled={project.clips.length === 0}
+                onClick={onApplyAutoPunchZoom}
+                className="flex items-center justify-center gap-1.5 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[10.5px] font-semibold text-[#F4F5F7] hover:border-[#FF5A1F] disabled:opacity-45"
+              >
+                <ZoomIn className="h-3 w-3 text-[#FF5A1F]" aria-hidden="true" />
+                Zoom 1.1×
+              </button>
+            </section>
+
+            {hookLatency !== null && (
+              <p className="text-right font-mono text-[9.5px] text-[#4ADE80] tabular-nums">
+                Hook dibuat dalam {(hookLatency / 1000).toFixed(1)} dtk
+              </p>
+            )}
+            {hookError && (
+              <p className="text-[10.5px] text-[#FCA5A5]" role="alert">
+                {hookError}
+              </p>
+            )}
+
+            {hookSuggestions.length > 0 && (
+              <section className="space-y-1.5 border-t border-[#232730] pt-2.5">
+                <h2 className="text-[11px] font-semibold text-[#F4F5F7]">Pilih Hook Pembuka</h2>
+                {hookSuggestions.map((h, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => onUpdateProject({ hookText: h, showHookBanner: true })}
+                    className="block w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-left text-[11px] text-[#F4F5F7] transition-colors hover:border-[#FF5A1F]"
+                  >
+                    {h}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const saved = onSaveHookVariantsToQueue(hookSuggestions);
+                    if (saved > 0) {
+                      setAbSavedCount(saved);
+                      setTimeout(() => setAbSavedCount(null), 2600);
+                    }
+                  }}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#FF5A1F]/45 bg-[#FF5A1F]/12 px-2.5 py-1.5 text-[10.5px] font-semibold text-[#FFB094] hover:bg-[#FF5A1F]/20"
+                >
+                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                  {abSavedCount
+                    ? `${abSavedCount} Variasi A/B Disimpan ke Antrean`
+                    : 'Simpan 3 Variasi A/B ke Antrean'}
+                </button>
+              </section>
+            )}
 
             <hr className="border-[#232730]" />
 

@@ -517,23 +517,34 @@ export const TimelineDock = memo(function TimelineDock({
                 const isSelected = selectedClip?.id === slot.clip.id;
                 const st = CLIP_ACCENTS[slot.clip.category] ?? CLIP_ACCENTS.other;
                 const asset = assetMap.get(slot.clip.assetId);
+                const showThumb = widthPct >= 20 && Boolean(asset?.thumbnailUrl);
+                const showFullText = widthPct >= 14;
+                const showCompactText = widthPct >= 7.5 && widthPct < 14;
                 return (
                   <div
                     key={slot.clip.id}
                     data-clip-id={slot.clip.id}
-                    style={{ width: `${Math.max(4, widthPct)}%` }}
-                    className={`group relative flex h-full items-center gap-1.5 overflow-hidden border-r border-[#0B0C0E] text-left transition-colors ${st.bg} ${
+                    data-width-pct={widthPct.toFixed(1)}
+                    title={`${ASSET_CATEGORY_LABELS[slot.clip.category]} · ${slot.clip.title} (${slot.effectiveDuration.toFixed(1)}s)`}
+                    style={{ width: `${Math.max(1.2, widthPct)}%` }}
+                    className={`group relative flex h-full min-w-0 items-center gap-1.5 overflow-hidden border-r border-[#0B0C0E] text-left transition-colors ${st.bg} ${
                       isSelected
-                        ? 'z-10 px-3.5 ring-2 ring-inset ring-[#F4F5F7]'
-                        : 'px-1.5 hover:brightness-110'
+                        ? 'z-10 ring-2 ring-inset ring-[#F4F5F7] ' + (widthPct >= 10 ? 'px-3' : 'px-0.5')
+                        : (widthPct >= 8 ? 'px-1.5' : 'px-0') + ' hover:brightness-110'
                     }`}
                   >
-                    {!isSelected && (
-                      <span className={`-ml-1.5 h-full w-[3px] shrink-0 ${st.bar}`} aria-hidden="true" />
+                    {!isSelected && widthPct >= 4 && (
+                      <span
+                        className={`${widthPct >= 8 ? '-ml-1.5' : ''} h-full w-[3px] shrink-0 ${st.bar}`}
+                        aria-hidden="true"
+                      />
                     )}
-                    {asset?.thumbnailUrl && (
+                    {!isSelected && widthPct < 4 && (
+                      <span className={`h-full w-full opacity-75 ${st.bar}`} aria-hidden="true" />
+                    )}
+                    {showThumb && (
                       <img
-                        src={asset.thumbnailUrl}
+                        src={asset?.thumbnailUrl}
                         alt=""
                         aria-hidden="true"
                         decoding="async"
@@ -541,24 +552,35 @@ export const TimelineDock = memo(function TimelineDock({
                         className="h-8 w-8 shrink-0 rounded-sm object-cover opacity-85"
                       />
                     )}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1">
-                        <span className={`truncate text-[10px] font-semibold leading-tight ${st.label}`}>
-                          {ASSET_CATEGORY_LABELS[slot.clip.category]}
-                        </span>
-                        {slot.clip.zoom > 1.01 && (
-                          <span className="shrink-0 rounded bg-[#FF5A1F]/25 px-1 font-mono text-[8.5px] font-semibold text-[#FFB094] tabular-nums">
-                            {slot.clip.zoom.toFixed(1)}×
+                    {showFullText && (
+                      <div className="min-w-0 flex-1 overflow-hidden">
+                        <div className="flex min-w-0 items-center gap-1">
+                          <span className={`truncate text-[10px] font-semibold leading-tight ${st.label}`}>
+                            {ASSET_CATEGORY_LABELS[slot.clip.category]}
                           </span>
-                        )}
+                          {slot.clip.zoom > 1.01 && widthPct >= 18 && (
+                            <span className="shrink-0 rounded bg-[#FF5A1F]/25 px-1 font-mono text-[8.5px] font-semibold text-[#FFB094] tabular-nums">
+                              {slot.clip.zoom.toFixed(1)}×
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex min-w-0 items-center justify-between gap-1 text-[10px] leading-tight text-[#9CA3B0]">
+                          <span className="truncate">{slot.clip.title}</span>
+                          {widthPct >= 17 && (
+                            <span className="shrink-0 font-mono text-[9px] tabular-nums">
+                              {slot.effectiveDuration.toFixed(1)}s
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between gap-1 text-[10px] leading-tight text-[#9CA3B0]">
-                        <span className="truncate">{slot.clip.title}</span>
-                        <span className="shrink-0 font-mono text-[9px] tabular-nums">
-                          {slot.effectiveDuration.toFixed(1)}s
+                    )}
+                    {showCompactText && (
+                      <div className="min-w-0 flex-1 overflow-hidden text-center">
+                        <span className={`block truncate font-mono text-[9px] font-semibold leading-none tabular-nums ${st.label}`}>
+                          {slot.effectiveDuration.toFixed(0)}s
                         </span>
                       </div>
-                    </div>
+                    )}
 
                     {isSelected && (
                       <>
@@ -612,16 +634,21 @@ export const TimelineDock = memo(function TimelineDock({
             )}
           </div>
 
-          {/* 100% GPU-Composited Playhead (translate3d on full-width overlay = zero layout thrash!) */}
+          {/* 100% GPU-Composited Playhead: line starts BELOW ruler (top-4) so timestamps like 00:30 are NEVER covered! */}
           {totalDuration > 0 && (
             <div
               ref={playheadRef}
+              data-testid="timeline-playhead"
               style={{ transform: `translate3d(${pct}%, 0, 0)` }}
               className="pointer-events-none absolute top-0 right-0 bottom-0 left-0 z-20 will-change-transform"
             >
-              <div className="absolute top-0 bottom-0 left-0 w-[2px] -translate-x-1/2 bg-[#FF5A1F]">
-                <div className="absolute top-0 left-1/2 h-1.5 w-2 -translate-x-1/2 rounded-b-sm bg-[#FF5A1F]" />
-              </div>
+              {/* Small bottom-aligned pointer triangle on the ruler border line */}
+              <div
+                aria-hidden="true"
+                className="absolute top-[11px] left-0 h-0 w-0 -translate-x-1/2 border-x-[4px] border-t-[5px] border-x-transparent border-t-[#FF5A1F]"
+              />
+              {/* Clean vertical playhead bar across Teks, Video, and Audio lanes only */}
+              <div className="absolute top-4 bottom-0 left-0 w-[2px] -translate-x-1/2 bg-[#FF5A1F]" />
             </div>
           )}
         </div>

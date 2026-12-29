@@ -86,7 +86,8 @@ app.use((err, _req, res, next) => {
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
-    aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY")
+    aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"),
+    runtime: "express-node"
   });
 });
 app.post("/api/parse-brief", async (req, res) => {
@@ -178,7 +179,8 @@ app.post("/api/rewrite-hook", async (req, res) => {
       optionalScreenLabel,
       maxHookPercent,
       minDuration,
-      maxDuration
+      maxDuration,
+      visualContext
     } = req.body ?? {};
     if (!clipTitle && !currentHook && !briefObjective && !briefTitle) {
       res.status(400).json({ error: "Isi judul klip, hook, atau ringkasan brief terlebih dahulu." });
@@ -188,18 +190,27 @@ app.post("/api/rewrite-hook", async (req, res) => {
     const reqTags = Array.isArray(requiredHashtags) ? requiredHashtags.map((t) => String(t).trim()).filter(Boolean) : [];
     const narList = Array.isArray(narratives) ? narratives.map((n) => String(n).trim()).filter(Boolean).slice(0, 6) : [];
     const refHooks = Array.isArray(recommendedHooks) ? recommendedHooks.map((h) => String(h).trim()).filter(Boolean).slice(0, 5) : [];
-    const cast = Array.isArray(castList) ? castList.map((c) => String(c).trim()).filter(Boolean).slice(0, 10) : [];
+    const cast = Array.isArray(castList) ? castList.map((c) => {
+      if (typeof c === "string") return c.trim();
+      if (c && typeof c === "object") {
+        const obj = c;
+        const n = String(obj.name ?? "").trim();
+        const r = String(obj.role ?? "").trim();
+        return n ? r ? `${n} (${r})` : n : "";
+      }
+      return "";
+    }).filter(Boolean).slice(0, 10) : [];
     const ai = getGeminiClient();
     const interaction = await ai.interactions.create({
       model: FAST_MODEL,
       system_instruction: `Kamu spesialis hook viral video pendek Indonesia (TikTok, Reels, Shorts) untuk kampanye clipping.
-Buat 4 hook pembuka yang tajam, natural, dan siap tampil di layar 3 detik pertama:
+Buat 4 hook pembuka tajam, natural, dan siap tampil di layar 3 detik pertama:
 1) Pola Kontras / Plot Twist (maks 8 kata)
 2) Pola In Media Res / Kalimat Langsung (maks 8 kata)
 3) Pola Curiosity Gap / Bikin Penasaran (maks 9 kata)
 4) Pola Spesifik / Reaksi Nyata (maks 9 kata)
 ATURAN WAJIB:
-- Sinkron 100% dengan brief, narasi, cast, dan mode kampanye.
+- Sinkron 100% dengan brief, narasi, cast, isi visual video (jika ada), dan mode kampanye.
 - JANGAN tulis kalimat generik membosankan ("Jangan lupa tonton", "Video ini seru banget").
 - JANGAN sebut atau selipkan kata/tag/@akun terlarang.
 - Caption harus menyertakan CTA wajib & hashtag wajib persis bila ada.`,
@@ -209,6 +220,7 @@ Durasi Target: ${Number(minDuration) || 10}\u2013${Number(maxDuration) || 60} de
 Judul Klip: ${String(clipTitle || "-")}
 Hook Saat Ini: ${String(currentHook || "-")}
 Brief / Tujuan: ${String(briefObjective || "-").slice(0, 1800)}
+Isi Visual Klip yang Terbaca: ${String(visualContext || "-").slice(0, 1e3)}
 Label Layar: ${String(optionalScreenLabel || "-")}
 Narasi Wajib/Rekomendasi: ${narList.length ? narList.join(" | ") : "-"}
 Cast / Tokoh: ${cast.length ? cast.join(", ") : "-"}
@@ -280,7 +292,16 @@ app.post("/api/analyze-brief", async (req, res) => {
     const requiredHashtags = Array.isArray(brief.requiredHashtags) ? brief.requiredHashtags.filter(Boolean).join(", ") : "";
     const bannedWords = Array.isArray(brief.bannedWords) ? brief.bannedWords.filter(Boolean).join(", ") : "";
     const narratives = Array.isArray(brief.narratives) ? brief.narratives.filter(Boolean).slice(0, 5).join(" | ") : "";
-    const castList = Array.isArray(brief.castList) ? brief.castList.filter(Boolean).slice(0, 10).join(", ") : "";
+    const castList = Array.isArray(brief.castList) ? brief.castList.slice(0, 10).map((c) => {
+      if (typeof c === "string") return c.trim();
+      if (c && typeof c === "object") {
+        const obj = c;
+        const n = String(obj.name ?? "").trim();
+        const r = String(obj.role ?? "").trim();
+        return n ? r ? `${n} (${r})` : n : "";
+      }
+      return "";
+    }).filter(Boolean).join(", ") : "";
     const maxHookPct = Number(brief.maxHookPercent) || 40;
     const systemInstruction = `Kamu editor video vertikal profesional untuk semua niche clipping Indonesia (podcast, reaksi, film, gaming, affiliate, edukasi).
 Aturan ketat:
@@ -360,6 +381,131 @@ ${transcript.trim().slice(0, 1e4)}` : "\nTranskripsikan dialog nyata dari audio 
     const rawText = interaction.output_text ?? "";
     if (!rawText.trim()) {
       res.status(502).json({ error: "Respons AI kosong. Silakan coba ulangi." });
+      return;
+    }
+    const parsed = JSON.parse(sanitizeJsonText(rawText));
+    res.json({ ...parsed, latencyMs: Date.now() - t0 });
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+app.post("/api/scan-assets", async (req, res) => {
+  const t0 = Date.now();
+  try {
+    const body = req.body ?? {};
+    const brief = body?.brief ?? {};
+    const assets = Array.isArray(body?.assets) ? body.assets.slice(0, 12) : [];
+    if (assets.length === 0) {
+      res.status(400).json({ error: "Upload minimal 1 video untuk dianalisa AI." });
+      return;
+    }
+    const castText = Array.isArray(brief.castList) ? brief.castList.slice(0, 10).map((c) => {
+      if (typeof c === "string") return c.trim();
+      if (c && typeof c === "object") {
+        const obj = c;
+        const n = String(obj.name ?? "").trim();
+        const r = String(obj.role ?? "").trim();
+        return n ? r ? `${n} (${r})` : n : "";
+      }
+      return "";
+    }).filter(Boolean).join(", ") : "";
+    const inputBlocks = [];
+    const briefHeader = `TUGAS: Kamu adalah editor senior video pendek viral Indonesia. Analisa SETIAP video berdasarkan FRAME GAMBAR ASLI + nama file + durasi terhadap brief campaign berikut:
+Campaign: ${String(brief.title || "Bebas")}
+Mode: ${String(brief.mode || "universal")}
+Tujuan: ${String(brief.objective || brief.rawBrief || "-").slice(0, 1200)}
+Durasi target: ${Number(brief.minDuration) || 10}\u2013${Number(brief.maxDuration) || 120} detik (Hook luar maks ${Number(brief.maxHookPercent) || 40}%)
+Cast/Tokoh: ${castText || "-"}
+CTA wajib: ${String(brief.requiredCta || "-")}
+Hashtag wajib: ${Array.isArray(brief.requiredHashtags) ? brief.requiredHashtags.join(" ") : "-"}
+Kata terlarang: ${Array.isArray(brief.bannedWords) ? brief.bannedWords.join(", ") : "-"}
+
+PANDUAN KLASIFIKASI:
+- "bumper": logo akhir, judul film + tanggal tayang, sponsor end card (selalu taruh paling akhir, orderRank 99).
+- "reaksi": ekspresi penonton/testimoni/orang bicara ke kamera/review/emosi dekat.
+- "hook": cuplikan pembuka yang sangat kuat/menarik perhatian atau podcast hook.
+- "bloopers": adegan lucu belakang layar/gagal take/BTS/santai.
+- "trailer": potongan adegan film/aksi/utama.
+- "other": klip tidak relevan dengan brief.
+
+PENTING:
+- Deteksi "hasBakedSubtitles" = true bila pada frame gambar terlihat subtitle/teks dialog/tulisan besar bawaan yang sudah tertanam di area tengah/bawah video, agar sistem TIDAK menumpuk subtitle baru di atasnya!
+- "suggestedHook": WAJIB kalimat hook viral pendek (maks 8 kata) yang memancing penasaran/emosi/reaksi. JANGAN pernah awali dengan kata CTA seperti "Nonton", "Beli", atau "Jangan lupa".`;
+    inputBlocks.push({ type: "text", text: briefHeader });
+    for (let i = 0; i < assets.length; i++) {
+      const a = assets[i];
+      inputBlocks.push({
+        type: "text",
+        text: `
+=== ASSET #${i + 1} ===
+id: ${a.id}
+nama_file: ${a.name}
+durasi_dtk: ${Number(a.duration).toFixed(1)}
+resolusi: ${a.width || "?"}x${a.height || "?"}
+Frame sampel dari video ini:`
+      });
+      const frames = Array.isArray(a.frames) ? a.frames.slice(0, 2) : [];
+      for (const b64 of frames) {
+        if (typeof b64 === "string" && b64.length > 100) {
+          inputBlocks.push({
+            type: "image",
+            mime_type: "image/jpeg",
+            data: b64.replace(/^data:image\/[a-z]+;base64,/, "")
+          });
+        }
+      }
+    }
+    const ai = getGeminiClient();
+    const interaction = await ai.interactions.create({
+      model: FAST_MODEL,
+      system_instruction: "Analisa visual frame asli setiap klip video dengan presisi tinggi. Jangan mengarang isi yang tidak terlihat. Kembalikan JSON ketat sesuai schema.",
+      input: inputBlocks,
+      generation_config: { thinking_level: "minimal" },
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            overallSummary: { type: "string" },
+            suggestedHook: { type: "string" },
+            suggestedCaption: { type: "string" },
+            assets: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  category: {
+                    type: "string",
+                    enum: ["hook", "reaksi", "trailer", "bloopers", "bumper", "other"]
+                  },
+                  hasBakedSubtitles: { type: "boolean" },
+                  visualSummary: { type: "string" },
+                  orderRank: { type: "integer" },
+                  matchesBrief: { type: "boolean" },
+                  briefNote: { type: "string" }
+                },
+                required: [
+                  "id",
+                  "category",
+                  "hasBakedSubtitles",
+                  "visualSummary",
+                  "orderRank",
+                  "matchesBrief"
+                ]
+              }
+            }
+          },
+          required: ["overallSummary", "suggestedHook", "suggestedCaption", "assets"]
+        }
+      }
+    });
+    const rawText = interaction.output_text ?? "";
+    if (!rawText.trim()) {
+      res.status(502).json({ error: "Respons AI kosong." });
       return;
     }
     const parsed = JSON.parse(sanitizeJsonText(rawText));
