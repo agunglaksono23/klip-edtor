@@ -46,6 +46,7 @@ import {
   VIRAL_STYLE_PRESETS,
 } from '../utils/viralStyles';
 import { playLiveSfx } from '../utils/sfxEngine';
+import { CUE_ROLE_META, formatCueStamp } from '../utils/cueSheetEngine';
 
 type InspectorTab = 'edit' | 'ai' | 'check';
 
@@ -80,6 +81,7 @@ interface InspectorPanelProps {
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
   onApplyViralPreset: (presetId: ViralStylePresetId) => void;
   onSaveToQueue: () => void;
+  onSeekToTime?: (seqTime: number) => void;
   onRewriteHookAi: () => Promise<{
     hooks: string[];
     caption: string;
@@ -141,6 +143,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   onUpdateProject,
   onApplyViralPreset,
   onSaveToQueue,
+  onSeekToTime,
   onRewriteHookAi,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('edit');
@@ -898,7 +901,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                 )}
               </button>
               <p className="text-[10px] leading-snug text-[#6E7685]">
-                AI melihat frame video & brief lalu otomatis memilih warna, transisi, SFX, auto-ducking BGM, letterbox, zoom dinamis, anti subtitle ganda, hook & caption siap viral.
+                AI membaca storyboard ber-timestamp dari semua video, memotong momen terbaik (Cue Sheet per detik), memilih hook tajam, warna, transisi, SFX, dan anti subtitle ganda.
               </p>
               {project.aiDirectorNote && (
                 <div
@@ -911,6 +914,116 @@ export const InspectorPanel = memo(function InspectorPanel({
                   {project.aiDirectorNote}
                 </div>
               )}
+
+              {/* 3 Non-Generic AI Hook Options tied to the opening Cue Sheet scene */}
+              {Array.isArray(project.hookOptions) && project.hookOptions.length > 0 && (
+                <div
+                  data-testid="hook-options-list"
+                  className="space-y-1 rounded-md border border-[#232730] bg-[#14161B] p-2"
+                >
+                  <span className="block text-[10px] font-semibold text-[#9CA3B0]">
+                    Hook Pilihan AI (klik untuk pakai)
+                  </span>
+                  {project.hookOptions.map((opt, idx) => {
+                    const isActive = project.hookText.trim() === opt.trim();
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        data-testid={`hook-option-chip-${idx}`}
+                        onClick={() => onUpdateProject({ hookText: opt, showHookBanner: true })}
+                        className={`block w-full rounded border px-2 py-1 text-left text-[10.5px] leading-snug transition-colors ${
+                          isActive
+                            ? 'border-[#FF5A1F] bg-[#FF5A1F]/16 font-semibold text-[#FFD7C7]'
+                            : 'border-[#232730] bg-[#181B21] text-[#D4D8E0] hover:border-[#FF5A1F]/60'
+                        }`}
+                      >
+                        {opt}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Interactive Per-Second Cue Sheet (EDL) */}
+              {Array.isArray(project.cueSheet) && project.cueSheet.length > 0 && (() => {
+                let runningSeq = 0;
+                const totalCueDur = project.cueSheet.reduce(
+                  (acc, c) => acc + Math.max(0.2, c.endTime - c.startTime),
+                  0
+                );
+                return (
+                  <div
+                    data-testid="cue-sheet-panel"
+                    className="space-y-1.5 rounded-md border border-[#232730] bg-[#14161B] p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-semibold text-[#F4F5F7]">
+                        Cue Sheet ({project.cueSheet.length} cut)
+                      </span>
+                      <span className="font-mono text-[9.5px] text-[#4ADE80] tabular-nums">
+                        {totalCueDur.toFixed(1)}s / maks {brief.maxDuration}s
+                      </span>
+                    </div>
+                    <div className="max-h-72 space-y-1 overflow-y-auto pr-0.5">
+                      {project.cueSheet.map((cue, idx) => {
+                        const dur = Math.max(0.2, cue.endTime - cue.startTime);
+                        const seqStart = runningSeq;
+                        runningSeq += dur;
+                        const roleMeta = CUE_ROLE_META[cue.role] ?? CUE_ROLE_META.setup;
+                        return (
+                          <button
+                            key={cue.id}
+                            type="button"
+                            data-testid={`cue-sheet-row-${idx}`}
+                            onClick={() => onSeekToTime?.(seqStart)}
+                            className="group block w-full rounded border border-[#232730] bg-[#181B21] px-2 py-1.5 text-left transition-colors hover:border-[#FF5A1F]"
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span
+                                className={`rounded border px-1 py-0.2 font-mono text-[8.5px] font-bold tracking-wide ${roleMeta.colorClass}`}
+                              >
+                                {roleMeta.label}
+                              </span>
+                              <span className="font-mono text-[9px] text-[#9CA3B0] tabular-nums">
+                                {formatCueStamp(seqStart)}–{formatCueStamp(seqStart + dur)}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-1">
+                              <span className="truncate text-[10.5px] font-semibold text-[#F4F5F7] group-hover:text-white">
+                                {cue.label}
+                              </span>
+                              <span
+                                className="flex shrink-0 items-center gap-0.5"
+                                title={`Energi ${cue.energy}/5`}
+                                aria-label={`Energi ${cue.energy} dari 5`}
+                              >
+                                {[1, 2, 3, 4, 5].map((dot) => (
+                                  <span
+                                    key={dot}
+                                    className={`h-1 w-1 rounded-full ${
+                                      dot <= cue.energy ? 'bg-[#FF5A1F]' : 'bg-[#2E3440]'
+                                    }`}
+                                  />
+                                ))}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 font-mono text-[8.5px] text-[#6E7685] tabular-nums">
+                              src {formatCueStamp(cue.startTime)}–{formatCueStamp(cue.endTime)} · {cue.assetName.replace(/\.[^/.]+$/, '').slice(0, 22)}
+                            </p>
+                            {cue.reason && (
+                              <p className="mt-0.5 line-clamp-2 text-[9.5px] leading-snug text-[#9CA3B0]">
+                                {cue.reason}
+                              </p>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {aiScanSummary && (
                 <p className="text-[10.5px] leading-snug text-[#D4D8E0]" role="status">
                   {aiScanSummary}

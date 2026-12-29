@@ -13,6 +13,7 @@ import type {
   AppView,
   AssetCategory,
   CampaignBrief,
+  CueSheetItem,
   MediaAsset,
   SequenceProject,
   TimelineClip,
@@ -48,10 +49,15 @@ import {
 } from './utils/audioTools';
 import {
   captureSampleFramesForAi,
+  captureTimestampedStoryboard,
   captureVideoThumbnail,
   fastProbeMedia,
   isPlayheadInsideClip,
 } from './utils/mediaUtils';
+import {
+  cueSheetToTimelineClips,
+  sanitizeAiCueSheet,
+} from './utils/cueSheetEngine';
 
 const STORAGE_BRIEFS_KEY = 'klipsiap_custom_briefs_v3';
 const STORAGE_QUEUE_KEY = 'klipsiap_sequence_queue_v3';
@@ -117,6 +123,8 @@ function normalizeLoadedProject(raw: SequenceProject): SequenceProject {
       typeof raw.vignetteIntensity === 'number' ? raw.vignetteIntensity : fallback.vignetteIntensity,
     letterboxBars: raw.letterboxBars ?? fallback.letterboxBars,
     cutShake: raw.cutShake ?? fallback.cutShake,
+    cueSheet: Array.isArray(raw.cueSheet) ? raw.cueSheet : undefined,
+    hookOptions: Array.isArray(raw.hookOptions) ? raw.hookOptions : undefined,
   };
 }
 
@@ -178,6 +186,7 @@ export default function App() {
   const [autoEditNotice, setAutoEditNotice] = useState<string | null>(null);
 
   const [exportOpen, setExportOpen] = useState<boolean>(false);
+  const [seekCommand, setSeekCommand] = useState<{ seqTime: number; nonce: number } | null>(null);
   const quickUploadRef = useRef<HTMLInputElement>(null);
   const assetsRef = useRef<MediaAsset[]>([]);
   assetsRef.current = assets;
@@ -506,9 +515,11 @@ export default function App() {
       updatedAssets: MediaAsset[];
       overallSummary: string;
       suggestedHook: string;
+      hookOptions: string[];
       suggestedCaption: string;
       hasAnyBakedSubtitles: boolean;
       editDirection: AiEditDirection;
+      cueSheet: CueSheetItem[];
       latencyMs?: number;
     }> => {
       const videos = targetAssets.filter((a) => a.kind === 'video').slice(0, 12);
@@ -523,19 +534,34 @@ export default function App() {
         duration: number;
         width?: number;
         height?: number;
-        frames: string[];
+        storyboard?: string;
+        frameTimestamps?: number[];
+        frames?: string[];
       }> = [];
 
       for (const v of videos) {
-        const frames = await captureSampleFramesForAi(v.objectUrl, v.duration, 2);
-        payloadAssets.push({
-          id: v.id,
-          name: v.name,
-          duration: v.duration,
-          width: v.width,
-          height: v.height,
-          frames,
-        });
+        const board = await captureTimestampedStoryboard(v.objectUrl, v.duration, 8);
+        if (board && board.base64) {
+          payloadAssets.push({
+            id: v.id,
+            name: v.name,
+            duration: v.duration,
+            width: v.width,
+            height: v.height,
+            storyboard: board.base64,
+            frameTimestamps: board.frameTimestamps,
+          });
+        } else {
+          const frames = await captureSampleFramesForAi(v.objectUrl, v.duration, 2);
+          payloadAssets.push({
+            id: v.id,
+            name: v.name,
+            duration: v.duration,
+            width: v.width,
+            height: v.height,
+            frames,
+          });
+        }
       }
 
       const response = await fetch('/api/scan-assets', {
@@ -564,7 +590,9 @@ export default function App() {
       const parsed = await readJsonSafe<{
         overallSummary?: string;
         suggestedHook?: string;
+        hookOptions?: unknown[];
         suggestedCaption?: string;
+        cueSheet?: unknown[];
         editDirection?: Record<string, unknown>;
         latencyMs?: number;
         assets?: Array<{
@@ -611,23 +639,38 @@ export default function App() {
       const hasAnyBakedSubtitles = updatedAssets.some(
         (a) => a.kind === 'video' && a.category !== 'bumper' && Boolean(a.hasBakedSubtitles)
       );
+      const cleanHookOptions = Array.isArray(parsed.data.hookOptions)
+        ? parsed.data.hookOptions
+            .map((h) => scrubBannedWords(String(h || ''), targetBrief.bannedWords).clean.trim())
+            .filter((h) => h.length >= 4)
+            .slice(0, 3)
+        : [];
       const cleanHook = scrubBannedWords(
-        String(parsed.data.suggestedHook || ''),
+        String(parsed.data.suggestedHook || cleanHookOptions[0] || ''),
         targetBrief.bannedWords
       ).clean;
+      const mergedHookOptions =
+        cleanHookOptions.length > 0
+          ? Array.from(new Set([cleanHook, ...cleanHookOptions].filter(Boolean))).slice(0, 3)
+          : cleanHook
+            ? [cleanHook]
+            : [];
       const enforcedCaption = parsed.data.suggestedCaption
         ? enforceBriefCaption(String(parsed.data.suggestedCaption), targetBrief)
         : '';
 
       const editDirection = sanitizeAiEditDirection(parsed.data.editDirection, targetBrief.mode);
+      const cueSheet = sanitizeAiCueSheet(parsed.data.cueSheet, updatedAssets, targetBrief);
 
       return {
         updatedAssets,
         overallSummary: String(parsed.data.overallSummary || '').trim(),
         suggestedHook: cleanHook,
+        hookOptions: mergedHookOptions,
         suggestedCaption: enforcedCaption,
         hasAnyBakedSubtitles,
         editDirection,
+        cueSheet,
         latencyMs: parsed.data.latencyMs,
       };
     },
@@ -656,8 +699,10 @@ export default function App() {
           return nextCat ? { ...c, category: nextCat } : c;
         }),
         ...directionToProjectPatch(scan.editDirection),
-        hookText: prev.hookText.trim() || scan.suggestedHook,
-        showHookBanner: prev.showHookBanner || Boolean(scan.suggestedHook),
+        cueSheet: scan.cueSheet,
+        hookOptions: scan.hookOptions.length > 0 ? scan.hookOptions : prev.hookOptions,
+        hookText: scan.suggestedHook || prev.hookText,
+        showHookBanner: Boolean(scan.suggestedHook || prev.hookText),
         caption: prev.caption.trim() || scan.suggestedCaption,
         suppressSubtitlesForBaked: scan.hasAnyBakedSubtitles ? true : prev.suppressSubtitlesForBaked,
       }));
@@ -1107,22 +1152,26 @@ export default function App() {
         }
       }
 
-      // 2) Scan video frames via Gemini Vision if not yet scanned (real visual understanding!)
+      // 2) Always scan storyboard contact sheets via Gemini Vision when videos need scanning or no cueSheet yet
       let workingAssets = assets;
       let scanHook = '';
+      let scanHookOptions: string[] = project.hookOptions ?? [];
       let scanCaption = '';
       let scanBaked = false;
+      let scanCueSheet: CueSheetItem[] = [];
       let aiDirection: AiEditDirection | null = null;
-      const needsScan = videoAssets.some((v) => !v.aiScanned);
+      const needsScan = videoAssets.some((v) => !v.aiScanned) || !project.cueSheet?.length;
 
       if (needsScan) {
-        setFullAutoStageText('2/4 AI Director melihat frame & merancang efek/SFX...');
+        setFullAutoStageText('2/4 AI Director membaca storyboard per detik & menyusun Cue Sheet...');
         try {
           const scan = await runAiAssetScan(effectiveBrief, assets);
           workingAssets = scan.updatedAssets;
           scanHook = scan.suggestedHook;
+          scanHookOptions = scan.hookOptions;
           scanCaption = scan.suggestedCaption;
           scanBaked = scan.hasAnyBakedSubtitles;
+          scanCueSheet = scan.cueSheet;
           aiDirection = scan.editDirection;
           setAssets(workingAssets);
           if (scan.overallSummary) {
@@ -1135,32 +1184,50 @@ export default function App() {
         } catch (err) {
           setAiScanError(
             err instanceof Error
-              ? `${err.message} (Lanjut merapikan berdasarkan nama file).`
-              : 'Analisa visual AI gagal, lanjut dengan aturan dasar.'
+              ? `${err.message} (Lanjut merangkai highlight otomatis dari bahan).`
+              : 'Analisa visual AI gagal, lanjut dengan pemotongan highlight otomatis.'
           );
         }
       } else {
         scanBaked = workingAssets.some(
           (a) => a.kind === 'video' && a.category !== 'bumper' && Boolean(a.hasBakedSubtitles)
         );
+        scanCueSheet = project.cueSheet ?? [];
       }
 
       // 3) Re-check brief material readiness AFTER AI reads the real footage
       const updatedReadiness = analyzeMaterialReadiness(effectiveBrief, workingAssets);
 
-      // 4) Build optimal ordered timeline respecting AI orderRank, brief match & bumper last
-      setFullAutoStageText('3/4 Memotong jeda hening & efek zoom dinamis...');
-      const built = autoBuildSequenceFromBrief(effectiveBrief, workingAssets, {
+      // Resolve Creative Director plan (AI Vision decision when available, smart preset fallback otherwise)
+      const fallbackPreset = getRecommendedPresetForMode(effectiveBrief.mode);
+      const finalDirection = aiDirection ?? sanitizeAiEditDirection(null, effectiveBrief.mode);
+      const finalStylePatch = aiDirection
+        ? directionToProjectPatch(finalDirection)
+        : {
+            ...presetToProjectPatch(fallbackPreset),
+            aiDirectorNote: finalDirection.directorNote,
+          };
+
+      // 4) Build tight highlight EDL Cue Sheet (NEVER dump raw 2-minute footage end-to-end!)
+      setFullAutoStageText('3/4 Menyusun potongan detik terbaik (Cue Sheet) & ritme zoom...');
+      const builtMeta = autoBuildSequenceFromBrief(effectiveBrief, workingAssets, {
         hookText: scanHook || project.hookText,
         caption: scanCaption || project.caption,
         hashtags: project.hashtags,
       });
+      const finalCueSheet = sanitizeAiCueSheet(scanCueSheet, workingAssets, effectiveBrief);
+      const cueClips = cueSheetToTimelineClips(
+        finalCueSheet,
+        workingAssets,
+        finalDirection.punchZoom
+      );
 
-      // Strip dead air / silence >= 0.45s on non-bumper clips
+      // Gently strip silence ONLY on longer non-bumper body clips (>= 4.5s) so tight AI hooks stay intact!
       const cutClips: TimelineClip[] = [];
       let totalSaved = 0;
-      for (const clip of built.clips) {
-        if (clip.category === 'bumper') {
+      for (const clip of cueClips) {
+        const clipLen = clip.endTime - clip.startTime;
+        if (clip.category === 'bumper' || clip.cueRole === 'hook' || clipLen < 4.5) {
           cutClips.push(clip);
           continue;
         }
@@ -1175,9 +1242,14 @@ export default function App() {
             clip.startTime,
             clip.endTime
           );
-          if (detected.intervals.length > 0 && detected.savedSec >= 0.4) {
+          if (detected.intervals.length > 0 && detected.savedSec >= 0.45) {
             totalSaved += detected.savedSec;
-            cutClips.push(...splitClipBySpeechIntervals(clip, detected.intervals));
+            const split = splitClipBySpeechIntervals(clip, detected.intervals).map((s) => ({
+              ...s,
+              cueRole: clip.cueRole,
+              cueReason: clip.cueReason,
+            }));
+            cutClips.push(...split);
           } else {
             cutClips.push(clip);
           }
@@ -1186,32 +1258,40 @@ export default function App() {
         }
       }
 
-      // Resolve Creative Director plan (AI Vision decision when available, smart preset fallback otherwise)
-      const fallbackPreset = getRecommendedPresetForMode(effectiveBrief.mode);
-      const finalDirection = aiDirection ?? sanitizeAiEditDirection(null, effectiveBrief.mode);
-      const finalStylePatch = aiDirection
-        ? directionToProjectPatch(finalDirection)
-        : {
-            ...presetToProjectPatch(fallbackPreset),
-            aiDirectorNote: finalDirection.directorNote,
-          };
-
-      // Guarantee bumper stays strictly last + AI-chosen rhythmic punch-in zoom
+      // Guarantee bumper stays strictly last while preserving AI per-cut zoom (e.g. hook 1.12x)
       const ordered = [...cutClips].sort((a, b) => {
         if (a.category === 'bumper' && b.category !== 'bumper') return 1;
         if (a.category !== 'bumper' && b.category === 'bumper') return -1;
         return 0;
       });
-      const zoomed = applyAutoPunchZoom(ordered, finalDirection.punchZoom);
+      const zoomed = ordered.map((c, idx) => ({
+        ...c,
+        zoom:
+          c.category === 'bumper'
+            ? 1
+            : c.zoom > 1.01
+              ? c.zoom
+              : idx % 2 === 1
+                ? finalDirection.punchZoom
+                : 1,
+      }));
 
       // 5) Final hook, caption & style sync (anti double-subtitle guard!)
-      setFullAutoStageText('4/4 Memasang filter warna, transisi, SFX & hook viral...');
+      setFullAutoStageText('4/4 Memasang warna, transisi, SFX, Cue Sheet & hook viral...');
       const bodyDuration = Math.max(
         1,
         zoomed
           .filter((c) => c.category !== 'bumper')
           .reduce((acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)), 0)
       );
+      const totalCutDuration = zoomed.reduce(
+        (acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)),
+        0
+      );
+      const totalRawDuration = workingAssets
+        .filter((a) => a.kind === 'video')
+        .reduce((acc, a) => acc + Math.max(0, a.duration), 0);
+
       const rawChunkedSubs =
         project.subtitles.length > 0 ? chunkSubtitlesForViral(project.subtitles, 3) : [];
       const nextSubs = rawChunkedSubs
@@ -1223,20 +1303,22 @@ export default function App() {
         .filter((s) => s.end > s.start + 0.15);
 
       const finalHook = scrubBannedWords(
-        scanHook || built.hookText || project.hookText || effectiveBrief.recommendedHooks[0] || '',
+        scanHook || builtMeta.hookText || project.hookText || effectiveBrief.recommendedHooks[0] || '',
         effectiveBrief.bannedWords
       ).clean;
       const finalCaption = enforceBriefCaption(
-        scanCaption || built.caption || project.caption || effectiveBrief.requiredCta || '',
+        scanCaption || builtMeta.caption || project.caption || effectiveBrief.requiredCta || '',
         effectiveBrief
       );
-      const suppressBaked = scanBaked || built.suppressSubtitlesForBaked;
+      const suppressBaked = scanBaked || builtMeta.suppressSubtitlesForBaked;
 
       setProject((prev) => ({
         ...prev,
         title: zoomed[0]?.title || prev.title,
         clips: zoomed,
-        bgmAssetId: built.bgmAssetId ?? prev.bgmAssetId,
+        cueSheet: finalCueSheet,
+        hookOptions: scanHookOptions.length > 0 ? scanHookOptions : finalHook ? [finalHook] : prev.hookOptions,
+        bgmAssetId: builtMeta.bgmAssetId ?? prev.bgmAssetId,
         aspectRatio: effectiveBrief.aspectRatio,
         ...finalStylePatch,
         subtitles: nextSubs,
@@ -1250,19 +1332,20 @@ export default function App() {
         persistentLabel: effectiveBrief.optionalScreenLabel,
         showPersistentLabel: Boolean(effectiveBrief.optionalScreenLabel),
         ctaBannerText: effectiveBrief.requiredCta,
-        showCtaEndCard: built.showCtaEndCard,
+        showCtaEndCard: builtMeta.showCtaEndCard,
         suppressOverlaysOnBumper: true,
         suppressSubtitlesForBaked: suppressBaked,
       }));
       if (zoomed[0]) setSelectedClipId(zoomed[0].id);
+      setSeekCommand({ seqTime: 0, nonce: Date.now() });
 
       const presetLabel = getViralStylePreset(finalDirection.viralStylePreset).label;
-      const savedMsg = totalSaved >= 0.4 ? ` (hemat ${totalSaved.toFixed(1)} dtk hening)` : '';
-      const bakedMsg = suppressBaked ? ' · subtitle ganda dicegah' : '';
+      const savedMsg = totalSaved >= 0.45 ? ` (hemat ${totalSaved.toFixed(1)}s hening)` : '';
+      const bakedMsg = suppressBaked ? ' · anti subtitle ganda' : '';
       const warnSuffix = !updatedReadiness.canAutoEdit
         ? ` · Peringatan: ${updatedReadiness.warningMessage}`
         : '';
-      const finalMsg = `Selesai! ${zoomed.length} klip dirakit AI${savedMsg}, gaya ${presetLabel}, zoom ${finalDirection.punchZoom.toFixed(2)}×${bakedMsg}.${warnSuffix}`;
+      const finalMsg = `Selesai! ${finalCueSheet.length} cut terbaik (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${bakedMsg}.${warnSuffix}`;
       setPacingNotice(finalMsg);
       setAutoEditNotice(finalMsg);
     } finally {
@@ -1271,6 +1354,10 @@ export default function App() {
       setFullAutoStageText(null);
     }
   }, [assets, activeBrief, project, runAiAssetScan]);
+
+  const handleSeekToSeq = useCallback((seqTime: number) => {
+    setSeekCommand({ seqTime, nonce: Date.now() });
+  }, []);
 
   const getCurrentPlayhead = useCallback(() => playheadRefValue.current, []);
 
@@ -1358,6 +1445,7 @@ export default function App() {
                 playheadRefValue.current = t;
               }}
               onPlaybackActivityChange={handlePlaybackActivityChange}
+              seekCommand={seekCommand}
             />
           </div>
 
@@ -1393,6 +1481,7 @@ export default function App() {
               onUpdateProject={handleUpdateProject}
               onApplyViralPreset={handleApplyViralPreset}
               onSaveToQueue={handleSaveToQueue}
+              onSeekToTime={handleSeekToSeq}
               onRewriteHookAi={handleRewriteHookAi}
             />
           </div>

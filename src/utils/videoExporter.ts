@@ -138,25 +138,33 @@ function drawOverlays(
 
   // Exact PreviewStage parity: no unrequested dark scrims, exact obsidian/orange palette
 
-  const letterboxActive = Boolean(project.letterboxBars) && clip.category !== 'bumper';
+  // NEVER stack black cinema letterbox bars over landscape fit-blur framing (1:1 with PreviewStage)
+  const letterboxActive =
+    Boolean(project.letterboxBars) && clip.category !== 'bumper' && clip.fitMode === 'fill';
 
-  // Persistent label pill (matches PreviewStage top-2.5 / letterbox top-[9%])
+  // Persistent label pill (wraps cleanly onto up to 2 lines — never truncates mid-date!)
   const showPersistent = project.showPersistentLabel && project.persistentLabel.trim().length > 0;
   if (showPersistent) {
-    const lblSize = Math.round(Math.max(12, width * 0.025));
+    const lblSize = Math.round(Math.max(12, width * 0.024));
     ctx.font = `500 ${lblSize}px "Plus Jakarta Sans", sans-serif`;
     const txt = project.persistentLabel.trim();
-    const lw = Math.min(width * 0.92, ctx.measureText(txt).width + lblSize * 1.4);
-    const lh = lblSize * 1.75;
+    const lines = wrapLines(ctx, txt, width * 0.84).slice(0, 2);
+    const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width), 40);
+    const lineH = lblSize * 1.28;
+    const padV = Math.round(lblSize * 0.35);
+    const lw = Math.min(width * 0.92, maxLineW + lblSize * 1.4);
+    const lh = lines.length * lineH + padV * 2;
     const lx = (width - lw) / 2;
     const ly = height * (letterboxActive ? 0.09 : 0.024);
-    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillStyle = 'rgba(0,0,0,0.74)';
     roundRectPath(ctx, lx, ly, lw, lh, 6);
     ctx.fill();
     ctx.fillStyle = 'rgba(255,255,255,0.95)';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(txt, width / 2, ly + lh / 2, width * 0.88);
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, width / 2, ly + padV + lineH * (idx + 0.5));
+    });
   }
 
   // Opening Hook Banner (1:1 parity with all 6 PreviewStage viral styles + selected Google Font)
@@ -758,15 +766,24 @@ export async function exportSequenceToVideo({
               blurCtx.drawImage(videoEl, 0, 0, blurCanvas.width, blurCanvas.height);
               ctx.imageSmoothingEnabled = true;
               ctx.imageSmoothingQuality = 'low';
-              ctx.drawImage(blurCanvas, 0, 0, dims.width, dims.height);
+              // Draw ambient background full-bleed with slight zoom so edges never show dark seams
+              const overscanW = dims.width * 1.12;
+              const overscanH = dims.height * 1.12;
+              ctx.drawImage(
+                blurCanvas,
+                (dims.width - overscanW) / 2,
+                (dims.height - overscanH) / 2,
+                overscanW,
+                overscanH
+              );
               ctx.filter = 'none';
-              ctx.fillStyle = 'rgba(0,0,0,0.46)';
+              ctx.fillStyle = 'rgba(0,0,0,0.30)';
               ctx.fillRect(0, 0, dims.width, dims.height);
               if (gradeMeta.cssFilter !== 'none') {
                 ctx.filter = gradeMeta.cssFilter;
               }
               const scale =
-                Math.min(dims.width / videoEl.videoWidth, (dims.height * 0.68) / videoEl.videoHeight) *
+                Math.min(dims.width / videoEl.videoWidth, (dims.height * 0.82) / videoEl.videoHeight) *
                 Math.min(1.6, effZoom);
               const fw = videoEl.videoWidth * scale;
               const fh = videoEl.videoHeight * scale;
@@ -790,8 +807,8 @@ export async function exportSequenceToVideo({
             ctx.fillRect(0, 0, dims.width, dims.height);
           }
 
-          // Subtle 2.35:1 cinema letterbox bars
-          if (!isBumperClip && project.letterboxBars) {
+          // Subtle 2.35:1 cinema letterbox bars (ONLY on full-bleed fill clips, never double-barred on fit-blur!)
+          if (!isBumperClip && project.letterboxBars && clip.fitMode === 'fill') {
             const barH = Math.round(dims.height * 0.075);
             ctx.fillStyle = '#000000';
             ctx.fillRect(0, 0, dims.width, barH);

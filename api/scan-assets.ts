@@ -50,7 +50,16 @@ interface ScanInputAsset {
   duration: number;
   width?: number;
   height?: number;
-  frames: string[]; // base64 JPEG (no data: prefix)
+  storyboard?: string; // 1 stitched JPEG contact sheet with burned timestamps
+  frameTimestamps?: number[];
+  frames?: string[]; // legacy fallback base64 JPEG list
+}
+
+function computeTargetViralSec(minD: number, maxD: number): number {
+  const safeMin = Math.max(6, minD || 10);
+  const safeMax = Math.max(safeMin, maxD || 60);
+  if (safeMax <= 45) return safeMax;
+  return Math.min(48, Math.max(safeMin, 36));
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -67,16 +76,27 @@ export async function POST(request: Request): Promise<Response> {
       return json({ error: 'Upload minimal 1 video untuk dianalisa AI.' }, 400);
     }
 
+    const minDur = Number(brief.minDuration) || 10;
+    const maxDur = Math.max(minDur, Number(brief.maxDuration) || 120);
+    const idealTotal = computeTargetViralSec(minDur, maxDur);
+    const totalRawDur = assets.reduce((acc, a) => acc + Math.max(0, Number(a.duration) || 0), 0);
+
     const inputBlocks: Array<
       | { type: 'text'; text: string }
       | { type: 'image'; mime_type: 'image/jpeg'; data: string }
     > = [];
 
-    const briefHeader = `TUGAS: Kamu adalah editor senior video pendek viral Indonesia. Analisa SETIAP video berdasarkan FRAME GAMBAR ASLI + nama file + durasi terhadap brief campaign berikut:
+    const briefHeader = `TUGAS: Kamu adalah Creative Director & Senior Video Editor pendek viral Indonesia (level Opus Clip / CapCut Pro / Trailer Editor Bioskop).
+Kamu diberi STORYBOARD CONTACT SHEET berisi potongan frame BER-TIMESTAMP KUNING (mis. 00:05, 00:14, 00:23) dari SELURUH durasi setiap video yang diupload.
+JANGAN PERNAH menaruh semua video mentah utuh end-to-end! POTONG dan PILIH HANYA momen terbaik, terpanas, paling emosional, atau paling memancing penasaran!
+
+BRIEF CAMPAIGN:
 Campaign: ${String(brief.title || 'Bebas')}
 Mode: ${String(brief.mode || 'universal')}
 Tujuan: ${String(brief.objective || brief.rawBrief || '-').slice(0, 1200)}
-Durasi target: ${Number(brief.minDuration) || 10}–${Number(brief.maxDuration) || 120} detik (Hook luar maks ${Number(brief.maxHookPercent) || 40}%)
+Batas durasi brief: ${minDur}–${maxDur} detik (Total bahan mentah: ${totalRawDur.toFixed(1)} dtk)
+TARGET DURASI VIRAL IDEAL: ~${idealTotal} detik (WAJIB <= ${maxDur} detik! Buat potongan padat & cepat!)
+Hook luar maks: ${Number(brief.maxHookPercent) || 40}%
 Cast/Tokoh: ${
       Array.isArray(brief.castList)
         ? brief.castList
@@ -99,7 +119,7 @@ CTA wajib: ${String(brief.requiredCta || '-')}
 Hashtag wajib: ${Array.isArray(brief.requiredHashtags) ? brief.requiredHashtags.join(' ') : '-'}
 Kata terlarang: ${Array.isArray(brief.bannedWords) ? brief.bannedWords.join(', ') : '-'}
 
-PANDUAN KLASIFIKASI:
+PANDUAN KLASIFIKASI ASSET:
 - "bumper": logo akhir, judul film + tanggal tayang, sponsor end card (selalu taruh paling akhir, orderRank 99).
 - "reaksi": ekspresi penonton/testimoni/orang bicara ke kamera/review/emosi dekat.
 - "hook": cuplikan pembuka yang sangat kuat/menarik perhatian atau podcast hook.
@@ -107,34 +127,62 @@ PANDUAN KLASIFIKASI:
 - "trailer": potongan adegan film/aksi/utama.
 - "other": klip tidak relevan dengan brief.
 
-PENTING:
-- Deteksi "hasBakedSubtitles" = true bila pada frame gambar terlihat subtitle/teks dialog/tulisan besar bawaan yang sudah tertanam di area tengah/bawah video, agar sistem TIDAK menumpuk subtitle baru di atasnya!
-- "suggestedHook": WAJIB kalimat hook viral pendek (maks 8 kata) yang memancing penasaran/emosi/reaksi. JANGAN pernah awali dengan kata CTA seperti "Nonton", "Beli", atau "Jangan lupa".
-- "editDirection": Bertindaklah sebagai Creative Director video pendek viral kelas dunia (Opus Clip / Submagic / CapCut Pro). Berdasarkan MOOD VISUAL frame asli, pencahayaan, ekspresi, genre, dan brief, TENTUKAN paket edit viral paling tepat:
+ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK):
+1. Baca timestamp kuning pada setiap tile contact sheet! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
+2. Buat 4–9 potongan tajam (cueSheet) yang alurnya seperti editor pro:
+   - Cut #1 WAJIB role="hook" durasi 2.5–4.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / konflik / kejutan di video mana pun (cold open, boleh lompat dari tengah video!).
+   - Cut tengah: selang-seling "setup", "reaction", "climax" (masing-masing 3–9 detik, JANGAN lebih dari 12 detik!). Manfaatkan variasi dari beberapa video yang diupload supaya ritme dinamis.
+   - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh!
+3. Total durasi semua cut cueSheet WAJIB padat (~${idealTotal} dtk bila bahan cukup) dan MUTLAK <= ${maxDur} dtk!
+4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual timestamp) kenapa momen detik itu dipilih, dan "energy" 1–5 (5 paling panas/viral).
+5. Zoom: 1.0–1.16 (hook/reaksi/puncak bisa 1.08–1.14, bumper WAJIB 1.0).
+
+ATURAN WAJIB HOOK (anti bias & anti generik!):
+- Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 7 KATA, langsung merujuk ke adegan Cut #1 (role="hook") yang kamu lihat!
+- Pola wajib: (1) Plot twist/kontras tajam, (2) Kalimat penasaran/emosi mentah, (3) Reaksi penonton/detail spesifik.
+- HARAM memakai kata klise/generik seperti "Jangan lupa", "Nonton sekarang", "Wajib tonton", "Keseruan", "Momen seru", "Behind the scenes", atau judul film saja!
+- "suggestedHook" = pilihan hook TERKUAT dari "hookOptions".
+
+PENTING LAINNYA:
+- Deteksi "hasBakedSubtitles" = true bila terlihat subtitle/teks dialog/tulisan besar bawaan yang sudah tertanam di area tengah/bawah video, agar sistem TIDAK menumpuk subtitle baru di atasnya!
+- "editDirection": tentukan paket visual & audio paling pas dengan mood frame asli:
   • Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", letterboxBars true, cutShake true, hookStyle "cinema-stack", hookFont "bebas".
   • Film bioskop / trailer / reaksi penonton emosional -> preset "cinema-film", grade "cinema", transisi "flash-white", sfxPack "cinema", letterboxBars true, hookStyle "cinema-stack", hookFont "bebas".
   • Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "whip-zoom", sfxPack "hype", hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
   • Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", cutShake true, hookStyle "accent", hookFont "anton".
   • Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "flash-white", sfxPack "subtle", hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
   • Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "subtle", hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
-  • Isi "directorNote" dengan 1 kalimat Bahasa Indonesia singkat dan jelas tentang alasan pemilihan gaya, warna, transisi, SFX, dan ritme zoom.`;
+  • Isi "directorNote" dengan 1 kalimat Bahasa Indonesia tajam & spesifik menyebut isi video dan alasan potongan, warna, transisi, serta SFX.`;
 
     inputBlocks.push({ type: 'text', text: briefHeader });
 
     for (let i = 0; i < assets.length; i++) {
       const a = assets[i];
+      const stampsText =
+        Array.isArray(a.frameTimestamps) && a.frameTimestamps.length > 0
+          ? a.frameTimestamps.map((t) => `${Number(t).toFixed(1)}s`).join(', ')
+          : 'terlihat di label kuning pada setiap tile';
       inputBlocks.push({
         type: 'text',
-        text: `\n=== ASSET #${i + 1} ===\nid: ${a.id}\nnama_file: ${a.name}\ndurasi_dtk: ${Number(a.duration).toFixed(1)}\nresolusi: ${a.width || '?'}x${a.height || '?'}\nFrame sampel dari video ini:`,
+        text: `\n=== ASSET #${i + 1} ===\nid: ${a.id}\nnama_file: ${a.name}\ndurasi_dtk: ${Number(a.duration).toFixed(1)}\nresolusi: ${a.width || '?'}x${a.height || '?'}\ntimestamp_storyboard: ${stampsText}`,
       });
-      const frames = Array.isArray(a.frames) ? a.frames.slice(0, 2) : [];
-      for (const b64 of frames) {
-        if (typeof b64 === 'string' && b64.length > 100) {
-          inputBlocks.push({
-            type: 'image',
-            mime_type: 'image/jpeg',
-            data: b64.replace(/^data:image\/[a-z]+;base64,/, ''),
-          });
+
+      if (typeof a.storyboard === 'string' && a.storyboard.length > 100) {
+        inputBlocks.push({
+          type: 'image',
+          mime_type: 'image/jpeg',
+          data: a.storyboard.replace(/^data:image\/[a-z]+;base64,/, ''),
+        });
+      } else {
+        const frames = Array.isArray(a.frames) ? a.frames.slice(0, 2) : [];
+        for (const b64 of frames) {
+          if (typeof b64 === 'string' && b64.length > 100) {
+            inputBlocks.push({
+              type: 'image',
+              mime_type: 'image/jpeg',
+              data: b64.replace(/^data:image\/[a-z]+;base64,/, ''),
+            });
+          }
         }
       }
     }
@@ -147,7 +195,7 @@ PENTING:
     const interaction = await ai.interactions.create({
       model: FAST_MODEL,
       system_instruction:
-        'Analisa visual frame asli setiap klip video dengan presisi tinggi dan bertindak sebagai Creative Director video viral. Jangan mengarang isi yang tidak terlihat. Kembalikan JSON ketat sesuai schema.',
+        'Kamu senior editor video pendek viral Indonesia. Baca timestamp kuning pada storyboard contact sheet, susun Cue Sheet potongan detik nyata yang padat (jangan dump video mentah utuh!), tulis 3 hook tajam non-generik, dan tentukan paket edit viral. Kembalikan JSON ketat sesuai schema.',
       input: inputBlocks,
       generation_config: { thinking_level: 'minimal' },
       store: false,
@@ -159,7 +207,31 @@ PENTING:
           properties: {
             overallSummary: { type: 'string' },
             suggestedHook: { type: 'string' },
+            hookOptions: {
+              type: 'array',
+              items: { type: 'string' },
+            },
             suggestedCaption: { type: 'string' },
+            cueSheet: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  assetId: { type: 'string' },
+                  startTime: { type: 'number' },
+                  endTime: { type: 'number' },
+                  role: {
+                    type: 'string',
+                    enum: ['hook', 'setup', 'reaction', 'climax', 'cta', 'bumper'],
+                  },
+                  label: { type: 'string' },
+                  reason: { type: 'string' },
+                  energy: { type: 'integer' },
+                  zoom: { type: 'number' },
+                },
+                required: ['assetId', 'startTime', 'endTime', 'role', 'label', 'reason', 'energy'],
+              },
+            },
             editDirection: {
               type: 'object',
               properties: {
@@ -246,7 +318,15 @@ PENTING:
               },
             },
           },
-          required: ['overallSummary', 'suggestedHook', 'suggestedCaption', 'editDirection', 'assets'],
+          required: [
+            'overallSummary',
+            'suggestedHook',
+            'hookOptions',
+            'suggestedCaption',
+            'cueSheet',
+            'editDirection',
+            'assets',
+          ],
         },
       },
     });

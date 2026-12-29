@@ -22,6 +22,7 @@ import {
   resolveSlotFast,
 } from '../utils/briefEngine';
 import { isPlayheadInsideClip } from '../utils/mediaUtils';
+import { CUE_ROLE_META } from '../utils/cueSheetEngine';
 
 interface TimelineDockProps {
   project: SequenceProject;
@@ -113,7 +114,14 @@ export const TimelineDock = memo(function TimelineDock({
     if (totalDuration <= 0) return [0, 5, 10, 15, 20, 25, 30];
     const list: number[] = [];
     for (let t = 0; t <= totalDuration; t += tickStep) list.push(t);
-    if (list[list.length - 1] < totalDuration - 0.5) list.push(Math.round(totalDuration));
+    const endRounded = Math.round(totalDuration);
+    if (list[list.length - 1] < totalDuration - 0.5) {
+      // Prevent label overlap like "00:14" + "00:15" touching on the right edge
+      if (list.length > 1 && endRounded - list[list.length - 1] < tickStep * 0.75) {
+        list.pop();
+      }
+      list.push(endRounded);
+    }
     return list;
   }, [totalDuration, tickStep]);
 
@@ -525,7 +533,11 @@ export const TimelineDock = memo(function TimelineDock({
                     key={slot.clip.id}
                     data-clip-id={slot.clip.id}
                     data-width-pct={widthPct.toFixed(1)}
-                    title={`${ASSET_CATEGORY_LABELS[slot.clip.category]} · ${slot.clip.title} (${slot.effectiveDuration.toFixed(1)}s)`}
+                    title={`${
+                      slot.clip.cueRole
+                        ? CUE_ROLE_META[slot.clip.cueRole].label
+                        : ASSET_CATEGORY_LABELS[slot.clip.category]
+                    } · ${slot.clip.title} (${slot.effectiveDuration.toFixed(1)}s)`}
                     style={{ width: `${Math.max(1.2, widthPct)}%` }}
                     className={`group relative flex h-full min-w-0 items-center gap-1.5 overflow-hidden border-r border-[#0B0C0E] text-left transition-colors ${st.bg} ${
                       isSelected
@@ -556,7 +568,9 @@ export const TimelineDock = memo(function TimelineDock({
                       <div className="min-w-0 flex-1 overflow-hidden">
                         <div className="flex min-w-0 items-center gap-1">
                           <span className={`truncate text-[10px] font-semibold leading-tight ${st.label}`}>
-                            {ASSET_CATEGORY_LABELS[slot.clip.category]}
+                            {slot.clip.cueRole
+                              ? CUE_ROLE_META[slot.clip.cueRole].label
+                              : ASSET_CATEGORY_LABELS[slot.clip.category]}
                           </span>
                           {slot.clip.zoom > 1.01 && widthPct >= 18 && (
                             <span className="shrink-0 rounded bg-[#FF5A1F]/25 px-1 font-mono text-[8.5px] font-semibold text-[#FFB094] tabular-nums">

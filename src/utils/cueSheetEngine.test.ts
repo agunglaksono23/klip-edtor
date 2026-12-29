@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { CampaignBrief, MediaAsset } from '../types/clip';
+import {
+  buildFallbackHighlightCueSheet,
+  cueSheetToTimelineClips,
+  enforceCueSheetBudget,
+  formatCueStamp,
+  getIdealViralTargetDuration,
+  sanitizeAiCueSheet,
+} from './cueSheetEngine';
+
+const BASE_BRIEF: CampaignBrief = {
+  id: 'b-test',
+  title: 'Test Film Campaign',
+  version: '1.0',
+  createdDate: '2026-01-14',
+  mode: 'film',
+  platform: 'TikTok & Reels',
+  defaultCaptionStyle: 'bold-pop',
+  objective: 'Highlight momen terbaik film + reaksi penonton.',
+  rawBrief: '',
+  aspectRatio: '9:16',
+  minDuration: 10,
+  maxDuration: 120,
+  maxHookPercent: 40,
+  allowedPlatforms: ['TikTok', 'Reels'],
+  requiredHashtags: ['#FilmTest'],
+  requiredCta: 'Saksikan di bioskop',
+  optionalScreenLabel: 'Film Test · 14 Januari 2026',
+  bannedWords: [],
+  castList: [],
+  narratives: [],
+  recommendedHooks: [],
+  requireReactionFootage: true,
+  requireMixingAsset: false,
+  requireBumperEnding: true,
+  bumperLabel: 'Ending',
+  materialSlots: [],
+  isCustom: false,
+};
+
+function makeAsset(overrides: Partial<MediaAsset>): MediaAsset {
+  return {
+    id: overrides.id ?? 'a1',
+    name: overrides.name ?? 'clip.mp4',
+    category: overrides.category ?? 'trailer',
+    kind: 'video',
+    objectUrl: 'blob:test',
+    file: new File([''], overrides.name ?? 'clip.mp4', { type: 'video/mp4' }),
+    duration: overrides.duration ?? 30,
+    sizeBytes: 1000,
+    width: overrides.width ?? 1080,
+    height: overrides.height ?? 1920,
+    createdAt: 0,
+    ...overrides,
+  };
+}
+
+test('getIdealViralTargetDuration caps 120s briefs to viral 36-48s sweet spot', () => {
+  assert.equal(getIdealViralTargetDuration({ ...BASE_BRIEF, maxDuration: 120 }), 36);
+  assert.equal(getIdealViralTargetDuration({ ...BASE_BRIEF, minDuration: 10, maxDuration: 30 }), 30);
+  assert.equal(getIdealViralTargetDuration({ ...BASE_BRIEF, minDuration: 50, maxDuration: 90 }), 50);
+});
+
+test('formatCueStamp formats minutes and tenths cleanly', () => {
+  assert.equal(formatCueStamp(0), '00:00.0');
+  assert.equal(formatCueStamp(3.24), '00:03.2');
+  assert.equal(formatCueStamp(74.6), '01:14.6');
+});
+
+test('buildFallbackHighlightCueSheet cuts tight highlights instead of dumping 2+ minutes of raw footage', () => {
+  const assets = [
+    makeAsset({ id: 'hero1', name: 'HERO_LEYA.mp4', duration: 53, category: 'trailer' }),
+    makeAsset({ id: 'hero2', name: 'HERO_VINO.mp4', duration: 70, category: 'trailer' }),
+    makeAsset({ id: 'reaksi', name: 'REAKSI_MARSHA.mp4', duration: 33, category: 'reaksi' }),
+    makeAsset({ id: 'bumper', name: 'WAJIB_ENDING.mp4', duration: 9, category: 'bumper' }),
+  ];
+
+  const cues = buildFallbackHighlightCueSheet(assets, BASE_BRIEF);
+  assert.ok(cues.length >= 4, 'Expected multi-cut highlight cue sheet');
+  assert.equal(cues[0].role, 'hook', 'First cut must be cold-open hook');
+  assert.ok(cues[0].endTime - cues[0].startTime <= 4.0, 'Hook cut must stay tight');
+  assert.equal(cues[cues.length - 1].role, 'bumper', 'Ending bumper must be strictly last');
+  assert.equal(cues[cues.length - 1].endTime - cues[cues.length - 1].startTime, 9, 'Bumper duration kept intact');
+
+  const totalDur = cues.reduce((s, c) => s + (c.endTime - c.startTime), 0);
+  const rawDur = assets.reduce((s, a) => s + a.duration, 0);
+  assert.ok(totalDur < rawDur * 0.45, `Expected tight highlight (${totalDur}s) << raw (${rawDur}s)`);
+  assert.ok(totalDur <= BASE_BRIEF.maxDuration, 'Must never exceed brief.maxDuration');
+});
+
+test('sanitizeAiCueSheet clamps timestamps, caps >14s body cuts, guarantees bumper last, and enforces maxDuration', () => {
+  const assets = [
+    makeAsset({ id: 'v1', name: 'SceneA.mp4', duration: 40, category: 'trailer' }),
+    makeAsset({ id: 'v2', name: 'ReaksiB.mp4', duration: 25, category: 'reaksi' }),
+    makeAsset({ id: 'b1', name: 'Ending.mp4', duration: 8, category: 'bumper' }),
+  ];
+  const shortBrief = { ...BASE_BRIEF, maxDuration: 22 };
+
+  const sanitized = sanitizeAiCueSheet(
+    [
+      { assetId: 'v1', startTime: -5, endTime: 99, role: 'hook', label: 'Konflik', reason: 'Panas', energy: 9, zoom: 1.9 },
+      { assetId: 'v2', startTime: 5, endTime: 24, role: 'reaction', label: 'Reaksi', reason: 'Nangis', energy: 4, zoom: 1.08 },
+      { assetId: 'unknown', startTime: 0, endTime: 5, role: 'setup', label: 'Invalid', reason: 'Skip', energy: 2 },
+    ],
+    assets,
+    shortBrief
+  );
+
+  assert.equal(sanitized.length, 3, 'Should drop invalid asset and auto-append required bumper');
+  assert.equal(sanitized[0].startTime, 0, 'Negative startTime clamped to 0');
+  assert.ok(sanitized[0].zoom <= 1.18, 'Excessive zoom clamped safely');
+  assert.equal(sanitized[sanitized.length - 1].role, 'bumper', 'Required bumper must be last');
+  const total = sanitized.reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
+  assert.ok(total <= shortBrief.maxDuration + 0.05, `Total ${total}s must obey maxDuration ${shortBrief.maxDuration}s`);
+});
+
+test('sanitizeAiCueSheet falls back gracefully on empty or invalid AI array', () => {
+  const assets = [makeAsset({ id: 'v1', name: 'Solo.mp4', duration: 60, category: 'trailer' })];
+  const fallback = sanitizeAiCueSheet([], assets, BASE_BRIEF);
+  assert.ok(fallback.length >= 2);
+  assert.equal(fallback[0].role, 'hook');
+});
+
+test('enforceCueSheetBudget preserves bumper length when trimming long body cuts', () => {
+  const tightBrief = { ...BASE_BRIEF, maxDuration: 15 };
+  const trimmed = enforceCueSheetBudget(
+    [
+      { id: 'c1', assetId: 'v1', assetName: 'a.mp4', startTime: 0, endTime: 10, role: 'hook', label: 'H', reason: '', energy: 5, zoom: 1.1 },
+      { id: 'c2', assetId: 'v2', assetName: 'b.mp4', startTime: 0, endTime: 12, role: 'setup', label: 'S', reason: '', energy: 3, zoom: 1 },
+      { id: 'cb', assetId: 'b1', assetName: 'end.mp4', startTime: 0, endTime: 6, role: 'bumper', label: 'E', reason: '', energy: 2, zoom: 1 },
+    ],
+    tightBrief
+  );
+  assert.equal(trimmed[2].role, 'bumper');
+  assert.equal(trimmed[2].endTime - trimmed[2].startTime, 6);
+  const sum = trimmed.reduce((a, c) => a + (c.endTime - c.startTime), 0);
+  assert.ok(sum <= 15.1);
+});
+
+test('cueSheetToTimelineClips sets fit-blur for landscape clips and keeps bumper at zoom 1', () => {
+  const assets = [
+    makeAsset({ id: 'land', name: 'Movie16x9.mp4', width: 1920, height: 1080, duration: 40, category: 'trailer' }),
+    makeAsset({ id: 'bump', name: 'End.mp4', width: 1080, height: 1920, duration: 8, category: 'bumper' }),
+  ];
+  const clips = cueSheetToTimelineClips(
+    [
+      { id: '1', assetId: 'land', assetName: 'Movie16x9.mp4', startTime: 12, endTime: 15.5, role: 'hook', label: 'Momen Emosi', reason: 'Close up', energy: 5, zoom: 1.14 },
+      { id: '2', assetId: 'bump', assetName: 'End.mp4', startTime: 0, endTime: 8, role: 'bumper', label: 'Ending', reason: 'Wajib', energy: 2, zoom: 1.1 },
+    ],
+    assets,
+    1.1
+  );
+
+  assert.equal(clips[0].fitMode, 'fit-blur');
+  assert.equal(clips[0].zoom, 1.14);
+  assert.equal(clips[0].cueRole, 'hook');
+  assert.equal(clips[0].cueReason, 'Close up');
+  assert.equal(clips[1].fitMode, 'fill');
+  assert.equal(clips[1].zoom, 1);
+  assert.equal(clips[1].category, 'bumper');
+});

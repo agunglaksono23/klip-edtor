@@ -44,6 +44,8 @@ export interface MediaAsset {
   createdAt: number;
 }
 
+export type CueRole = 'hook' | 'setup' | 'reaction' | 'climax' | 'cta' | 'bumper';
+
 export interface TimelineClip {
   id: string;
   assetId: string;
@@ -57,6 +59,8 @@ export interface TimelineClip {
   zoom: number;        // 1..2
   speed: number;       // 0.75..2
   volume: number;      // 0..1.5
+  cueRole?: CueRole;
+  cueReason?: string;
 }
 
 export interface SubtitleSegment {
@@ -137,6 +141,19 @@ export interface AiEditDirection {
   directorNote: string;
 }
 
+export interface CueSheetItem {
+  id: string;
+  assetId: string;
+  assetName: string;
+  startTime: number; // source in-point (sec)
+  endTime: number;   // source out-point (sec)
+  role: CueRole;
+  label: string;
+  reason: string;
+  energy: number;    // 1..5
+  zoom: number;      // 1..1.2
+}
+
 export interface SequenceProject {
   id: string;
   title: string;
@@ -176,6 +193,8 @@ export interface SequenceProject {
   letterboxBars?: boolean;
   cutShake?: boolean;
   aiDirectorNote?: string;
+  cueSheet?: CueSheetItem[];
+  hookOptions?: string[];
   watermarkText: string;
   caption: string;
   hashtags: string[];

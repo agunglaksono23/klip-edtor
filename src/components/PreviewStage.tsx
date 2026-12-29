@@ -68,6 +68,7 @@ interface PreviewStageProps {
   onJumpToMissing?: () => void;
   onPlayheadChange?: (t: number) => void;
   onPlaybackActivityChange?: (busy: boolean) => void;
+  seekCommand?: { seqTime: number; nonce: number } | null;
 }
 
 const ASPECT_OPTIONS: AspectRatio[] = ['9:16', '4:5', '1:1', '16:9'];
@@ -107,6 +108,7 @@ export function PreviewStage({
   onJumpToMissing,
   onPlayheadChange,
   onPlaybackActivityChange,
+  seekCommand,
 }: PreviewStageProps) {
   // Double-buffered dual video decks (zero reload flash & silky cuts!)
   const deckRefs = useRef<[VideoWithFastSeek | null, VideoWithFastSeek | null]>([null, null]);
@@ -773,6 +775,12 @@ export function PreviewStage({
     [commitSeek]
   );
 
+  // Jump playhead cleanly when user clicks a Cue Sheet row
+  useEffect(() => {
+    if (!seekCommand) return;
+    commitSeek(seekCommand.seqTime, { fast: false, commitReact: true });
+  }, [seekCommand?.nonce, seekCommand?.seqTime, commitSeek]);
+
   const handleTogglePlay = useCallback(() => {
     if (slots.length === 0) return;
     setIsPlaying((p) => !p);
@@ -810,6 +818,9 @@ export function PreviewStage({
   }, [slots.length, handleSeek, onSplitClipAtTime]);
 
   const isBumperClip = activeClip?.category === 'bumper' && project.suppressOverlaysOnBumper;
+  // NEVER stack black cinema letterbox bars on top of landscape fit-blur framing!
+  const effectiveLetterbox =
+    !isBumperClip && Boolean(project.letterboxBars) && activeClip?.fitMode === 'fill';
   const activeSub =
     isBumperClip || project.suppressSubtitlesForBaked
       ? null
@@ -1066,14 +1077,20 @@ export function PreviewStage({
             className="relative max-w-full cursor-pointer overflow-hidden rounded-xl border border-[#2A2F3A] bg-black"
           >
             {activeClip?.fitMode === 'fit-blur' && (
-              <canvas
-                ref={ambientCanvasRef}
-                width={32}
-                height={56}
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 h-full w-full scale-105 opacity-45"
-                style={{ imageRendering: 'auto' }}
-              />
+              <>
+                <canvas
+                  ref={ambientCanvasRef}
+                  width={48}
+                  height={84}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 h-full w-full scale-115 opacity-75 blur-[14px]"
+                  style={{ imageRendering: 'auto' }}
+                />
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-black/28"
+                />
+              </>
             )}
 
             {/* GPU-accelerated cut shake / whip-zoom wrapper */}
@@ -1157,8 +1174,8 @@ export function PreviewStage({
               />
             )}
 
-            {/* 2.35:1 cinema letterbox bars */}
-            {!isBumperClip && project.letterboxBars && (
+            {/* 2.35:1 cinema letterbox bars (ONLY on full-bleed fill clips, never double-barred on fit-blur!) */}
+            {effectiveLetterbox && (
               <>
                 <div
                   aria-hidden="true"
@@ -1245,10 +1262,10 @@ export function PreviewStage({
             {showPersistentNow && (
               <div
                 className={`pointer-events-none absolute inset-x-2 z-20 flex justify-center ${
-                  !isBumperClip && project.letterboxBars ? 'top-[9%]' : 'top-2.5'
+                  effectiveLetterbox ? 'top-[9%]' : 'top-2.5'
                 }`}
               >
-                <span className="max-w-[94%] truncate rounded bg-black/72 px-2 py-0.5 text-[10px] font-medium tracking-tight text-white/95">
+                <span className="max-w-[92%] whitespace-normal rounded bg-black/74 px-2 py-0.5 text-center text-[10px] font-medium leading-tight tracking-tight text-white/95">
                   {project.persistentLabel}
                 </span>
               </div>
@@ -1257,12 +1274,12 @@ export function PreviewStage({
             {showHookNow && (
               <div
                 className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center transition-transform duration-150 ${
-                  !isBumperClip && project.letterboxBars
+                  effectiveLetterbox
                     ? showPersistentNow
-                      ? 'top-[15%]'
+                      ? 'top-[15.5%]'
                       : 'top-[10%]'
                     : showPersistentNow
-                      ? 'top-9'
+                      ? 'top-10'
                       : 'top-4'
                 }`}
                 style={{
@@ -1447,7 +1464,7 @@ export function PreviewStage({
             {showCtaNow && (
               <div
                 className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center ${
-                  !isBumperClip && project.letterboxBars ? 'bottom-[10%]' : 'bottom-4'
+                  effectiveLetterbox ? 'bottom-[10%]' : 'bottom-4'
                 }`}
               >
                 <div className="max-w-[92%] rounded-lg border border-white/15 bg-black/82 px-3 py-1.5 text-center text-[11px] font-semibold leading-snug text-white">
