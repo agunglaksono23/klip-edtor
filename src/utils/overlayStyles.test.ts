@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   chunkSubtitlesForViral,
+  cleanSequentialDuplicateSubtitles,
   enforceBriefCaption,
   getDefaultFontsForMode,
   OVERLAY_FONTS,
@@ -123,4 +124,22 @@ test('150-iteration stress test for SRT parsing + viral chunking + banned-word s
     assert.equal(clean.toLowerCase().includes('remake'), false);
     assert.ok(clean.includes('#MasaIndahLainnya'));
   }
+});
+
+test('cleanSequentialDuplicateSubtitles collapses echo repetitions and chunkSubtitlesForViral avoids sub-0.55s flashes', () => {
+  const cleaned = cleanSequentialDuplicateSubtitles([
+    { id: '1', start: 0, end: 1, text: 'Kerani...' },
+    { id: '2', start: 1.1, end: 2, text: 'Kerani!' },
+    { id: '3', start: 2.2, end: 4, text: 'Kerani Kerani Kerani Kerani!' },
+    { id: '4', start: 4.1, end: 4.4, text: '...' },
+  ]);
+  assert.equal(cleaned.length, 2);
+  assert.equal(cleaned[0].end, 2);
+  assert.equal(cleaned[1].text, 'Kerani Kerani');
+
+  const shortSplit = chunkSubtitlesForViral(
+    [{ id: 's1', start: 0, end: 0.9, text: 'Halo apa kabar bossman' }],
+    2
+  );
+  assert.equal(shortSplit.length, 1, 'Should keep 0.9s line whole instead of flashing 0.45s fragments');
 });

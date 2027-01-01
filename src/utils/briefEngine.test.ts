@@ -7,6 +7,7 @@ import {
   buildSequenceSlots,
   calculateCpmEarnings,
   composeFullCaption,
+  ensureHookContainsBriefKeyword,
   formatSrtTime,
   formatTime,
   generateSrtContent,
@@ -571,4 +572,29 @@ test('analyzeMaterialReadiness matches numbered/duration clip slots even when up
   assert.equal(readiness.canAutoEdit, true);
   assert.equal(readiness.missingRequired.length, 0);
   assert.equal(readiness.readyRequiredCount, 3);
+});
+
+test('parseRawBriefText extracts requiredHookKeywords without word "wajib" and ensureHookContainsBriefKeyword enforces it', () => {
+  const parsed = parseRawBriefText(
+    'WAJIB:\n2. Headline menyebut Bossman atau My Stupid Boss 3 pada awal video.'
+  );
+  assert.deepEqual(parsed.requiredHookKeywords, ['Bossman', 'My Stupid Boss 3']);
+
+  const briefWithKw: CampaignBrief = {
+    ...masaIndahBrief,
+    requiredHookKeywords: ['Bossman', 'My Stupid Boss 3'],
+    recommendedHooks: ['POV: KERJA BARENG BOS YANG TIDAK BISA DITEBAK'],
+  };
+  assert.equal(
+    ensureHookContainsBriefKeyword('POV: KAMU PUNYA ATASAN SEPERTI INI!', [], briefWithKw),
+    'POV: KAMU PUNYA ATASAN SEPERTI BOSSMAN!'
+  );
+  assert.equal(
+    ensureHookContainsBriefKeyword(
+      'POV: KAMU PUNYA ATASAN SEPERTI INI!',
+      ['BEGINILAH RASANYA PUNYA ATASAN SEPERTI BOSSMAN!'],
+      briefWithKw
+    ),
+    'BEGINILAH RASANYA PUNYA ATASAN SEPERTI BOSSMAN!'
+  );
 });

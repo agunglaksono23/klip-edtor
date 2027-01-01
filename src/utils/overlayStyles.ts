@@ -357,9 +357,18 @@ export function chunkSubtitlesForViral(
       if (moved) groups[groups.length - 1].unshift(moved);
     }
 
-    const totalChars = groups.reduce((acc, g) => acc + g.join(' ').length, 0) || 1;
     const start = Math.max(0, seg.start);
     const totalDur = Math.max(0.4, seg.end - start);
+    // Keep sentence together if splitting would create frantic <0.55s unreadable flashes
+    if (totalDur / groups.length < 0.55 && words.length <= 6) {
+      out.push({
+        ...seg,
+        highlightWord: seg.highlightWord || pickHighlightWord(words),
+      });
+      continue;
+    }
+
+    const totalChars = groups.reduce((acc, g) => acc + g.join(' ').length, 0) || 1;
     let cursor = start;
 
     groups.forEach((group, gIdx) => {
@@ -380,6 +389,46 @@ export function chunkSubtitlesForViral(
     });
   }
 
+  return out;
+}
+
+/**
+ * Cleans noisy consecutive echo/stutter lines (e.g. "Kerani..." -> "Kerani..." -> "Kerani Kerani Kerani")
+ * and drops punctuation-only slivers while preserving legitimate spoken emphasis.
+ */
+export function cleanSequentialDuplicateSubtitles(
+  segments: SubtitleSegment[]
+): SubtitleSegment[] {
+  const out: SubtitleSegment[] = [];
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]+/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  for (const seg of segments) {
+    // Collapse absurd >3x immediate word echoes within one caption line
+    const words = seg.text.trim().split(/\s+/).filter(Boolean);
+    const collapsedWords: string[] = [];
+    for (const w of words) {
+      const wn = norm(w);
+      const prev1 = collapsedWords.length >= 1 ? norm(collapsedWords[collapsedWords.length - 1]) : '';
+      const prev2 = collapsedWords.length >= 2 ? norm(collapsedWords[collapsedWords.length - 2]) : '';
+      if (wn && wn === prev1 && wn === prev2) continue;
+      collapsedWords.push(w);
+    }
+    const cleanText = collapsedWords.join(' ').trim();
+    const key = norm(cleanText);
+    if (!key) continue;
+
+    const prev = out[out.length - 1];
+    if (prev && norm(prev.text) === key && seg.start - prev.end < 0.45) {
+      prev.end = Number(Math.max(prev.end, seg.end).toFixed(2));
+      continue;
+    }
+    out.push({ ...seg, text: cleanText });
+  }
   return out;
 }
 

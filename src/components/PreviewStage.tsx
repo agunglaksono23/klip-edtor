@@ -50,7 +50,7 @@ import {
   getColorGradeMeta,
   VIRAL_STYLE_PRESETS,
 } from '../utils/viralStyles';
-import { playLiveSfx, resolveCutSfx } from '../utils/sfxEngine';
+import { playLiveSfx, resolveCtaSfx, resolveCutSfx, unlockSfxAudio } from '../utils/sfxEngine';
 import { TimelineDock } from './TimelineDock';
 
 interface PreviewStageProps {
@@ -159,6 +159,7 @@ export function PreviewStage({
   const glitchLayerRef = useRef<HTMLDivElement | null>(null);
   const stageMotionRef = useRef<HTMLDivElement | null>(null);
   const lastCutClipIdRef = useRef<string>('');
+  const lastCtaSfxRef = useRef<boolean>(false);
 
   const [seqTime, setSeqTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -616,6 +617,7 @@ export function PreviewStage({
       standbyVid?.pause();
       bgm?.pause();
       lastCutClipIdRef.current = '';
+      lastCtaSfxRef.current = false;
       paintStageFxGpu(undefined, 9, 0, false, true);
       return;
     }
@@ -695,7 +697,23 @@ export function PreviewStage({
               clip.category === 'bumper'
             );
             if (cutSfx) {
-              playLiveSfx(cutSfx, s.project.sfxVolume ?? 0.65);
+              playLiveSfx(cutSfx, s.project.sfxVolume ?? 0.72);
+            }
+          }
+        }
+
+        // Live accent SFX once when entering the pre-bumper Promo + CTA reveal card
+        if (!lastCtaSfxRef.current && (s.project.ctaBannerText || s.project.promoBannerText)) {
+          const ctaWinTick = resolvePreBumperCtaWindow(
+            s.project.clips,
+            s.totalDuration,
+            s.project.ctaEndDurationSec ?? (s.project.promoBannerText ? 4.5 : 3.5)
+          );
+          if (computed >= ctaWinTick.start && computed < ctaWinTick.end) {
+            lastCtaSfxRef.current = true;
+            if (!s.isMuted) {
+              const ctaSfx = resolveCtaSfx(s.project.sfxPack);
+              if (ctaSfx) playLiveSfx(ctaSfx, s.project.sfxVolume ?? 0.72);
             }
           }
         }
@@ -889,6 +907,7 @@ export function PreviewStage({
 
   const handleTogglePlay = useCallback(() => {
     if (slots.length === 0) return;
+    unlockSfxAudio();
     setIsPlaying((p) => !p);
   }, [slots.length]);
 
@@ -905,6 +924,7 @@ export function PreviewStage({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.code === 'Space' && slots.length > 0) {
         e.preventDefault();
+        unlockSfxAudio();
         setIsPlaying((p) => !p);
       } else if (e.code === 'ArrowLeft' && slots.length > 0) {
         e.preventDefault();

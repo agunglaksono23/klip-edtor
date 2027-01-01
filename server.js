@@ -874,13 +874,18 @@ PANDUAN KLASIFIKASI ASSET:
 
 ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK):
 1. Baca timestamp kuning pada setiap tile contact sheet${transcriptHint ? " DAN timestamp dialog asli di atas" : ""}! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
-2. Buat 4\u20139 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep cerita utuh (isi field "selectedConcept"):
-   - Cut #1 WAJIB role="hook" durasi 2.5\u20134.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / konflik / kejutan / punchline dialog (cold open). Pastikan kalimat pembuka utuh!
-   - Cut tengah: selang-seling "setup", "reaction", "climax" (masing-masing 3\u201311 detik, JANGAN lebih dari 14 detik!). Jaga kesinambungan cerita, jeda komedi, dan jangan memotong tengah kalimat atau mengarang dialog.
+2. Buat 3\u20137 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep & SATU cerita utuh (isi field "selectedConcept"):
+   - Cut #1 WAJIB role="hook" durasi 2.5\u20134.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / panggilan ikonik / konflik. Pastikan kalimat pembuka utuh!
+   - PRIORITAS CERITA & KONTINUITAS (SANGAT PENTING!):
+     \u2022 Patuhi PRIORITAS 1 dari brief (misal jika brief memprioritaskan Klip 1, JADIKAN Klip 1 tulang punggung utama cerita!).
+     \u2022 JANGAN PERNAH melompat-lompat zig-zag antar adegan yang tidak nyambung (contoh SALAH: Klip 1 kantor -> Klip 2 makan malam -> balik lagi ke Klip 1 kantor!).
+     \u2022 JANGAN mengulang momen yang sama dari TEASER lalu dari KLIP utama secara berurutan! Pilih versi paling utuh, tajam, dan sesuai rasio.
+     \u2022 Susun adegan kronologis natural: Hook -> Pembangun Situasi (setup) -> Komedi/Konflik -> Reaksi/Punchline (climax). Jaga jeda komedi dan jangan memotong tengah kalimat!
    - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh (MUTLAK JANGAN DIPOTONG!).
 3. Total durasi semua cut cueSheet WAJIB padat (~${idealTotal} dtk bila bahan cukup) dan MUTLAK <= ${maxDur} dtk!
 4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual/dialog timestamp) kenapa momen detik itu dipilih, dan "energy" 1\u20135 (5 paling panas/viral).
 5. Zoom: 1.0\u20131.14 (hook/reaksi/puncak bisa 1.06\u20131.12, bumper WAJIB 1.0).
+6. ANTI DUPLIKAT VARIAN: Jika terdapat dua file materi yang isinya sama beda rasio (misal "TEASER VERTICAL" 21 dtk dan "TEASER SOSMED/LANDSCAPE" 21 dtk), PILIH SATU saja (utamakan versi vertikal/portrait untuk format 9:16) agar potongan tidak mengulang adegan identik!
 
 ATURAN WAJIB HOOK (anti bias & patuh brief!):
 - Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 9 KATA, merujuk ke adegan Cut #1 (role="hook") + konsep yang dipilih${hookKeywords.length ? ` \u2014 DAN WAJIB MENYEBUT SALAH SATU: ${hookKeywords.join(" / ")}!` : "!"}
@@ -891,13 +896,13 @@ ATURAN WAJIB HOOK (anti bias & patuh brief!):
 PENTING LAINNYA:
 - Deteksi "hasBakedSubtitles" = true HANYA bila terlihat **subtitle dialog terbakar yang berganti-ganti mengikuti ucapan** di bagian tengah/bawah video. JANGAN tandai true hanya karena judul film, kartu promo, logo, tanggal tayang, atau watermark!
 - "editDirection": tentukan paket visual & audio paling pas dengan mood frame asli:
-  \u2022 Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", letterboxBars true, cutShake true, vignetteIntensity 0.28, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Film komedi / keluarga / drama hangat / promosi bioskop -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "subtle", letterboxBars false, cutShake false, vignetteIntensity 0.12, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Trailer aksi/epik gelap -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "cinema", letterboxBars false, cutShake false, vignetteIntensity 0.18, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "whip-zoom", sfxPack "hype", letterboxBars false, hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
-  \u2022 Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", cutShake true, letterboxBars false, hookStyle "accent", hookFont "anton".
-  \u2022 Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "crossfade", sfxPack "subtle", letterboxBars false, hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
-  \u2022 Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "subtle", letterboxBars false, hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
+  \u2022 Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", sfxVolume 0.8, letterboxBars true, cutShake true, vignetteIntensity 0.28, hookStyle "cinema-stack", hookFont "bebas".
+  \u2022 Film komedi / keluarga / drama hangat / promosi bioskop -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "cinema", sfxVolume 0.78, letterboxBars false, cutShake false, vignetteIntensity 0.12, hookStyle "cinema-stack", hookFont "bebas".
+  \u2022 Trailer aksi/epik gelap -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "cinema", sfxVolume 0.82, letterboxBars false, cutShake false, vignetteIntensity 0.18, hookStyle "cinema-stack", hookFont "bebas".
+  \u2022 Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "whip-zoom", sfxPack "hype", sfxVolume 0.74, letterboxBars false, hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
+  \u2022 Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", sfxVolume 0.78, cutShake true, letterboxBars false, hookStyle "accent", hookFont "anton".
+  \u2022 Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "crossfade", sfxPack "hype", sfxVolume 0.65, letterboxBars false, hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
+  \u2022 Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "subtle", sfxVolume 0.6, letterboxBars false, hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
   \u2022 Isi "directorNote" dengan 1 kalimat Bahasa Indonesia tajam & spesifik menyebut isi video dan alasan potongan, warna, transisi, serta SFX.`;
   inputBlocks.push({ type: "text", text: briefHeader });
   for (let i = 0; i < assets.length; i++) {

@@ -5,9 +5,10 @@ import {
   getCanvasDimensions,
   getSequenceDuration,
   resolveClipFocusAndZoomAtProgress,
+  resolvePreBumperCtaWindow,
 } from './briefEngine';
 import { computeBgmDuckMultiplier, computeTransitionFrameFx, getColorGradeMeta } from './viralStyles';
-import { resolveCutSfx, triggerSfxOnContext } from './sfxEngine';
+import { resolveCtaSfx, resolveCutSfx, triggerSfxOnContext } from './sfxEngine';
 import { computeLoudnessMakeupGain } from './audioTools';
 import {
   drawCover,
@@ -103,6 +104,9 @@ async function renderMixedOfflineAudio(
   masterLimiter.attack.value = 0.005;
   masterLimiter.release.value = 0.12;
   masterLimiter.connect(offline.destination);
+  const sfxBus = offline.createGain();
+  sfxBus.gain.value = 1.25;
+  sfxBus.connect(masterLimiter);
 
   const decodedCache = new Map<string, AudioBuffer | null>();
   const getDecoded = async (asset: MediaAsset): Promise<AudioBuffer | null> => {
@@ -183,11 +187,30 @@ async function renderMixedOfflineAudio(
 
     // Cut SFX scheduled at exact cut boundary
     const cutSfx = resolveCutSfx(project.sfxPack, i, clip.category === 'bumper');
-    if (cutSfx && (project.sfxVolume ?? 0.65) > 0.01) {
+    if (cutSfx && (project.sfxVolume ?? 0.72) > 0.01) {
       try {
-        triggerSfxOnContext(offline, masterLimiter, cutSfx, project.sfxVolume ?? 0.65, slot.seqStart);
+        triggerSfxOnContext(offline, sfxBus, cutSfx, project.sfxVolume ?? 0.72, slot.seqStart);
       } catch {
         // Ignore SFX scheduling error on edge timestamps
+      }
+    }
+  }
+
+  // Promo + CTA reveal accent SFX scheduled strictly before trailing bumper
+  if ((project.ctaBannerText || project.promoBannerText) && (project.sfxVolume ?? 0.72) > 0.01) {
+    const ctaSfx = resolveCtaSfx(project.sfxPack);
+    if (ctaSfx) {
+      const ctaWin = resolvePreBumperCtaWindow(
+        project.clips,
+        totalDuration,
+        project.ctaEndDurationSec ?? (project.promoBannerText ? 4.5 : 3.5)
+      );
+      if (ctaWin.start > 0.2 && ctaWin.start < totalDuration) {
+        try {
+          triggerSfxOnContext(offline, sfxBus, ctaSfx, project.sfxVolume ?? 0.72, ctaWin.start);
+        } catch {
+          // Ignore edge timestamp issue
+        }
       }
     }
   }

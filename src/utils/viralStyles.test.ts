@@ -14,7 +14,7 @@ import {
   TRANSITION_LIST,
   VIRAL_STYLE_PRESETS,
 } from './viralStyles';
-import { resolveCutSfx } from './sfxEngine';
+import { resolveCtaSfx, resolveCutSfx } from './sfxEngine';
 import type { SequenceProject } from '../types/clip';
 
 describe('viralStyles & pro FX engine', () => {
@@ -93,6 +93,10 @@ describe('viralStyles & pro FX engine', () => {
     assert.equal(resolveCutSfx('cinema', 1, false), 'flash');
     assert.equal(resolveCutSfx('cinema', 2, true), null);
     assert.equal(resolveCutSfx('none', 0, false), null);
+    assert.equal(resolveCtaSfx('cinema'), 'pop');
+    assert.equal(resolveCtaSfx('hype'), 'pop');
+    assert.equal(resolveCtaSfx('subtle'), 'whoosh');
+    assert.equal(resolveCtaSfx('none'), null);
   });
 
   it('sanitizes and clamps partial or out-of-range AI editDirection safely', () => {

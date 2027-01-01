@@ -6,6 +6,12 @@ import type {
   TimelineClip,
 } from '../types/clip';
 
+export interface TranscriptBoundaryRow {
+  start: number;
+  end: number;
+  text: string;
+}
+
 const VALID_ROLES = new Set<CueRole>(['hook', 'setup', 'reaction', 'climax', 'cta', 'bumper']);
 
 export const CUE_ROLE_META: Record<CueRole, { label: string; colorClass: string }> = {
@@ -52,10 +58,76 @@ function isLikelyBumperAsset(asset: MediaAsset): boolean {
   );
 }
 
+function normalizeVariantStem(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(
+      /\b(vertical|vertikal|landscape|portrait|sosmed|social|square|horizontal|9x16|4x5|16x9|1x1|hd|4k|final|master|revisi|rev|copy|salinan)\b/g,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isPortraitOrSquare(asset: MediaAsset): number {
+  const w = asset.width ?? 0;
+  const h = asset.height ?? 0;
+  if (w > 0 && h > 0) {
+    if (h > w) return 2;
+    if (h === w) return 1;
+    return 0;
+  }
+  const lower = asset.name.toLowerCase();
+  if (lower.includes('vertical') || lower.includes('vertikal') || lower.includes('9x16') || lower.includes('4x5')) {
+    return 2;
+  }
+  return 0;
+}
+
+/**
+ * Drops duplicate aspect-ratio variants (e.g. TEASER_VERTICAL 21s & TEASER_SOSMED 21s)
+ * so fallback cuts never glue the exact same teaser footage twice.
+ */
+export function deduplicateVariantAssets(assets: MediaAsset[]): MediaAsset[] {
+  const kept: MediaAsset[] = [];
+  for (const candidate of assets) {
+    const stem = normalizeVariantStem(candidate.name);
+    if (!stem) {
+      kept.push(candidate);
+      continue;
+    }
+    const dupIdx = kept.findIndex((existing) => {
+      if (existing.kind !== candidate.kind) return false;
+      if (Math.abs(existing.duration - candidate.duration) > 1.8) return false;
+      return normalizeVariantStem(existing.name) === stem;
+    });
+    if (dupIdx < 0) {
+      kept.push(candidate);
+      continue;
+    }
+    if (isPortraitOrSquare(candidate) > isPortraitOrSquare(kept[dupIdx])) {
+      kept[dupIdx] = candidate;
+    }
+  }
+  return kept;
+}
+
+function scoreStoryPriority(asset: MediaAsset): number {
+  const lower = asset.name.toLowerCase();
+  let score = 0;
+  if (/\b(klip|clip|scene|adegan|dialog|komedi)\b/.test(lower)) score += 3;
+  if (/^\s*\d+\s*[._-]/.test(lower)) score += 2;
+  if (/\bteaser|trailer\b/.test(lower)) score -= 1;
+  if (isPortraitOrSquare(asset) === 2) score += 1;
+  return score;
+}
+
 /**
  * Fallback highlight cue sheet when AI response has no cueSheet (offline / retry).
- * Produces clean, sequential, non-overlapping slices that preserve comedic/dialogue
- * context (never chops randomly into the middle of a sentence or puts bumper mid-video).
+ * Deduplicates variant teasers, favors story/dialogue clips over teasers, preserves
+ * sequential context from 0, and always keeps mandatory ending bumper strictly last.
  */
 export function buildFallbackHighlightCueSheet(
   assets: MediaAsset[],
@@ -65,11 +137,11 @@ export function buildFallbackHighlightCueSheet(
   if (videos.length === 0) return [];
 
   const bumpers = videos.filter((v) => isLikelyBumperAsset(v));
-  const nonBumpers = videos.filter((v) => !isLikelyBumperAsset(v));
+  const nonBumpers = deduplicateVariantAssets(videos.filter((v) => !isLikelyBumperAsset(v)));
   const reactions = nonBumpers.filter((v) => v.category === 'reaksi' && v.matchesBrief !== false);
-  const bodies = nonBumpers.filter(
-    (v) => v.category !== 'reaksi' && v.matchesBrief !== false
-  );
+  const bodies = nonBumpers
+    .filter((v) => v.category !== 'reaksi' && v.matchesBrief !== false)
+    .sort((a, b) => scoreStoryPriority(b) - scoreStoryPriority(a));
   const pool = [...bodies, ...reactions];
   const activePool = pool.length > 0 ? pool : nonBumpers;
 
@@ -272,10 +344,31 @@ export function sanitizeAiCueSheet(
     return buildFallbackHighlightCueSheet(assets, brief);
   }
 
+  // Deduplicate heavily overlapping repeated ranges from the exact same video asset
+  const deduped: CueSheetItem[] = [];
+  for (const item of parsed) {
+    if (item.role === 'bumper') {
+      if (!deduped.some((d) => d.role === 'bumper' && d.assetId === item.assetId)) {
+        deduped.push(item);
+      }
+      continue;
+    }
+    const itemLen = Math.max(0.4, item.endTime - item.startTime);
+    const overlapsExisting = deduped.some((d) => {
+      if (d.role === 'bumper' || d.assetId !== item.assetId) return false;
+      const overlap = Math.min(d.endTime, item.endTime) - Math.max(d.startTime, item.startTime);
+      const minLen = Math.min(Math.max(0.4, d.endTime - d.startTime), itemLen);
+      return overlap > 1.2 || overlap / minLen > 0.6;
+    });
+    if (!overlapsExisting) {
+      deduped.push(item);
+    }
+  }
+
   // Always guarantee required bumper ending exists at the end if user uploaded one
   const hasBumperAsset = assets.find((a) => a.kind === 'video' && a.category === 'bumper');
-  if (hasBumperAsset && !parsed.some((p) => p.role === 'bumper')) {
-    parsed.push({
+  if (hasBumperAsset && !deduped.some((p) => p.role === 'bumper')) {
+    deduped.push({
       id: `cue-ai-bumper-${hasBumperAsset.id.slice(-4)}`,
       assetId: hasBumperAsset.id,
       assetName: hasBumperAsset.name,
@@ -290,7 +383,77 @@ export function sanitizeAiCueSheet(
   }
 
   // Strictly obey brief.maxDuration + keep bumper last
-  return enforceCueSheetBudget(parsed, brief);
+  return enforceCueSheetBudget(deduped, brief);
+}
+
+/**
+ * Snaps body cue-sheet cut boundaries to the nearest real spoken sentence start/end
+ * from Audio-First transcripts (within ±1.8s) so edits never slice mid-word/mid-sentence.
+ */
+export function snapCueSheetToTranscriptBoundaries(
+  items: CueSheetItem[],
+  transcriptByAsset: Map<string, TranscriptBoundaryRow[]>,
+  assets: MediaAsset[],
+  brief: CampaignBrief,
+  maxSnapSec = 1.8
+): CueSheetItem[] {
+  if (items.length === 0 || transcriptByAsset.size === 0) return items;
+  const assetMap = new Map(assets.map((a) => [a.id, a]));
+
+  const snapped = items.map((item, idx) => {
+    if (item.role === 'bumper') return item;
+    const rows = transcriptByAsset.get(item.assetId);
+    const asset = assetMap.get(item.assetId);
+    if (!rows || rows.length === 0 || !asset) return item;
+
+    let nextStart = item.startTime;
+    let nextEnd = item.endTime;
+
+    // Snap startTime to nearest sentence start (avoid cutting into middle of an active line)
+    if (item.startTime > 0.2) {
+      let bestStart = item.startTime;
+      let bestDist = maxSnapSec + 0.001;
+      for (const r of rows) {
+        const d = Math.abs(r.start - item.startTime);
+        if (d < bestDist && r.start < item.endTime - 1.0) {
+          bestDist = d;
+          bestStart = r.start;
+        }
+      }
+      nextStart = Math.max(0, bestStart - 0.1);
+    }
+
+    // Snap endTime to nearest sentence end (keep punchlines intact!)
+    let bestEnd = item.endTime;
+    let bestEndDist = maxSnapSec + 0.001;
+    for (const r of rows) {
+      const d = Math.abs(r.end - item.endTime);
+      if (d < bestEndDist && r.end > nextStart + 1.2) {
+        bestEndDist = d;
+        bestEnd = r.end;
+      }
+    }
+    if (bestEnd !== item.endTime) {
+      nextEnd = Math.min(asset.duration, bestEnd + 0.18);
+    }
+
+    // Also keep contiguous cuts from the same asset gap-free so hook->body flows naturally
+    if (idx > 0 && items[idx - 1].assetId === item.assetId && Math.abs(item.startTime - items[idx - 1].endTime) < 0.15) {
+      const prevRow = rows.find((r) => r.start < item.startTime && r.end > item.startTime);
+      if (prevRow && prevRow.end - nextStart <= 3.5) {
+        nextStart = Math.max(0, Math.min(nextStart, prevRow.end + 0.12));
+      }
+    }
+
+    if (nextEnd - nextStart < 1.2 || nextEnd - nextStart > 14.5) return item;
+    return {
+      ...item,
+      startTime: round1(nextStart),
+      endTime: round1(nextEnd),
+    };
+  });
+
+  return enforceCueSheetBudget(snapped, brief);
 }
 
 /**

@@ -42,11 +42,23 @@ function createNoiseBuffer(ctx: BaseAudioContext, durationSec: number): AudioBuf
   return buf;
 }
 
+/**
+ * Call synchronously inside a user gesture (Play click / Spacebar) so browsers
+ * unlock Web Audio before requestAnimationFrame triggers cut SFX.
+ */
+export function unlockSfxAudio(): void {
+  const ctx = getLiveAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+}
+
 export function triggerSfxOnContext(
   ctx: BaseAudioContext,
   destination: AudioNode,
   kind: SfxKind,
-  volume = 0.65,
+  volume = 0.72,
   startAtSec?: number
 ): void {
   const gainScale = Math.max(0, Math.min(1, volume));
@@ -54,72 +66,100 @@ export function triggerSfxOnContext(
   const t0 = typeof startAtSec === 'number' ? startAtSec : ctx.currentTime;
 
   if (kind === 'whoosh') {
-    // Sweeping band-passed air transition
-    const dur = 0.28;
+    // Layered low-mid body + sweeping airy transition audible over film dialogue/BGM
+    const dur = 0.36;
     const src = ctx.createBufferSource();
     src.buffer = createNoiseBuffer(ctx, dur);
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.Q.setValueAtTime(1.6, t0);
-    filter.frequency.setValueAtTime(320, t0);
-    filter.frequency.exponentialRampToValueAtTime(2400, t0 + dur * 0.52);
-    filter.frequency.exponentialRampToValueAtTime(420, t0 + dur);
+    filter.Q.setValueAtTime(1.3, t0);
+    filter.frequency.setValueAtTime(280, t0);
+    filter.frequency.exponentialRampToValueAtTime(2600, t0 + dur * 0.48);
+    filter.frequency.exponentialRampToValueAtTime(360, t0 + dur);
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.001, t0);
-    gain.gain.linearRampToValueAtTime(0.42 * gainScale, t0 + dur * 0.38);
+    gain.gain.linearRampToValueAtTime(0.68 * gainScale, t0 + dur * 0.34);
     gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
     src.connect(filter);
     filter.connect(gain);
     gain.connect(destination);
     src.start(t0);
-    src.stop(t0 + dur + 0.02);
+    src.stop(t0 + dur + 0.03);
+
+    // Subtle sub-air movement so phone speakers still feel the cut
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(190, t0);
+    sub.frequency.exponentialRampToValueAtTime(68, t0 + 0.22);
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.001, t0);
+    sg.gain.linearRampToValueAtTime(0.24 * gainScale, t0 + 0.05);
+    sg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.24);
+    sub.connect(sg);
+    sg.connect(destination);
+    sub.start(t0);
+    sub.stop(t0 + 0.26);
     return;
   }
 
   if (kind === 'boom') {
-    // Sub-bass cinematic impact hit
-    const dur = 0.55;
+    // Deep cinematic trailer impact hit with audible mid-bass punch on laptop/phone speakers
+    const dur = 0.68;
     const osc = ctx.createOscillator();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(125, t0);
-    osc.frequency.exponentialRampToValueAtTime(34, t0 + dur * 0.85);
+    osc.frequency.setValueAtTime(155, t0);
+    osc.frequency.exponentialRampToValueAtTime(36, t0 + dur * 0.85);
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.001, t0);
-    gain.gain.linearRampToValueAtTime(0.62 * gainScale, t0 + 0.018);
+    gain.gain.linearRampToValueAtTime(0.86 * gainScale, t0 + 0.014);
     gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
     osc.connect(gain);
     gain.connect(destination);
     osc.start(t0);
     osc.stop(t0 + dur + 0.04);
 
-    // Subtle crisp punch transient
+    // Harmonic mid punch so small speakers still cut through soundtrack
+    const body = ctx.createOscillator();
+    body.type = 'triangle';
+    body.frequency.setValueAtTime(220, t0);
+    body.frequency.exponentialRampToValueAtTime(72, t0 + 0.24);
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(0.001, t0);
+    bg.gain.linearRampToValueAtTime(0.32 * gainScale, t0 + 0.01);
+    bg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.26);
+    body.connect(bg);
+    bg.connect(destination);
+    body.start(t0);
+    body.stop(t0 + 0.28);
+
+    // Crisp transient thump
     const click = ctx.createBufferSource();
-    click.buffer = createNoiseBuffer(ctx, 0.09);
+    click.buffer = createNoiseBuffer(ctx, 0.14);
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(900, t0);
+    lp.frequency.setValueAtTime(1400, t0);
     const cg = ctx.createGain();
-    cg.gain.setValueAtTime(0.28 * gainScale, t0);
-    cg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.09);
+    cg.gain.setValueAtTime(0.45 * gainScale, t0);
+    cg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.14);
     click.connect(lp);
     lp.connect(cg);
     cg.connect(destination);
     click.start(t0);
-    click.stop(t0 + 0.1);
+    click.stop(t0 + 0.16);
     return;
   }
 
   if (kind === 'flash') {
-    // Crisp Indonesian film camera-flash shutter hit + airy tail
-    const dur = 0.2;
+    // Crisp camera-shutter flash hit + subtle low thud so it cuts through film beds
+    const dur = 0.28;
     const src = ctx.createBufferSource();
     src.buffer = createNoiseBuffer(ctx, dur);
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.setValueAtTime(2200, t0);
+    hp.frequency.setValueAtTime(1800, t0);
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.001, t0);
-    gain.gain.linearRampToValueAtTime(0.36 * gainScale, t0 + 0.006);
+    gain.gain.linearRampToValueAtTime(0.62 * gainScale, t0 + 0.006);
     gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
     src.connect(hp);
     hp.connect(gain);
@@ -127,51 +167,76 @@ export function triggerSfxOnContext(
     src.start(t0);
     src.stop(t0 + dur + 0.02);
 
-    // High camera whine blip
     const osc = ctx.createOscillator();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(1600, t0);
-    osc.frequency.exponentialRampToValueAtTime(480, t0 + 0.08);
+    osc.frequency.setValueAtTime(1750, t0);
+    osc.frequency.exponentialRampToValueAtTime(420, t0 + 0.11);
     const og = ctx.createGain();
-    og.gain.setValueAtTime(0.14 * gainScale, t0);
-    og.gain.exponentialRampToValueAtTime(0.001, t0 + 0.08);
+    og.gain.setValueAtTime(0.28 * gainScale, t0);
+    og.gain.exponentialRampToValueAtTime(0.001, t0 + 0.12);
     osc.connect(og);
     og.connect(destination);
     osc.start(t0);
-    osc.stop(t0 + 0.09);
+    osc.stop(t0 + 0.13);
+
+    const punch = ctx.createOscillator();
+    punch.type = 'sine';
+    punch.frequency.setValueAtTime(140, t0);
+    punch.frequency.exponentialRampToValueAtTime(52, t0 + 0.16);
+    const pg = ctx.createGain();
+    pg.gain.setValueAtTime(0.38 * gainScale, t0);
+    pg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18);
+    punch.connect(pg);
+    pg.connect(destination);
+    punch.start(t0);
+    punch.stop(t0 + 0.2);
     return;
   }
 
   if (kind === 'pop') {
-    // Clean modern UI / caption bubble pop
+    // Punchy dual-harmonic modern pop/reveal accent
     const osc = ctx.createOscillator();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(290, t0);
-    osc.frequency.exponentialRampToValueAtTime(760, t0 + 0.055);
+    osc.frequency.setValueAtTime(320, t0);
+    osc.frequency.exponentialRampToValueAtTime(840, t0 + 0.065);
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.001, t0);
-    gain.gain.linearRampToValueAtTime(0.42 * gainScale, t0 + 0.008);
-    gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.085);
+    gain.gain.linearRampToValueAtTime(0.64 * gainScale, t0 + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.12);
     osc.connect(gain);
     gain.connect(destination);
     osc.start(t0);
-    osc.stop(t0 + 0.095);
+    osc.stop(t0 + 0.14);
+
+    const snap = ctx.createBufferSource();
+    snap.buffer = createNoiseBuffer(ctx, 0.045);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1900, t0);
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.28 * gainScale, t0);
+    sg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.045);
+    snap.connect(bp);
+    bp.connect(sg);
+    sg.connect(destination);
+    snap.start(t0);
+    snap.stop(t0 + 0.06);
     return;
   }
 
   if (kind === 'riser') {
-    // Tension riser into hook payoff
-    const dur = 0.65;
+    // Full tension riser into hook payoff
+    const dur = 0.72;
     const src = ctx.createBufferSource();
     src.buffer = createNoiseBuffer(ctx, dur);
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
-    bp.Q.setValueAtTime(2.5, t0);
+    bp.Q.setValueAtTime(2.0, t0);
     bp.frequency.setValueAtTime(260, t0);
-    bp.frequency.exponentialRampToValueAtTime(4200, t0 + dur);
+    bp.frequency.exponentialRampToValueAtTime(4400, t0 + dur);
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.001, t0);
-    gain.gain.exponentialRampToValueAtTime(0.32 * gainScale, t0 + dur * 0.9);
+    gain.gain.exponentialRampToValueAtTime(0.52 * gainScale, t0 + dur * 0.9);
     gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
     src.connect(bp);
     bp.connect(gain);
@@ -182,13 +247,13 @@ export function triggerSfxOnContext(
     const osc = ctx.createOscillator();
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(140, t0);
-    osc.frequency.exponentialRampToValueAtTime(420, t0 + dur);
+    osc.frequency.exponentialRampToValueAtTime(440, t0 + dur);
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(750, t0);
+    lp.frequency.setValueAtTime(880, t0);
     const og = ctx.createGain();
     og.gain.setValueAtTime(0.001, t0);
-    og.gain.linearRampToValueAtTime(0.08 * gainScale, t0 + dur * 0.85);
+    og.gain.linearRampToValueAtTime(0.18 * gainScale, t0 + dur * 0.85);
     og.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
     osc.connect(lp);
     lp.connect(og);
@@ -199,28 +264,38 @@ export function triggerSfxOnContext(
   }
 
   if (kind === 'glitch') {
-    // Triple digital stutter for gaming cuts
+    // Crisp triple digital stutter for gaming cuts
     const offsets = [0, 0.055, 0.11];
     offsets.forEach((off, idx) => {
       const osc = ctx.createOscillator();
       osc.type = 'square';
       osc.frequency.setValueAtTime(idx === 1 ? 880 : 320 + idx * 190, t0 + off);
       const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0.16 * gainScale, t0 + off);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + off + 0.04);
+      gain.gain.setValueAtTime(0.32 * gainScale, t0 + off);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + off + 0.048);
       osc.connect(gain);
       gain.connect(destination);
       osc.start(t0 + off);
-      osc.stop(t0 + off + 0.045);
+      osc.stop(t0 + off + 0.055);
     });
     return;
   }
 }
 
-export function playLiveSfx(kind: SfxKind, volume = 0.65): void {
+export function playLiveSfx(kind: SfxKind, volume = 0.72): void {
   const ctx = getLiveAudioContext();
   if (!ctx) return;
   try {
+    if (ctx.state === 'suspended') {
+      // Wait for browser unlock before triggering short 120-680ms SFX so sound isn't dropped
+      ctx
+        .resume()
+        .then(() => {
+          triggerSfxOnContext(ctx, ctx.destination, kind, volume);
+        })
+        .catch(() => {});
+      return;
+    }
     triggerSfxOnContext(ctx, ctx.destination, kind, volume);
   } catch {
     // Ignore transient browser autoplay restrictions
@@ -235,4 +310,12 @@ export function resolveCutSfx(
   if (isBumper || !packId || packId === 'none') return null;
   const pack = getSfxPackMeta(packId);
   return clipIndex === 0 ? pack.hookSfx : pack.cutSfx;
+}
+
+/**
+ * Accent sting when the pre-bumper Promo + CTA card enters screen.
+ */
+export function resolveCtaSfx(packId: SfxPackId | undefined): SfxKind | null {
+  if (!packId || packId === 'none') return null;
+  return packId === 'cinema' || packId === 'hype' ? 'pop' : 'whoosh';
 }

@@ -785,9 +785,9 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
     result.requiredPromoMessage = promoQuoted[1].trim();
   }
 
-  // Mandatory hook keywords extraction ("Headline wajib menyebut Bossman atau My Stupid Boss 3 sejak awal video.")
+  // Mandatory hook keywords extraction ("Headline [wajib] menyebut Bossman atau My Stupid Boss 3 [sejak/di/pada] awal video.")
   const hookKwMatch = text.match(
-    /Headline\s+wajib\s+menyebut\s+([^\n.]+?)(?:\s+sejak\s+awal|\s+di\s+awal|\s*[.\n]|$)/i
+    /Headline\s+(?:wajib\s+)?menyebut\s+([^\n.]+?)(?:\s+(?:sejak|di|pada)\s+awal|\s*[.\n]|$)/i
   );
   if (hookKwMatch) {
     const kws = hookKwMatch[1]
@@ -1261,6 +1261,47 @@ export function autoBuildSequenceFromBrief(
     })(),
     trimmedForMaxDuration,
   };
+}
+
+/**
+ * Guarantees the selected opening hook includes at least one mandatory keyword
+ * from brief.requiredHookKeywords (e.g. "Bossman" / "My Stupid Boss 3").
+ */
+export function ensureHookContainsBriefKeyword(
+  chosenHook: string,
+  candidates: string[],
+  brief: CampaignBrief
+): string {
+  const keywords = (brief.requiredHookKeywords || [])
+    .map((k) => k.trim())
+    .filter((k) => k.length >= 2);
+  const trimmed = (chosenHook || '').trim();
+  if (keywords.length === 0) return trimmed;
+
+  const hasKeyword = (txt: string) => {
+    const lower = txt.toLowerCase();
+    return keywords.some((kw) => lower.includes(kw.toLowerCase()));
+  };
+
+  if (trimmed && hasKeyword(trimmed)) return trimmed;
+
+  // Prefer any candidate option or brief recommended hook that already obeys the rule
+  const pool = [...candidates, ...(brief.recommendedHooks || [])];
+  for (const opt of pool) {
+    const clean = (opt || '').trim();
+    if (clean.length >= 4 && hasKeyword(clean)) return clean;
+  }
+
+  // Otherwise enrich cleanly using the first mandatory keyword
+  const kw = keywords[0];
+  if (!trimmed) return `POV: Hadapi ${kw}!`;
+  const isAllCaps = trimmed === trimmed.toUpperCase() && /[A-Z]/.test(trimmed);
+  const replaced = trimmed.replace(
+    /\b((?:atasan|bos)\s+seperti)\s+ini\b/i,
+    (_, prefix: string) => `${prefix} ${isAllCaps ? kw.toUpperCase() : kw}`
+  );
+  if (hasKeyword(replaced)) return replaced;
+  return `${isAllCaps ? kw.toUpperCase() : kw}: ${trimmed}`;
 }
 
 export interface CpmCalcResult {

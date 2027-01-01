@@ -4,11 +4,13 @@ import type { CampaignBrief, MediaAsset } from '../types/clip';
 import {
   buildFallbackHighlightCueSheet,
   cueSheetToTimelineClips,
+  deduplicateVariantAssets,
   enforceCueSheetBudget,
   formatCueStamp,
   getIdealViralTargetDuration,
   resolveSafeFitMode,
   sanitizeAiCueSheet,
+  snapCueSheetToTranscriptBoundaries,
 } from './cueSheetEngine';
 
 const BASE_BRIEF: CampaignBrief = {
@@ -183,4 +185,49 @@ test('buildFallbackHighlightCueSheet starts sequentially at 0 and excludes bumpe
   assert.equal(cues[cues.length - 1].assetId, 'ob');
   assert.equal(cues[cues.length - 1].role, 'bumper');
   assert.equal(cues.filter((c) => c.assetId === 'ob').length, 1);
+});
+
+test('deduplicateVariantAssets drops duplicate landscape teaser and favors vertical/numbered story clips', () => {
+  const assets = [
+    makeAsset({ id: 't-land', name: 'TEASER MSB 3_SOSMED.mp4', width: 1920, height: 1080, duration: 21 }),
+    makeAsset({ id: 't-vert', name: 'TEASER MSB 3_VERTICAL.mp4', width: 1080, height: 1350, duration: 21 }),
+    makeAsset({ id: 'k1', name: '1. KLIP MSB.mp4', width: 1920, height: 1080, duration: 25 }),
+  ];
+  const deduped = deduplicateVariantAssets(assets);
+  assert.equal(deduped.length, 2);
+  assert.ok(deduped.some((a) => a.id === 't-vert'));
+  assert.ok(!deduped.some((a) => a.id === 't-land'));
+
+  const cues = buildFallbackHighlightCueSheet(assets, BASE_BRIEF);
+  assert.equal(cues[0].assetId, 'k1', 'Story clip 1. KLIP MSB should be prioritized over teaser');
+  assert.equal(cues.some((c) => c.assetId === 't-land'), false);
+});
+
+test('sanitizeAiCueSheet drops heavily overlapping repeated cuts and snapCueSheetToTranscriptBoundaries aligns to sentences', () => {
+  const assets = [makeAsset({ id: 'k1', name: '1. KLIP MSB.mp4', duration: 25 })];
+  const sanitized = sanitizeAiCueSheet(
+    [
+      { assetId: 'k1', startTime: 2.4, endTime: 7.2, role: 'hook', label: 'Panggil', reason: 'Awal', energy: 5 },
+      { assetId: 'k1', startTime: 3.0, endTime: 7.0, role: 'setup', label: 'Dup', reason: 'Ulang', energy: 3 },
+      { assetId: 'k1', startTime: 10.6, endTime: 16.5, role: 'climax', label: 'Puncak', reason: 'Lucu', energy: 5 },
+    ],
+    assets,
+    BASE_BRIEF
+  );
+  assert.equal(sanitized.length, 2, 'Duplicate overlapping cut should be dropped');
+
+  const transcriptMap = new Map([
+    [
+      'k1',
+      [
+        { start: 2.0, end: 6.8, text: 'Kerani masuk sini sekarang!' },
+        { start: 10.0, end: 17.2, text: 'Ini makan malam spesial dari Mami.' },
+      ],
+    ],
+  ]);
+  const snapped = snapCueSheetToTranscriptBoundaries(sanitized, transcriptMap, assets, BASE_BRIEF);
+  assert.equal(snapped[0].startTime, 1.9);
+  assert.equal(snapped[0].endTime, 7.0);
+  assert.equal(snapped[1].startTime, 9.9);
+  assert.equal(snapped[1].endTime, 17.4);
 });

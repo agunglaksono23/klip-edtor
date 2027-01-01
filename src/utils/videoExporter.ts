@@ -19,7 +19,7 @@ import {
   computeTransitionFrameFx,
   getColorGradeMeta,
 } from './viralStyles';
-import { resolveCutSfx, triggerSfxOnContext } from './sfxEngine';
+import { resolveCtaSfx, resolveCutSfx, triggerSfxOnContext } from './sfxEngine';
 import { measureClipLoudnessGain } from './audioTools';
 
 export interface ExportProgress {
@@ -607,6 +607,9 @@ export async function exportSequenceToVideo({
   masterLimiter.attack.value = 0.005;
   masterLimiter.release.value = 0.12;
   masterLimiter.connect(audioDest);
+  const sfxBus = audioCtx.createGain();
+  sfxBus.gain.value = 1.25;
+  sfxBus.connect(masterLimiter);
 
   // Ensure custom Google Fonts are loaded before drawing frame 1
   if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -668,8 +671,17 @@ export async function exportSequenceToVideo({
   }
 
   const gradeMeta = getColorGradeMeta(project.colorGrade);
-  const sfxVol = typeof project.sfxVolume === 'number' ? project.sfxVolume : 0.65;
+  const sfxVol = typeof project.sfxVolume === 'number' ? project.sfxVolume : 0.72;
   const barColor = project.progressBarColor || '#FF5A1F';
+  const exportCtaWin =
+    project.ctaBannerText || project.promoBannerText
+      ? resolvePreBumperCtaWindow(
+          project.clips,
+          totalDuration,
+          project.ctaEndDurationSec ?? (project.promoBannerText ? 4.5 : 3.5)
+        )
+      : null;
+  let ctaSfxTriggered = false;
 
   // Prefer MP4 (H.264) when 'auto' and natively supported by browser, otherwise WebM
   const mp4Candidates = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4'];
@@ -852,17 +864,18 @@ export async function exportSequenceToVideo({
         await bgmEl.play().catch(() => {});
       }
 
+      const videoEl = activeDeck.el;
+      await videoEl.play().catch(() => {});
+
+      // Trigger cut SFX right after playback begins so decoder buffering doesn't swallow short hits
       const cutSfx = resolveCutSfx(project.sfxPack, i, isBumperClip);
       if (cutSfx) {
         try {
-          triggerSfxOnContext(audioCtx, masterLimiter, cutSfx, sfxVol);
+          triggerSfxOnContext(audioCtx, sfxBus, cutSfx, sfxVol);
         } catch {
           // Ignore transient audio scheduling issue
         }
       }
-
-      const videoEl = activeDeck.el;
-      await videoEl.play().catch(() => {});
 
       const clipDurSec = slot.effectiveDuration;
       let lastVideoTime = videoEl.currentTime;
@@ -896,6 +909,17 @@ export async function exportSequenceToVideo({
             (videoEl.currentTime - clip.startTime) / (clip.speed || 1)
           );
           const seqTime = Math.min(totalDuration, seqTimeBase + localOffset);
+          if (!ctaSfxTriggered && exportCtaWin && seqTime >= exportCtaWin.start && seqTime < exportCtaWin.end) {
+            ctaSfxTriggered = true;
+            const ctaSfx = resolveCtaSfx(project.sfxPack);
+            if (ctaSfx) {
+              try {
+                triggerSfxOnContext(audioCtx, sfxBus, ctaSfx, sfxVol);
+              } catch {
+                // Ignore transient scheduling issue
+              }
+            }
+          }
           const fx = computeTransitionFrameFx(
             project.transitionStyle,
             localOffset,
