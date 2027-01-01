@@ -7,8 +7,17 @@ import {
   resolveClipFocusAndZoomAtProgress,
   resolvePreBumperCtaWindow,
 } from './briefEngine';
-import { computeBgmDuckMultiplier, computeTransitionFrameFx, getColorGradeMeta } from './viralStyles';
-import { resolveCtaSfx, resolveCutSfx, triggerSfxOnContext } from './sfxEngine';
+import {
+  computeBgmDuckMultiplier,
+  computeColorFilterString,
+  computeTransitionFrameFx,
+} from './viralStyles';
+import {
+  resolveClimaxSfx,
+  resolveCtaSfx,
+  resolveCutSfx,
+  triggerSfxOnContext,
+} from './sfxEngine';
 import { computeLoudnessMakeupGain } from './audioTools';
 import {
   drawCover,
@@ -186,7 +195,10 @@ async function renderMixedOfflineAudio(
     srcNode.start(segStart, srcStart, srcDur);
 
     // Cut SFX scheduled at exact cut boundary
-    const cutSfx = resolveCutSfx(project.sfxPack, i, clip.category === 'bumper');
+    const isClimax = clip.category !== 'bumper' && clip.cueRole === 'climax' && i > 0;
+    const cutSfx = isClimax
+      ? resolveClimaxSfx(project.sfxPack)
+      : resolveCutSfx(project.sfxPack, i, clip.category === 'bumper');
     if (cutSfx && (project.sfxVolume ?? 0.72) > 0.01) {
       try {
         triggerSfxOnContext(offline, sfxBus, cutSfx, project.sfxVolume ?? 0.72, slot.seqStart);
@@ -408,7 +420,13 @@ export async function exportSequenceWebCodecsMp4({
 
   const slots = buildSequenceSlots(project.clips);
   const assetMap = new Map(assets.map((a) => [a.id, a]));
-  const gradeMeta = getColorGradeMeta(project.colorGrade);
+  const activeFilterString = computeColorFilterString(
+    project.colorGrade,
+    project.brightness ?? 1,
+    project.contrast ?? 1,
+    project.saturation ?? 1
+  );
+  const filmGrainAlpha = Math.max(0, Math.min(0.35, project.filmGrain ?? 0));
   const barColor = project.progressBarColor || '#FF5A1F';
   const totalFrames = Math.max(1, Math.round(totalDuration * fps));
 
@@ -477,8 +495,15 @@ export async function exportSequenceWebCodecsMp4({
         const shakePxY = fx.shakeY * dims.height * 0.012;
 
         ctx.save();
-        if (!isBumperClip && gradeMeta.cssFilter !== 'none') ctx.filter = gradeMeta.cssFilter;
-        if (shakePxX !== 0 || shakePxY !== 0) ctx.translate(shakePxX, shakePxY);
+        if (!isBumperClip && activeFilterString !== 'none') ctx.filter = activeFilterString;
+        const slidePxX = fx.slideX * dims.width;
+        if (shakePxX !== 0 || shakePxY !== 0 || slidePxX !== 0) {
+          ctx.translate(shakePxX + slidePxX, shakePxY);
+        }
+        if (!isBumperClip && clip.flipX) {
+          ctx.translate(dims.width, 0);
+          ctx.scale(-1, 1);
+        }
 
         const srcAspect = videoEl.videoWidth / videoEl.videoHeight;
         const dstAspect = dims.width / dims.height;
@@ -504,7 +529,7 @@ export async function exportSequenceWebCodecsMp4({
           ctx.filter = 'none';
           ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.10)';
           ctx.fillRect(0, 0, dims.width, dims.height);
-          if (!isBumperClip && gradeMeta.cssFilter !== 'none') ctx.filter = gradeMeta.cssFilter;
+          if (!isBumperClip && activeFilterString !== 'none') ctx.filter = activeFilterString;
           const maxHFactor = isBumperClip ? 1 : 0.94;
           const zoomFactor = isBumperClip ? 1 : Math.min(1.6, effZoom);
           const scale =
@@ -567,17 +592,63 @@ export async function exportSequenceWebCodecsMp4({
         ctx.fillRect(0, dims.height - barH, dims.width, barH);
       }
 
-      // Glitch RGB horizontal slice bars on cut (matches videoExporter.ts)
+      // Subtle procedural film grain overlay (matches PreviewStage & videoExporter)
+      if (!isBumperClip && filmGrainAlpha > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = filmGrainAlpha * 0.45;
+        ctx.fillStyle = '#FFFFFF';
+        const step = Math.max(4, Math.round(dims.width / 120));
+        const seed = Math.floor(seqTime * 24);
+        for (let gy = 0; gy < dims.height; gy += step * 2) {
+          for (let gx = (seed * 7 + gy) % step; gx < dims.width; gx += step * 3) {
+            if (((gx * 13 + gy * 31 + seed * 17) & 7) === 0) {
+              ctx.fillRect(gx, gy, 2, 2);
+            }
+          }
+        }
+        ctx.restore();
+      }
+
+      // Realistic RGB chromatic split + scanline glitch on cut (matches videoExporter.ts)
       if (fx.glitchStrength > 0.02) {
         ctx.save();
-        ctx.globalAlpha = Math.min(0.45, fx.glitchStrength * 0.5);
-        const sliceH = Math.round(dims.height * 0.05);
-        const y1 = Math.round(dims.height * (0.22 + ((fx.glitchStrength * 0.19) % 0.15)));
-        const y2 = Math.round(dims.height * (0.62 - ((fx.glitchStrength * 0.17) % 0.14)));
-        ctx.fillStyle = '#22D3EE';
-        ctx.fillRect(0, y1, dims.width, sliceH);
-        ctx.fillStyle = '#EF4444';
-        ctx.fillRect(0, y2, dims.width, Math.round(sliceH * 0.7));
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = Math.min(0.68, fx.glitchStrength * 0.72);
+        const sliceShift = Math.round(fx.glitchStrength * dims.width * 0.022);
+        const bands = [
+          { y: 0.18, h: 0.026, color: '#22D3EE', dx: sliceShift },
+          { y: 0.21, h: 0.008, color: '#FFFFFF', dx: -sliceShift },
+          { y: 0.44, h: 0.018, color: '#FF3B6B', dx: sliceShift * 0.7 },
+          { y: 0.63, h: 0.030, color: '#EF4444', dx: -sliceShift },
+          { y: 0.79, h: 0.014, color: '#22D3EE', dx: sliceShift * 0.5 },
+        ];
+        for (const b of bands) {
+          ctx.fillStyle = b.color;
+          const by = Math.round(dims.height * (b.y + ((fx.glitchStrength * 0.07) % 0.05)));
+          ctx.fillRect(b.dx, by, dims.width, Math.max(2, Math.round(dims.height * b.h)));
+        }
+        ctx.restore();
+      }
+
+      // Warm amber/orange Film Burn light-leak transition
+      if (fx.filmBurnAlpha > 0.01) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = fx.filmBurnAlpha;
+        const burnGrad = ctx.createRadialGradient(
+          dims.width * 0.22,
+          dims.height * 0.35,
+          dims.width * 0.02,
+          dims.width * 0.22,
+          dims.height * 0.35,
+          Math.max(dims.width, dims.height) * 0.85
+        );
+        burnGrad.addColorStop(0, 'rgba(255,210,120,0.92)');
+        burnGrad.addColorStop(0.42, 'rgba(255,105,30,0.72)');
+        burnGrad.addColorStop(0.78, 'rgba(160,30,5,0.22)');
+        burnGrad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = burnGrad;
+        ctx.fillRect(0, 0, dims.width, dims.height);
         ctx.restore();
       }
 

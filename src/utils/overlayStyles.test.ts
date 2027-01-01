@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  autoAssignHighlightWords,
   chunkSubtitlesForViral,
   cleanSequentialDuplicateSubtitles,
   enforceBriefCaption,
@@ -8,8 +9,11 @@ import {
   getDefaultFontsForMode,
   OVERLAY_FONTS,
   parseSrtContent,
+  pickViralEmojiForText,
+  removeFillerWordsFromSubtitles,
   resolveSubtitleRenderY,
   scrubBannedWords,
+  shiftSubtitles,
 } from './overlayStyles';
 import type { CampaignBrief, ClippingMode } from '../types/clip';
 
@@ -181,4 +185,35 @@ test('resolveSubtitleRenderY keeps landscape fit-blur subtitles cleanly below vi
   });
   assert.equal(yFill, 0.62);
 });
+
+test('subtitle polish tools remove fillers, shift timing safely, auto-highlight, and pick viral emojis', () => {
+  const cleaned = removeFillerWordsFromSubtitles([
+    { id: '1', start: 0, end: 2, text: 'Eh anu ini fakta gila banget' },
+    { id: '2', start: 2, end: 3, text: 'eee hmm' },
+  ]);
+  assert.equal(cleaned.removedCount, 4);
+  assert.equal(cleaned.subtitles.length, 1);
+  assert.equal(cleaned.subtitles[0].text, 'ini fakta gila banget');
+
+  const shiftedBack = shiftSubtitles(
+    [
+      { id: 'a', start: 0.1, end: 1.5, text: 'Awal' },
+      { id: 'b', start: 2.0, end: 3.5, text: 'Tengah' },
+    ],
+    -0.2,
+    3.6
+  );
+  assert.equal(shiftedBack[0].start, 0);
+  assert.equal(shiftedBack[1].start, 1.8);
+
+  const highlighted = autoAssignHighlightWords([
+    { id: 'h1', start: 0, end: 2, text: 'ini cuma 3 detik rahasia' },
+  ]);
+  assert.ok(highlighted[0].highlightWord, 'Should auto-pick a strong highlight word');
+
+  assert.equal(pickViralEmojiForText('Untung 10 juta rupiah!'), '💰');
+  assert.equal(pickViralEmojiForText('Sumpah kaget banget'), '😱');
+  assert.equal(pickViralEmojiForText('Meja kayu biasa'), null);
+});
+
 

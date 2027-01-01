@@ -58,13 +58,38 @@ export function getColorGradeMeta(id?: ColorGradeId): ColorGradeMeta {
   return COLOR_GRADE_LIST.find((g) => g.id === id) ?? COLOR_GRADE_LIST[0];
 }
 
+/**
+ * Combines a preset color grade with user fine adjustments (brightness, contrast, saturation)
+ * into a single CSS/Canvas filter string so PreviewStage & exporters stay 1:1 WYSIWYG.
+ */
+export function computeColorFilterString(
+  gradeId?: ColorGradeId,
+  brightness = 1,
+  contrast = 1,
+  saturation = 1
+): string {
+  const base = getColorGradeMeta(gradeId).cssFilter;
+  const parts: string[] = [];
+  if (base && base !== 'none') parts.push(base);
+  const b = Math.max(0.7, Math.min(1.3, Number.isFinite(brightness) ? brightness : 1));
+  const c = Math.max(0.7, Math.min(1.4, Number.isFinite(contrast) ? contrast : 1));
+  const s = Math.max(0, Math.min(1.8, Number.isFinite(saturation) ? saturation : 1));
+  if (Math.abs(b - 1) > 0.01) parts.push(`brightness(${b.toFixed(2)})`);
+  if (Math.abs(c - 1) > 0.01) parts.push(`contrast(${c.toFixed(2)})`);
+  if (Math.abs(s - 1) > 0.01) parts.push(`saturate(${s.toFixed(2)})`);
+  return parts.length > 0 ? parts.join(' ') : 'none';
+}
+
 export const TRANSITION_LIST: Array<{ id: TransitionId; label: string; durationSec: number }> = [
   { id: 'none', label: 'Hard Cut', durationSec: 0 },
   { id: 'flash-white', label: 'Flash Putih', durationSec: 0.22 },
   { id: 'flash-black', label: 'Blink Hitam', durationSec: 0.26 },
   { id: 'whip-zoom', label: 'Whip Zoom', durationSec: 0.24 },
-  { id: 'crossfade', label: 'Fade Halus', durationSec: 0.22 },
+  { id: 'crossfade', label: 'Fade Halus', durationSec: 0.28 },
   { id: 'glitch-rgb', label: 'Glitch RGB', durationSec: 0.24 },
+  { id: 'slide-left', label: 'Whip Slide', durationSec: 0.24 },
+  { id: 'film-burn', label: 'Film Burn', durationSec: 0.30 },
+  { id: 'zoom-blur', label: 'Zoom Punch', durationSec: 0.26 },
 ];
 
 export const SFX_PACK_LIST: Array<{
@@ -76,8 +101,10 @@ export const SFX_PACK_LIST: Array<{
   { id: 'none', label: 'Tanpa SFX', hookSfx: null, cutSfx: null },
   { id: 'subtle', label: 'Halus (Pop)', hookSfx: 'pop', cutSfx: 'whoosh' },
   { id: 'hype', label: 'Hype (Viral)', hookSfx: 'riser', cutSfx: 'whoosh' },
-  { id: 'cinema', label: 'Sinema (Boom)', hookSfx: 'boom', cutSfx: 'flash' },
-  { id: 'gaming', label: 'Game (Glitch)', hookSfx: 'boom', cutSfx: 'glitch' },
+  { id: 'cinema', label: 'Sinema (Boom)', hookSfx: 'boom', cutSfx: 'shutter' },
+  { id: 'gaming', label: 'Game (Glitch)', hookSfx: 'bass-drop', cutSfx: 'glitch' },
+  { id: 'comedy', label: 'Komedi (Vine)', hookSfx: 'record-scratch', cutSfx: 'vine-boom' },
+  { id: 'podcast', label: 'Podcast (Ding)', hookSfx: 'ding', cutSfx: 'tick' },
 ];
 
 export function getSfxPackMeta(id?: SfxPackId) {
@@ -305,8 +332,10 @@ export function presetToProjectPatch(preset: ViralStylePreset): Partial<Sequence
 export interface TransitionFrameFx {
   flashWhiteAlpha: number;
   flashBlackAlpha: number;
+  filmBurnAlpha: number;  // warm amber/orange cinema light leak flash
   crossfadeAlpha: number; // 0 = show new clip only, 1 = blend 100% outgoing previous frame
   zoomBoost: number;
+  slideX: number;         // normalized horizontal offset fraction (e.g. 0.14 = 14% width)
   glitchStrength: number;
   shakeX: number; // normalized -1..1
   shakeY: number; // normalized -1..1
@@ -314,7 +343,7 @@ export interface TransitionFrameFx {
 
 /**
  * Computes exact GPU-friendly / Canvas-parity transition & impact shake envelopes
- * for the first ~0.26s of each clip cut. Pure deterministic math so unit tests,
+ * for the first ~0.30s of each clip cut. Pure deterministic math so unit tests,
  * PreviewStage, and VideoExporter match 1:1.
  */
 export function computeTransitionFrameFx(
@@ -327,8 +356,10 @@ export function computeTransitionFrameFx(
   const fx: TransitionFrameFx = {
     flashWhiteAlpha: 0,
     flashBlackAlpha: 0,
+    filmBurnAlpha: 0,
     crossfadeAlpha: 0,
     zoomBoost: 1,
+    slideX: 0,
     glitchStrength: 0,
     shakeX: 0,
     shakeY: 0,
@@ -361,6 +392,21 @@ export function computeTransitionFrameFx(
       const p = 1 - t / 0.24;
       fx.glitchStrength = Number(p.toFixed(3));
       fx.zoomBoost = Number((1 + p * 0.08).toFixed(3));
+    } else if (transition === 'slide-left' && t < 0.24) {
+      const p = 1 - t / 0.24;
+      const ease = p * p * p;
+      fx.slideX = Number((ease * 0.18).toFixed(3));
+      fx.zoomBoost = Number((1 + ease * 0.08).toFixed(3));
+    } else if (transition === 'film-burn' && t < 0.30) {
+      const p = t / 0.30;
+      // Bell-like warm orange light leak peaking near 0.08s
+      const leak = Math.sin(Math.min(1, p) * Math.PI) * (1 - p * 0.35);
+      fx.filmBurnAlpha = Number(Math.max(0, Math.min(0.88, leak * 0.9)).toFixed(3));
+      fx.zoomBoost = Number((1 + (1 - p) * 0.04).toFixed(3));
+    } else if (transition === 'zoom-blur' && t < 0.26) {
+      const p = 1 - t / 0.26;
+      fx.zoomBoost = Number((1 + p * p * 0.26).toFixed(3));
+      fx.flashWhiteAlpha = Number((p * 0.12).toFixed(3));
     }
   }
 
@@ -405,8 +451,8 @@ export function computeBgmDuckMultiplier(
 }
 
 const VALID_COLOR_GRADES = new Set<ColorGradeId>(['none', 'cinema', 'punch', 'warm-ugc', 'noir-drama', 'cyber-gaming']);
-const VALID_TRANSITIONS = new Set<TransitionId>(['none', 'flash-white', 'flash-black', 'whip-zoom', 'crossfade', 'glitch-rgb']);
-const VALID_SFX_PACKS = new Set<SfxPackId>(['none', 'subtle', 'hype', 'cinema', 'gaming']);
+const VALID_TRANSITIONS = new Set<TransitionId>(['none', 'flash-white', 'flash-black', 'whip-zoom', 'crossfade', 'glitch-rgb', 'slide-left', 'film-burn', 'zoom-blur']);
+const VALID_SFX_PACKS = new Set<SfxPackId>(['none', 'subtle', 'hype', 'cinema', 'gaming', 'comedy', 'podcast']);
 const VALID_HOOK_STYLES = new Set<HookStyle>(['glass', 'accent', 'minimal', 'impact-bar', 'pill-marker', 'cinema-stack']);
 const VALID_FONTS = new Set<OverlayFontId>(['jakarta', 'montserrat', 'poppins', 'anton', 'bebas']);
 const VALID_CAPTION_STYLES = new Set<CaptionStyle>(['bold-pop', 'clean-editorial', 'box-highlight', 'karaoke-amber']);

@@ -111,9 +111,15 @@ interface InspectorPanelProps {
 
 const SFX_PREVIEW_BUTTONS: Array<{ kind: SfxKind; label: string }> = [
   { kind: 'whoosh', label: 'Whoosh' },
+  { kind: 'swoosh-down', label: 'Swoosh↓' },
   { kind: 'boom', label: 'Boom' },
-  { kind: 'flash', label: 'Flash' },
+  { kind: 'vine-boom', label: 'Vine' },
+  { kind: 'bass-drop', label: 'Drop' },
+  { kind: 'ding', label: 'Ding' },
   { kind: 'pop', label: 'Pop' },
+  { kind: 'tick', label: 'Tick' },
+  { kind: 'shutter', label: 'Shutter' },
+  { kind: 'record-scratch', label: 'Scratch' },
   { kind: 'glitch', label: 'Glitch' },
   { kind: 'riser', label: 'Riser' },
 ];
@@ -452,11 +458,96 @@ export const InspectorPanel = memo(function InspectorPanel({
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-1">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10.5px] text-[#6E7685]">
+                  <span>Film Grain / Tekstur</span>
+                  <span className="font-mono text-[#F4F5F7] tabular-nums">
+                    {Math.round((project.filmGrain ?? 0) * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.35}
+                  step={0.01}
+                  value={project.filmGrain ?? 0}
+                  onChange={(e) => onUpdateProject({ filmGrain: Number(e.target.value) })}
+                  aria-label="Intensitas Film Grain"
+                  className="studio-slider w-full"
+                />
+              </div>
+
+              {/* Fine Color Sliders */}
+              <div className="space-y-1.5 rounded-md border border-[#232730] bg-[#14161B] p-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium text-[#9CA3B0]">Koreksi Warna Halus</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateProject({ brightness: 1, contrast: 1, saturation: 1 })
+                    }
+                    className="text-[9.5px] text-[#6E7685] hover:text-[#FF8A5C]"
+                  >
+                    Reset
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-[9.5px] text-[#9CA3B0]">
+                  <label className="space-y-0.5">
+                    <span className="flex justify-between font-mono tabular-nums">
+                      <span>Terang</span>
+                      <span>{Math.round(((project.brightness ?? 1) - 1) * 100)}%</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.75}
+                      max={1.25}
+                      step={0.02}
+                      value={project.brightness ?? 1}
+                      onChange={(e) => onUpdateProject({ brightness: Number(e.target.value) })}
+                      aria-label="Kecerahan"
+                      className="studio-slider w-full"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="flex justify-between font-mono tabular-nums">
+                      <span>Kontras</span>
+                      <span>{Math.round(((project.contrast ?? 1) - 1) * 100)}%</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.75}
+                      max={1.35}
+                      step={0.02}
+                      value={project.contrast ?? 1}
+                      onChange={(e) => onUpdateProject({ contrast: Number(e.target.value) })}
+                      aria-label="Kontras"
+                      className="studio-slider w-full"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="flex justify-between font-mono tabular-nums">
+                      <span>Saturasi</span>
+                      <span>{Math.round(((project.saturation ?? 1) - 1) * 100)}%</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1.6}
+                      step={0.05}
+                      value={project.saturation ?? 1}
+                      onChange={(e) => onUpdateProject({ saturation: Number(e.target.value) })}
+                      aria-label="Saturasi"
+                      className="studio-slider w-full"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1">
                 <button
                   type="button"
                   onClick={() => onUpdateProject({ letterboxBars: !project.letterboxBars })}
-                  className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                  className={`rounded border px-1 py-1 text-[9.5px] font-medium transition-colors ${
                     project.letterboxBars
                       ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
                       : 'border-[#232730] bg-[#181B21] text-[#9CA3B0]'
@@ -467,24 +558,41 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <button
                   type="button"
                   onClick={() => onUpdateProject({ showProgressBar: !project.showProgressBar })}
-                  className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                  className={`rounded border px-1 py-1 text-[9.5px] font-medium transition-colors ${
                     project.showProgressBar
                       ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
                       : 'border-[#232730] bg-[#181B21] text-[#9CA3B0]'
                   }`}
                 >
-                  Progress Bar
+                  Bar
                 </button>
                 <button
                   type="button"
                   onClick={() => onUpdateProject({ cutShake: !project.cutShake })}
-                  className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                  className={`rounded border px-1 py-1 text-[9.5px] font-medium transition-colors ${
                     project.cutShake
                       ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
                       : 'border-[#232730] bg-[#181B21] text-[#9CA3B0]'
                   }`}
                 >
-                  Shake Cut
+                  Shake
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedClip || !onUpdateClip}
+                  onClick={() => {
+                    if (selectedClip && onUpdateClip) {
+                      onUpdateClip(selectedClip.id, { flipX: !selectedClip.flipX });
+                    }
+                  }}
+                  title="Cerminkan klip secara horizontal"
+                  className={`rounded border px-1 py-1 text-[9.5px] font-medium transition-colors disabled:opacity-40 ${
+                    selectedClip?.flipX
+                      ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
+                      : 'border-[#232730] bg-[#181B21] text-[#9CA3B0]'
+                  }`}
+                >
+                  Mirror
                 </button>
               </div>
             </div>
@@ -1083,7 +1191,60 @@ export const InspectorPanel = memo(function InspectorPanel({
                 </div>
               )}
 
-              {/* 3 Non-Generic AI Hook Options tied to the opening Cue Sheet scene */}
+              {/* Opus-style Virality Score Breakdown */}
+              {typeof project.viralityScore === 'number' && (
+                <div
+                  data-testid="virality-score-card"
+                  className="space-y-2 rounded-md border border-[#232730] bg-[#14161B] p-2.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10.5px] font-semibold text-[#F4F5F7]">
+                      Skor Viralitas AI
+                    </span>
+                    <span
+                      className={`font-mono text-sm font-black tabular-nums ${
+                        project.viralityScore >= 80
+                          ? 'text-[#4ADE80]'
+                          : project.viralityScore >= 65
+                            ? 'text-[#FFD93D]'
+                            : 'text-[#F97316]'
+                      }`}
+                    >
+                      {project.viralityScore}
+                      <span className="text-[10px] font-medium text-[#6E7685]">/99</span>
+                    </span>
+                  </div>
+                  {project.scoreBreakdown && (
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                      {(
+                        [
+                          { label: 'Hook', val: project.scoreBreakdown.hook },
+                          { label: 'Pacing', val: project.scoreBreakdown.pacing },
+                          { label: 'Emosi', val: project.scoreBreakdown.emotion },
+                          { label: 'Kejelasan', val: project.scoreBreakdown.clarity },
+                        ] as const
+                      ).map((m) => (
+                        <div key={m.label} className="space-y-0.5">
+                          <div className="flex justify-between text-[9.5px] text-[#9CA3B0]">
+                            <span>{m.label}</span>
+                            <span className="font-mono text-[#E2E8F0] tabular-nums">{m.val}</span>
+                          </div>
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-[#232730]">
+                            <div
+                              className={`h-full rounded-full ${
+                                m.val >= 80 ? 'bg-[#22C55E]' : m.val >= 65 ? 'bg-[#FACC15]' : 'bg-[#FF5A1F]'
+                              }`}
+                              style={{ width: `${Math.max(8, Math.min(100, m.val))}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Scored AI Hook Options tied to the opening Cue Sheet scene */}
               {Array.isArray(project.hookOptions) && project.hookOptions.length > 0 && (
                 <div
                   data-testid="hook-options-list"
@@ -1094,19 +1255,26 @@ export const InspectorPanel = memo(function InspectorPanel({
                   </span>
                   {project.hookOptions.map((opt, idx) => {
                     const isActive = project.hookText.trim() === opt.trim();
+                    const scored = project.scoredHooks?.find((h) => h.text.trim() === opt.trim());
                     return (
                       <button
                         key={idx}
                         type="button"
                         data-testid={`hook-option-chip-${idx}`}
                         onClick={() => onUpdateProject({ hookText: opt, showHookBanner: true })}
-                        className={`block w-full rounded border px-2 py-1 text-left text-[10.5px] leading-snug transition-colors ${
+                        className={`block w-full rounded border px-2 py-1.5 text-left text-[10.5px] leading-snug transition-colors ${
                           isActive
                             ? 'border-[#FF5A1F] bg-[#FF5A1F]/16 font-semibold text-[#FFD7C7]'
                             : 'border-[#232730] bg-[#181B21] text-[#D4D8E0] hover:border-[#FF5A1F]/60'
                         }`}
                       >
-                        {opt}
+                        <span className="block">{opt}</span>
+                        {scored && (
+                          <span className="mt-0.5 flex items-center justify-between font-mono text-[9px] text-[#9CA3B0]">
+                            <span className="truncate">{scored.angle}</span>
+                            <span className="shrink-0 text-[#4ADE80]">{scored.score}/99</span>
+                          </span>
+                        )}
                       </button>
                     );
                   })}

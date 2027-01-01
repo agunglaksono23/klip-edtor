@@ -61,11 +61,15 @@ test('snapClipsToBeats aligns non-bumper clip cuts to nearby beats and leaves bu
   assert.equal(out.clips[1].endTime, 4); // bumper untouched
 });
 
-test('scoreHookText rewards punchy hooks and penalizes slow greetings', () => {
+test('scoreHookText rewards punchy hooks and penalizes slow greetings and clichés', () => {
   const strong = scoreHookText('Jangan skip! 3 fakta rahasia yang bikin semua kaget?');
+  const indonesianTrigger = scoreHookText('Detik ketahuan langsung plot twist kacau banget!');
+  const cliche = scoreHookText('Momen seru behind the scenes wajib tonton sekarang');
   const weak = scoreHookText('Halo guys selamat malam di video ini kita akan membahas tentang sesuatu yang cukup panjang sekali');
   assert.ok(strong.score >= 80, `Expected strong hook >= 80, got ${strong.score}`);
   assert.equal(strong.label, 'Kuat');
+  assert.ok(indonesianTrigger.score >= 80, `Expected Indonesian trigger hook >= 80, got ${indonesianTrigger.score}`);
+  assert.ok(cliche.score < indonesianTrigger.score - 20, `Expected cliché (${cliche.score}) heavily penalized vs trigger (${indonesianTrigger.score})`);
   assert.ok(weak.score < 56, `Expected weak hook < 56, got ${weak.score}`);
   assert.equal(weak.label, 'Lemah');
 });

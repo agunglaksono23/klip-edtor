@@ -98,3 +98,47 @@ test('sanitizeJsonText strips fences and surrounding prose', () => {
   assert.equal(sanitizeJsonText('```json\n{"ok":true}\n```'), '{"ok":true}');
   assert.equal(sanitizeJsonText('Berikut hasilnya: {"a":1} selesai'), '{"a":1}');
 });
+
+test('normalizeSubtitleRows clamps overlapping intervals and drops echo noise rows', () => {
+  const subs = normalizeSubtitleRows(
+    [
+      { start: 0, end: 3.0, text: '...Halo dunia!' },
+      { start: 2.5, end: 4.5, text: 'Halo dunia' }, // duplicate echo dropped
+      { start: 2.8, end: 5.0, text: 'Lanjut cerita seru' }, // overlaps prev end (3.0)
+      { start: 5.2, end: 6.0, text: '---' }, // non-alphanumeric noise dropped
+    ],
+    10,
+    []
+  );
+  assert.equal(subs.length, 2);
+  assert.equal(subs[0].text, 'Halo dunia!');
+  assert.ok(subs[0].end <= subs[1].start - 0.02, `Expected clamped overlap, got ${subs[0].end} vs ${subs[1].start}`);
+});
+
+test('sanitizeScanResponse preserves viralityScore, scoreBreakdown, and scrubbed scoredHooks', () => {
+  const cleaned = sanitizeScanResponse(
+    {
+      overallSummary: 'Bagus',
+      suggestedHook: '3 detik bikin kaget',
+      hookOptions: ['Opsi 1', 'Opsi 2'],
+      viralityScore: 120,
+      scoreBreakdown: { hook: 91, pacing: -5, emotion: 84, clarity: 78 },
+      scoredHooks: [
+        { text: 'Jangan spoiler rahasia ini', angle: 'Controversy', score: 92 },
+        { text: 'Cek ini sekarang', angle: 'Curiosity', score: 74 },
+      ],
+      cueSheet: [],
+      assets: [{ id: 'v1', category: 'hook', hasBakedSubtitles: false, visualSummary: 'Keren', orderRank: 1, matchesBrief: true }],
+    },
+    [{ id: 'v1', duration: 12 }],
+    ['spoiler']
+  );
+  assert.equal(cleaned.viralityScore, 99);
+  assert.deepEqual(cleaned.scoreBreakdown, { hook: 91, pacing: 10, emotion: 84, clarity: 78 });
+  const sh = cleaned.scoredHooks as Array<{ text: string; angle: string; score: number }>;
+  assert.equal(sh.length, 2);
+  assert.equal(sh[0].text, 'Jangan rahasia ini');
+  assert.equal(sh[0].angle, 'Controversy');
+  assert.equal(sh[0].score, 92);
+});
+

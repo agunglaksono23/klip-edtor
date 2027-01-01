@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   COLOR_GRADE_LIST,
   computeBgmDuckMultiplier,
+  computeColorFilterString,
   computeHookEntrance,
   computeTransitionFrameFx,
   describeViralStyle,
@@ -14,7 +15,7 @@ import {
   TRANSITION_LIST,
   VIRAL_STYLE_PRESETS,
 } from './viralStyles';
-import { resolveCtaSfx, resolveCutSfx } from './sfxEngine';
+import { resolveClimaxSfx, resolveCtaSfx, resolveCutSfx } from './sfxEngine';
 import type { SequenceProject } from '../types/clip';
 
 describe('viralStyles & pro FX engine', () => {
@@ -90,13 +91,41 @@ describe('viralStyles & pro FX engine', () => {
     assert.equal(computeBgmDuckMultiplier(false, false), 1);
 
     assert.equal(resolveCutSfx('cinema', 0, false), 'boom');
-    assert.equal(resolveCutSfx('cinema', 1, false), 'flash');
+    assert.equal(resolveCutSfx('cinema', 1, false), 'shutter');
+    assert.equal(resolveCutSfx('comedy', 0, false), 'record-scratch');
+    assert.equal(resolveCutSfx('comedy', 1, false), 'vine-boom');
+    assert.equal(resolveCutSfx('podcast', 0, false), 'ding');
+    assert.equal(resolveCutSfx('podcast', 1, false), 'tick');
     assert.equal(resolveCutSfx('cinema', 2, true), null);
     assert.equal(resolveCutSfx('none', 0, false), null);
-    assert.equal(resolveCtaSfx('cinema'), 'pop');
-    assert.equal(resolveCtaSfx('hype'), 'pop');
-    assert.equal(resolveCtaSfx('subtle'), 'whoosh');
+    assert.equal(resolveCtaSfx('cinema'), 'ding');
+    assert.equal(resolveCtaSfx('hype'), 'ding');
+    assert.equal(resolveCtaSfx('comedy'), 'pop');
+    assert.equal(resolveCtaSfx('podcast'), 'ding');
+    assert.equal(resolveCtaSfx('subtle'), 'ding');
     assert.equal(resolveCtaSfx('none'), null);
+    assert.equal(resolveClimaxSfx('comedy'), 'vine-boom');
+    assert.equal(resolveClimaxSfx('cinema'), 'bass-drop');
+    assert.equal(resolveClimaxSfx('podcast'), 'ding');
+    assert.equal(resolveClimaxSfx('gaming'), 'glitch');
+    assert.equal(resolveClimaxSfx('none'), null);
+  });
+
+  it('computes new slide-left, film-burn, zoom-blur transitions and fine color filters', () => {
+    const sl = computeTransitionFrameFx('slide-left', 0.02, 1, false, false);
+    assert.ok(sl.slideX > 0.1, `Expected positive slideX, got ${sl.slideX}`);
+
+    const burn = computeTransitionFrameFx('film-burn', 0.04, 1, false, false);
+    assert.ok(burn.filmBurnAlpha > 0.3, `Expected warm filmBurnAlpha, got ${burn.filmBurnAlpha}`);
+
+    const zb = computeTransitionFrameFx('zoom-blur', 0.02, 1, false, false);
+    assert.ok(zb.zoomBoost > 1.08, `Expected zoomBoost > 1.08, got ${zb.zoomBoost}`);
+
+    const combined = computeColorFilterString('cinema', 1.12, 1.15, 0.9);
+    assert.match(combined, /brightness\(1\.12\)/);
+    assert.match(combined, /contrast\(1\.15\)/);
+    assert.match(combined, /saturate\(0\.90\)/);
+    assert.equal(computeColorFilterString('none', 1, 1, 1), 'none');
   });
 
   it('sanitizes and clamps partial or out-of-range AI editDirection safely', () => {

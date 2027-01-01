@@ -27,6 +27,17 @@ const HOOK_POWER_WORDS = [
   'wajib',
   'paling',
   'akhirnya',
+  'nekat',
+  'kacau',
+  'ketahuan',
+  'langsung',
+  'plot twist',
+  'malah',
+  'sampai',
+  'berani',
+  'detik',
+  'kaget',
+  'bongkar',
   'secret',
   'never',
   'truth',
@@ -36,10 +47,20 @@ const HOOK_POWER_WORDS = [
   'wait',
 ];
 
+const HOOK_CLICHE_PATTERNS = [
+  /\bjangan lupa\b/i,
+  /\bnonton sekarang\b/i,
+  /\bwajib tonton\b/i,
+  /\bkeseruan\b/i,
+  /\bmomen seru\b/i,
+  /\bbehind the scenes\b/i,
+  /\bseru banget\b/i,
+];
+
 /**
  * Deterministic, 100% free local Hook Retention Scorer (0..100).
  * Evaluates brevity (3-second readability), numbers/specificity, curiosity/contrast words,
- * punctuation energy, and avoids weak generic greetings.
+ * punctuation energy, cliché penalties, and avoids weak generic greetings.
  */
 export function scoreHookText(rawText: string): HookScoreResult {
   const text = rawText.trim();
@@ -90,6 +111,13 @@ export function scoreHookText(rawText: string): HookScoreResult {
   if (/^(halo|hai|assalamualaikum|selamat (pagi|siang|sore|malam)|video ini|kali ini)\b/.test(lower)) {
     score -= 18;
     tips.unshift('Hindari sapaan pembuka — langsung masuk ke inti konflik/fakta');
+  }
+
+  // 6. Penalize generic filler clichés
+  const clicheHit = HOOK_CLICHE_PATTERNS.some((re) => re.test(lower));
+  if (clicheHit) {
+    score -= 16;
+    tips.unshift('Hindari frasa klise ("jangan lupa", "momen seru", "wajib tonton")');
   }
 
   const clamped = Math.max(10, Math.min(99, Math.round(score)));

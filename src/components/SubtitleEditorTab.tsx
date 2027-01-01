@@ -18,7 +18,12 @@ import type {
   SubtitleSegment,
   SubtitleSize,
 } from '../types/clip';
-import { OVERLAY_FONT_LIST } from '../utils/overlayStyles';
+import {
+  autoAssignHighlightWords,
+  OVERLAY_FONT_LIST,
+  removeFillerWordsFromSubtitles,
+  shiftSubtitles,
+} from '../utils/overlayStyles';
 
 interface SubtitleEditorTabProps {
   project: SequenceProject;
@@ -437,6 +442,64 @@ export function SubtitleEditorTab({
             Pecah 3 Kata
           </button>
         </div>
+
+        {/* Pro Subtitle Utility Tools (Descript / CapCut style) */}
+        <div className="grid grid-cols-4 gap-1">
+          <button
+            type="button"
+            disabled={project.subtitles.length === 0}
+            onClick={() => {
+              const res = removeFillerWordsFromSubtitles(project.subtitles);
+              onUpdateProject({ subtitles: res.subtitles });
+              setSrtNotice(
+                res.removedCount > 0
+                  ? `${res.removedCount} kata filler (eh/anu/umm) dibersihkan.`
+                  : 'Tidak ada kata filler yang perlu dihapus.'
+              );
+            }}
+            title="Hapus kata filler otomatis (eh, eee, anu, umm, hmm)"
+            className="rounded border border-[#232730] bg-[#14171D] px-1 py-1 text-[9.5px] font-medium text-[#CBD5E1] hover:border-[#FF5A1F] hover:text-white disabled:opacity-40"
+          >
+            Anti Filler
+          </button>
+          <button
+            type="button"
+            disabled={project.subtitles.length === 0}
+            onClick={() => {
+              const next = autoAssignHighlightWords(project.subtitles);
+              onUpdateProject({ subtitles: next });
+              setSrtNotice('Kata penting otomatis disorot di setiap baris.');
+            }}
+            title="Pilih otomatis 1 kata paling berdampak di setiap baris"
+            className="rounded border border-[#232730] bg-[#14171D] px-1 py-1 text-[9.5px] font-medium text-[#CBD5E1] hover:border-[#FF5A1F] hover:text-white disabled:opacity-40"
+          >
+            Auto Sorot
+          </button>
+          <button
+            type="button"
+            disabled={project.subtitles.length === 0}
+            onClick={() => {
+              onUpdateProject({ subtitles: shiftSubtitles(project.subtitles, -0.2) });
+              setSrtNotice('Timing subtitle dimajukan -0.2 detik.');
+            }}
+            title="Majukan semua subtitle 0.2 detik lebih awal"
+            className="rounded border border-[#232730] bg-[#14171D] px-1 py-1 font-mono text-[9.5px] font-medium text-[#CBD5E1] hover:border-[#FF5A1F] hover:text-white disabled:opacity-40"
+          >
+            -0.2s
+          </button>
+          <button
+            type="button"
+            disabled={project.subtitles.length === 0}
+            onClick={() => {
+              onUpdateProject({ subtitles: shiftSubtitles(project.subtitles, 0.2) });
+              setSrtNotice('Timing subtitle dimundurkan +0.2 detik.');
+            }}
+            title="Mundurkan semua subtitle 0.2 detik lebih lambat"
+            className="rounded border border-[#232730] bg-[#14171D] px-1 py-1 font-mono text-[9.5px] font-medium text-[#CBD5E1] hover:border-[#FF5A1F] hover:text-white disabled:opacity-40"
+          >
+            +0.2s
+          </button>
+        </div>
       </div>
 
       {/* Clear baked-subtitle lock notice */}
@@ -557,6 +620,18 @@ export function SubtitleEditorTab({
             title="Huruf besar semua (gaya Hormozi)"
           >
             AA
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdateProject({ subtitleAutoEmoji: !project.subtitleAutoEmoji })}
+            className={`shrink-0 rounded-md border px-1.5 py-1 text-[11px] leading-none ${
+              project.subtitleAutoEmoji
+                ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFD93D]'
+                : 'border-[#232730] bg-[#181B21] text-[#6E7685]'
+            }`}
+            title="Tambahkan emoji otomatis pada kata kunci viral"
+          >
+            Emoji
           </button>
         </div>
       </div>

@@ -280,6 +280,181 @@ export function triggerSfxOnContext(
     });
     return;
   }
+
+  if (kind === 'vine-boom') {
+    // Iconic deep punchline/reaction bass thud with slight saturated harmonic growl
+    const dur = 0.85;
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(118, t0);
+    sub.frequency.exponentialRampToValueAtTime(34, t0 + dur * 0.72);
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.001, t0);
+    sg.gain.linearRampToValueAtTime(0.95 * gainScale, t0 + 0.012);
+    sg.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    sub.connect(sg);
+    sg.connect(destination);
+    sub.start(t0);
+    sub.stop(t0 + dur + 0.04);
+
+    const grit = ctx.createOscillator();
+    grit.type = 'sawtooth';
+    grit.frequency.setValueAtTime(92, t0);
+    grit.frequency.exponentialRampToValueAtTime(42, t0 + 0.38);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(460, t0);
+    lp.frequency.exponentialRampToValueAtTime(120, t0 + 0.38);
+    const gg = ctx.createGain();
+    gg.gain.setValueAtTime(0.001, t0);
+    gg.gain.linearRampToValueAtTime(0.28 * gainScale, t0 + 0.01);
+    gg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.42);
+    grit.connect(lp);
+    lp.connect(gg);
+    gg.connect(destination);
+    grit.start(t0);
+    grit.stop(t0 + 0.45);
+    return;
+  }
+
+  if (kind === 'ding') {
+    // Bright crystal bell ping for tips, stats, reveals, and CTA highlights
+    const freqs = [1318.5, 2637];
+    freqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, t0);
+      const gain = ctx.createGain();
+      const amp = idx === 0 ? 0.42 : 0.16;
+      const decay = idx === 0 ? 0.58 : 0.3;
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(amp * gainScale, t0 + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + decay);
+      osc.connect(gain);
+      gain.connect(destination);
+      osc.start(t0);
+      osc.stop(t0 + decay + 0.03);
+    });
+    return;
+  }
+
+  if (kind === 'swoosh-down') {
+    // Reverse downward exit sweep for transitions & zoom-outs
+    const dur = 0.32;
+    const src = ctx.createBufferSource();
+    src.buffer = createNoiseBuffer(ctx, dur);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.setValueAtTime(1.5, t0);
+    bp.frequency.setValueAtTime(3400, t0);
+    bp.frequency.exponentialRampToValueAtTime(220, t0 + dur);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, t0);
+    gain.gain.linearRampToValueAtTime(0.58 * gainScale, t0 + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(bp);
+    bp.connect(gain);
+    gain.connect(destination);
+    src.start(t0);
+    src.stop(t0 + dur + 0.02);
+    return;
+  }
+
+  if (kind === 'shutter') {
+    // Dual mechanical camera shutter snap for freeze-frame / photo reveal
+    [0, 0.07].forEach((off, idx) => {
+      const dur = 0.055;
+      const src = ctx.createBufferSource();
+      src.buffer = createNoiseBuffer(ctx, dur);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(2.2, t0 + off);
+      bp.frequency.setValueAtTime(idx === 0 ? 3100 : 2200, t0 + off);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.65 * gainScale, t0 + off);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + off + dur);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(destination);
+      src.start(t0 + off);
+      src.stop(t0 + off + dur + 0.02);
+    });
+    return;
+  }
+
+  if (kind === 'bass-drop') {
+    // Dramatic sub-bass drop for plot twist or climax payoff
+    const dur = 0.92;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(210, t0);
+    osc.frequency.exponentialRampToValueAtTime(28, t0 + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, t0);
+    g.gain.linearRampToValueAtTime(0.88 * gainScale, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    osc.connect(g);
+    g.connect(destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.04);
+
+    const air = ctx.createBufferSource();
+    air.buffer = createNoiseBuffer(ctx, 0.4);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(1600, t0);
+    lp.frequency.exponentialRampToValueAtTime(180, t0 + 0.38);
+    const ag = ctx.createGain();
+    ag.gain.setValueAtTime(0.32 * gainScale, t0);
+    ag.gain.exponentialRampToValueAtTime(0.001, t0 + 0.4);
+    air.connect(lp);
+    lp.connect(ag);
+    ag.connect(destination);
+    air.start(t0);
+    air.stop(t0 + 0.42);
+    return;
+  }
+
+  if (kind === 'tick') {
+    // Crisp wooden/UI micro-tick for podcast emphasis and list counters
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1450, t0);
+    osc.frequency.exponentialRampToValueAtTime(620, t0 + 0.032);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.45 * gainScale, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.04);
+    osc.connect(g);
+    g.connect(destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.05);
+    return;
+  }
+
+  if (kind === 'record-scratch') {
+    // Classic vinyl stop/scratch sound for comedy plot-twist freeze cuts
+    const dur = 0.28;
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(860, t0);
+    osc.frequency.exponentialRampToValueAtTime(240, t0 + 0.09);
+    osc.frequency.exponentialRampToValueAtTime(1020, t0 + 0.16);
+    osc.frequency.exponentialRampToValueAtTime(110, t0 + dur);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.setValueAtTime(3.2, t0);
+    bp.frequency.setValueAtTime(1400, t0);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, t0);
+    g.gain.linearRampToValueAtTime(0.42 * gainScale, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    osc.connect(bp);
+    bp.connect(g);
+    g.connect(destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.03);
+    return;
+  }
 }
 
 export function playLiveSfx(kind: SfxKind, volume = 0.72): void {
@@ -317,5 +492,19 @@ export function resolveCutSfx(
  */
 export function resolveCtaSfx(packId: SfxPackId | undefined): SfxKind | null {
   if (!packId || packId === 'none') return null;
-  return packId === 'cinema' || packId === 'hype' ? 'pop' : 'whoosh';
+  if (packId === 'podcast' || packId === 'subtle') return 'ding';
+  if (packId === 'comedy') return 'pop';
+  return packId === 'cinema' || packId === 'hype' ? 'ding' : 'whoosh';
+}
+
+/**
+ * Accent sting for climax/reaction cue-sheet cuts.
+ */
+export function resolveClimaxSfx(packId: SfxPackId | undefined): SfxKind | null {
+  if (!packId || packId === 'none') return null;
+  if (packId === 'comedy') return 'vine-boom';
+  if (packId === 'cinema') return 'bass-drop';
+  if (packId === 'podcast') return 'ding';
+  if (packId === 'gaming') return 'glitch';
+  return 'boom';
 }

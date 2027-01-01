@@ -209,6 +209,33 @@ async function decodeFileAudioBuffer(file: File): Promise<AudioBuffer> {
 }
 
 /**
+ * Lightweight speech-clarity pre-filter inside OfflineAudioContext:
+ * - High-pass 110 Hz suppresses low-end BGM rumble / bass boom
+ * - Gentle +3.5 dB peaking boost at 2.6 kHz lifts Indonesian consonants (s/t/k/p/f)
+ * - Soft headroom gain avoids clipping loud reactions
+ */
+function createSpeechClarityChain(offline: OfflineAudioContext): AudioNode {
+  const hp = offline.createBiquadFilter();
+  hp.type = 'highpass';
+  hp.frequency.value = 110;
+  hp.Q.value = 0.7;
+
+  const presence = offline.createBiquadFilter();
+  presence.type = 'peaking';
+  presence.frequency.value = 2600;
+  presence.Q.value = 0.9;
+  presence.gain.value = 3.5;
+
+  const headroom = offline.createGain();
+  headroom.gain.value = 0.9;
+
+  hp.connect(presence);
+  presence.connect(headroom);
+  headroom.connect(offline.destination);
+  return hp;
+}
+
+/**
  * Extracts up to `maxSeconds` of audio from a local video/audio file
  * (optionally sliced to `[startSec, endSec]`), preferring crisp 16 kHz mono WAV
  * so Indonesian speech stays accurate while staying under server body limits.
@@ -234,14 +261,11 @@ export async function extractAudioWav16kBase64(
       : rawDur;
   const durationSec = Math.min(maxSeconds, Math.max(0.5, end - start));
 
-  // Keep WAV <= 2.4 MB (~3.2 MB base64) to stay safely under Vercel's 4.5 MB serverless limit
-  const MAX_RAW_BYTES = 2_400_000;
+  // Keep WAV <= 2.9 MB (~3.86 MB base64) so clips up to ~90s stay crisp at 16 kHz mono
+  const MAX_RAW_BYTES = 2_900_000;
   let targetRate = 16000;
   if (durationSec * 16000 * 2 > MAX_RAW_BYTES) {
     targetRate = 12000;
-  }
-  if (durationSec * targetRate * 2 > MAX_RAW_BYTES) {
-    targetRate = 8000;
   }
   const safeDuration = Math.min(
     durationSec,
@@ -252,7 +276,8 @@ export async function extractAudioWav16kBase64(
   const offline = new OfflineAudioContext(1, frameCount, targetRate);
   const source = offline.createBufferSource();
   source.buffer = decoded;
-  source.connect(offline.destination);
+  const inputNode = createSpeechClarityChain(offline);
+  source.connect(inputNode);
   source.start(0, start, safeDuration);
 
   const rendered = await offline.startRendering();
@@ -381,14 +406,11 @@ export async function extractClipSequenceAudioWavBase64(
   );
   const durationSec = Math.min(maxTotalSeconds, Math.max(0.5, totalTimelineSec));
 
-  // Keep WAV <= 2.4 MB (~3.2 MB base64) with 16k/12k/8k step-down for Vercel 4.5 MB safety
-  const MAX_RAW_BYTES = 2_400_000;
+  // Keep WAV <= 2.9 MB (~3.86 MB base64) so clips stay crisp at 16 kHz mono instead of degrading to 8 kHz
+  const MAX_RAW_BYTES = 2_900_000;
   let targetRate = 16000;
   if (durationSec * 16000 * 2 > MAX_RAW_BYTES) {
     targetRate = 12000;
-  }
-  if (durationSec * targetRate * 2 > MAX_RAW_BYTES) {
-    targetRate = 8000;
   }
   const safeDuration = Math.min(
     durationSec,
@@ -396,6 +418,7 @@ export async function extractClipSequenceAudioWavBase64(
   );
   const frameCount = Math.max(1, Math.ceil(safeDuration * targetRate));
   const offline = new OfflineAudioContext(1, frameCount, targetRate);
+  const clarityBus = createSpeechClarityChain(offline);
 
   let cursor = 0;
   let scheduledAny = false;
@@ -431,7 +454,7 @@ export async function extractClipSequenceAudioWavBase64(
     const gain = offline.createGain();
     gain.gain.value = Math.max(0, Math.min(1, clip.volume));
     src.connect(gain);
-    gain.connect(offline.destination);
+    gain.connect(clarityBus);
     src.start(cursor, clipStart, writeDur * speed);
     scheduledAny = true;
     cursor += effDur;

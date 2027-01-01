@@ -9,6 +9,7 @@ import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 var PRO_MODEL = "gemini-helium";
 var FAST_MODEL = "gemini-3.5-flash-lite";
+var TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
 var ALLOWED_PRESETS = /* @__PURE__ */ new Set([
   "hormozi",
   "cinema-film",
@@ -54,6 +55,8 @@ function hasGeminiApiKey() {
 }
 var cachedClient = null;
 var cachedKey;
+var cachedAudioClient = null;
+var cachedAudioKey;
 function getGeminiClient() {
   const apiKey = readGeminiApiKey();
   if (!apiKey) {
@@ -67,6 +70,21 @@ function getGeminiClient() {
     });
   }
   return cachedClient;
+}
+function getAudioGeminiClient() {
+  const apiKey = readGeminiApiKey();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY_MISSING");
+  }
+  if (!cachedAudioClient || cachedAudioKey !== apiKey) {
+    cachedAudioKey = apiKey;
+    cachedAudioClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+  }
+  return cachedAudioClient;
 }
 function mapGeminiError(err, context = "memproses permintaan AI") {
   const raw = err instanceof Error ? err.message : String(err);
@@ -299,8 +317,8 @@ function normalizeSubtitleRows(rawSubs, maxDuration, bannedWords = []) {
   for (const item of rawSubs) {
     if (!item || typeof item !== "object") continue;
     const obj = item;
-    const cleanText = scrubServerText(String(obj.text ?? "").trim(), bannedWords);
-    if (!cleanText) continue;
+    const cleanText = scrubServerText(String(obj.text ?? "").trim(), bannedWords).replace(/^[\s.,!?;:\-–—]+|[\s\-–—]+$/g, "").trim();
+    if (!cleanText || !/[\p{L}\p{N}]/u.test(cleanText)) continue;
     const rawStart = Number(obj.start);
     const rawEnd = Number(obj.end);
     if (!Number.isFinite(rawStart) || rawStart >= cap - 0.15) continue;
@@ -317,7 +335,27 @@ function normalizeSubtitleRows(rawSubs, maxDuration, bannedWords = []) {
       ...highlightRaw ? { highlightWord: highlightRaw } : {}
     });
   }
-  return rows.sort((a, b) => a.start - b.start).slice(0, 120);
+  rows.sort((a, b) => a.start - b.start || a.end - b.end);
+  const deduped = [];
+  const norm = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, "").replace(/\s+/g, " ").trim();
+  for (const row of rows) {
+    const prev = deduped[deduped.length - 1];
+    if (prev) {
+      if (norm(prev.text) === norm(row.text) && row.start - prev.end < 0.4) {
+        prev.end = Number(Math.max(prev.end, row.end).toFixed(2));
+        continue;
+      }
+      if (prev.end > row.start) {
+        const clampedEnd = Number(Math.max(prev.start + 0.12, row.start - 0.03).toFixed(2));
+        prev.end = clampedEnd;
+      }
+      if (row.start < prev.start + 0.08 && row.end <= prev.end + 0.08) {
+        continue;
+      }
+    }
+    deduped.push(row);
+  }
+  return deduped.slice(0, 140);
 }
 function sanitizeScanResponse(parsed, inputAssets, bannedWords) {
   const assetDurMap = new Map(
@@ -379,6 +417,30 @@ function sanitizeScanResponse(parsed, inputAssets, bannedWords) {
       bannedWords
     )
   } : parsed.editDirection;
+  const clampScore = (v, fallback) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(10, Math.min(99, Math.round(n)));
+  };
+  const viralityScore = parsed.viralityScore !== void 0 ? clampScore(parsed.viralityScore, 75) : void 0;
+  const rawBd = parsed.scoreBreakdown && typeof parsed.scoreBreakdown === "object" ? parsed.scoreBreakdown : null;
+  const scoreBreakdown = rawBd ? {
+    hook: clampScore(rawBd.hook, viralityScore ?? 75),
+    pacing: clampScore(rawBd.pacing, viralityScore ?? 75),
+    emotion: clampScore(rawBd.emotion, viralityScore ?? 75),
+    clarity: clampScore(rawBd.clarity, viralityScore ?? 75)
+  } : void 0;
+  const rawScoredHooks = Array.isArray(parsed.scoredHooks) ? parsed.scoredHooks.map((item) => {
+    if (!item || typeof item !== "object") return null;
+    const o = item;
+    const text = scrubServerText(String(o.text ?? "").trim(), bannedWords);
+    if (text.length < 4) return null;
+    return {
+      text,
+      angle: String(o.angle ?? "Hook Viral").trim().slice(0, 32),
+      score: clampScore(o.score, 80)
+    };
+  }).filter((x) => Boolean(x)).slice(0, 4) : void 0;
   const selectedConcept = parsed.selectedConcept ? scrubServerText(String(parsed.selectedConcept).trim(), bannedWords).slice(0, 100) : void 0;
   return {
     ...parsed,
@@ -389,6 +451,9 @@ function sanitizeScanResponse(parsed, inputAssets, bannedWords) {
     cueSheet,
     assets,
     editDirection,
+    ...viralityScore !== void 0 ? { viralityScore } : {},
+    ...scoreBreakdown ? { scoreBreakdown } : {},
+    ...rawScoredHooks && rawScoredHooks.length > 0 ? { scoredHooks: rawScoredHooks } : {},
     ...selectedConcept ? { selectedConcept } : {}
   };
 }
@@ -417,8 +482,8 @@ function extractCitationSources(interaction) {
 }
 
 // api/_lib/handlers.ts
-var MAX_SCAN_JSON_BYTES = 42e5;
-var MAX_AUDIO_BASE64_BYTES = 36e5;
+var MAX_SCAN_JSON_BYTES = 48e5;
+var MAX_AUDIO_BASE64_BYTES = 42e5;
 function handleHealth(runtime) {
   return {
     status: 200,
@@ -428,7 +493,8 @@ function handleHealth(runtime) {
       runtime,
       models: {
         director: PRO_MODEL,
-        fast: FAST_MODEL
+        fast: FAST_MODEL,
+        transcribe: TRANSCRIBE_MODEL
       }
     }
   };
@@ -461,7 +527,9 @@ WAJIB ekstrak jika tertulis di brief:
 - materialSlots: semua daftar materi resmi yang disebut (Teaser, Klip, Reaksi, Official Bumper, dll).
 - requiredHashtags selalu diawali "#". Deteksi mode: universal, podcast, reaksi, film, gaming, affiliate, atau custom.`,
       input: rawBrief.trim().slice(0, 24e3),
-      generation_config: { thinking_level: "minimal" },
+      generation_config: {
+        thinking_level: rawBrief.trim().length > 1800 ? "low" : "minimal"
+      },
       store: false,
       response_format: {
         type: "text",
@@ -590,22 +658,20 @@ async function handleRewriteHook(rawBody) {
   const cast = formatCastList(castList, 12);
   const masterDirectives = formatMasterBriefDirectives(body);
   const ai = getGeminiClient();
-  const interaction = await withTimeout(
-    ai.interactions.create({
-      model: FAST_MODEL,
-      system_instruction: `Kamu spesialis hook viral video pendek Indonesia (TikTok, Reels, Shorts) kelas clipper pro.
+  const hookSysInstruction = `Kamu spesialis hook viral video pendek Indonesia (TikTok, Reels, Shorts) kelas clipper pro.
 Buat 4 hook pembuka tajam, natural, dan siap tampil di layar 3 detik pertama:
-1) Pola Kontras / Plot Twist (maks 8 kata)
-2) Pola In Media Res / Kalimat Langsung (maks 8 kata)
-3) Pola Curiosity Gap / Bikin Penasaran (maks 9 kata)
-4) Pola Spesifik / Reaksi Nyata (maks 9 kata)
+1) Plot Twist / Kontras (maks 8 kata)
+2) In Media Res / Dialog Langsung (maks 8 kata)
+3) Curiosity Gap / Bikin Penasaran (maks 9 kata)
+4) Spesifik / Reaksi Nyata (maks 9 kata)
 ATURAN WAJIB:
 - Sinkron 100% dengan brief, narasi, cast, tren live (jika ada), isi visual video (jika ada), dan mode kampanye.
 - Jika brief menetapkan "Kata Kunci WAJIB di Hook/Headline awal", SEMUA 4 hook WAJIB menyebut minimal salah satu kata kunci tersebut!
-- JANGAN tulis kalimat generik membosankan ("Jangan lupa tonton", "Video ini seru banget").
+- JANGAN tulis kalimat generik membosankan ("Jangan lupa", "Nonton sekarang", "Wajib tonton", "Keseruan", "Video ini seru banget").
 - JANGAN sebut atau selipkan kata/tag/@akun terlarang dan PATUHI seluruh LARANGAN CAMPAIGN.
-- Caption harus menyertakan pesan promosi wajib (bila ada), CTA wajib & hashtag wajib persis bila ada.`,
-      input: `Campaign: ${String(briefTitle || "-")}
+- Nilai setiap hook di "scoredHooks" (score 1..99 berdasarkan daya tahan retensi 3 detik pertama, kejelasan, dan kesesuaian brief).
+- Caption harus menyertakan pesan promosi wajib (bila ada), CTA wajib & hashtag wajib persis bila ada.`;
+  const hookInput = `Campaign: ${String(briefTitle || "-")}
 Mode Konten: ${String(mode || "universal")}
 Durasi Target: ${Number(minDuration) || 10}\u2013${Number(maxDuration) || 60} detik (Hook luar maks ${Number(maxHookPercent) || 40}%)
 Judul Klip: ${String(clipTitle || "-")}
@@ -623,40 +689,94 @@ Referensi Hook Brief: ${refHooks.length ? refHooks.join(" | ") : "-"}
 Platform: ${String(platform || "TikTok, Instagram, Shorts")}
 Hashtag Wajib: ${reqTags.length ? reqTags.join(" ") : "-"}
 CTA Wajib: ${String(requiredCta || "-")}
-KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ") : "-"}`,
-      generation_config: { thinking_level: "minimal" },
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            hooks: { type: "array", items: { type: "string" } },
-            caption: { type: "string" },
-            suggestedHashtags: { type: "array", items: { type: "string" } }
-          },
-          required: ["hooks", "caption"]
-        }
-      }
-    }),
-    18e3
-  );
-  const rawText = interaction.output_text ?? "";
+KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ") : "-"}`;
+  const hookFormat = {
+    type: "text",
+    mime_type: "application/json",
+    schema: {
+      type: "object",
+      properties: {
+        hooks: { type: "array", items: { type: "string" } },
+        scoredHooks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              text: { type: "string" },
+              angle: { type: "string" },
+              score: { type: "integer" }
+            },
+            required: ["text", "angle", "score"]
+          }
+        },
+        caption: { type: "string" },
+        suggestedHashtags: { type: "array", items: { type: "string" } }
+      },
+      required: ["hooks", "caption"]
+    }
+  };
+  let rawText = "";
+  let modelUsed = PRO_MODEL;
+  try {
+    const proRes = await withTimeout(
+      ai.interactions.create({
+        model: PRO_MODEL,
+        system_instruction: hookSysInstruction,
+        input: hookInput,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: hookFormat
+      }),
+      24e3
+    );
+    rawText = proRes.output_text ?? "";
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("API_KEY") || msg.includes("PERMISSION_DENIED") || msg.includes("403") || msg.includes("429")) {
+      throw err;
+    }
+    rawText = "";
+  }
+  if (!rawText.trim()) {
+    modelUsed = FAST_MODEL;
+    const fastRes = await withTimeout(
+      ai.interactions.create({
+        model: FAST_MODEL,
+        system_instruction: hookSysInstruction,
+        input: hookInput,
+        generation_config: { thinking_level: "minimal" },
+        store: false,
+        response_format: hookFormat
+      }),
+      18e3
+    );
+    rawText = fastRes.output_text ?? "";
+  }
   if (!rawText.trim()) {
     return { status: 502, body: { error: "Respons Gemini kosong saat membuat hook." } };
   }
   const parsed = JSON.parse(sanitizeJsonText(rawText));
-  const cleanHooks = Array.isArray(parsed.hooks) ? parsed.hooks.map((h) => scrubServerText(String(h ?? ""), bannedList)).filter((h) => h.length >= 4).slice(0, 4) : [];
+  const cleanScored = Array.isArray(parsed.scoredHooks) ? parsed.scoredHooks.map((item) => {
+    const text = scrubServerText(String(item?.text ?? ""), bannedList);
+    if (text.length < 4) return null;
+    const scoreNum = Number(item?.score);
+    return {
+      text,
+      angle: String(item?.angle ?? "Viral Hook").trim().slice(0, 32),
+      score: Number.isFinite(scoreNum) ? Math.max(20, Math.min(99, Math.round(scoreNum))) : 80
+    };
+  }).filter((x) => Boolean(x)).slice(0, 4) : [];
+  const cleanHooks = cleanScored.length > 0 ? cleanScored.map((h) => h.text) : Array.isArray(parsed.hooks) ? parsed.hooks.map((h) => scrubServerText(String(h ?? ""), bannedList)).filter((h) => h.length >= 4).slice(0, 4) : [];
   const cleanCaption = scrubServerText(String(parsed.caption ?? ""), bannedList);
   const cleanTags = normalizeHashtags(parsed.suggestedHashtags, bannedList, 8);
   return {
     status: 200,
     body: {
       hooks: cleanHooks,
+      ...cleanScored.length > 0 ? { scoredHooks: cleanScored } : {},
       caption: cleanCaption,
       suggestedHashtags: cleanTags,
-      modelUsed: FAST_MODEL,
+      modelUsed,
       latencyMs: Date.now() - t0
     }
   };
@@ -717,18 +837,16 @@ async function handleAnalyzeBrief(rawBody) {
     return msg.includes("GEMINI_API_KEY") || msg.includes("API_KEY") || msg.includes("PERMISSION_DENIED") || msg.includes("403");
   };
   if (isSubtitleOnly && audioBlock) {
-    const subSysInstruction = `Kamu transkriber subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate).
+    const subSysInstruction = `Kamu transkriber & time-aligner subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate).
 Tugas: transkripsikan SEMUA dialog, panggilan nama, seru, dan ucapan nyata dari audio ke subtitle pendek gaya viral.
 Aturan ketat:
 - Pecah 2\u20134 kata per baris dengan timestamp detik presisi (start, end) dalam rentang 0 sampai ${maxDuration.toFixed(1)} detik.
-- Tetap transkripsikan dialog singkat atau ucapan yang terdengar di balik musik latar / speaker / gema ruangan (mis. panggilan "Kerani!", "Woi!", tawa berucap, kalimat pendek).
-- Isi highlightWord dengan 1 kata paling berdampak di baris tersebut (opsional).
+- Jika tersedia TRANSKRIP VERBATIM acuan di prompt, WAJIB ikuti kata-kata yang diucapkan secara setia (JANGAN mengarang kata baru, JANGAN ganti nama tokoh!).
+- Pastikan setiap baris berurutan secara kronologis tanpa tumpang tindih (prev.end <= next.start).
+- Tetap transkripsikan dialog singkat di balik musik latar / speaker / gema ruangan (mis. panggilan nama, seruan, punchline).
+- Isi highlightWord dengan 1 kata paling berdampak di baris tersebut (bukan kata sambung seperti "yang", "dan", "di").
 - Kembalikan [] HANYA jika audio benar-benar musik instrumental murni atau hening tanpa satu kata pun.
 - Jangan mengulang kata beruntun tanpa alasan dan jangan menyalin instruksi brief ke subtitle.`;
-    const subPrompt = `Klip: ${String(sourceTitle || "Video")} (${maxDuration.toFixed(1)} detik)
-Mode: ${String(briefObj.mode || niche || "universal")}
-${castList.length ? `Nama tokoh / istilah acuan (ejaan benar): ${castList.join(", ")}` : ""}
-Transkripsikan seluruh ucapan nyata dalam audio terlampir beserta timestamp start/end yang akurat.`;
     const subFormat = {
       type: "text",
       mime_type: "application/json",
@@ -752,60 +870,105 @@ Transkripsikan seluruh ucapan nyata dalam audio terlampir beserta timestamp star
         required: ["subtitles"]
       }
     };
-    const subInputs = [audioBlock, { type: "text", text: subPrompt }];
-    let rawSubText = "";
-    let modelUsed = FAST_MODEL;
+    let verbatimTranscript = "";
+    let usedTranscribeStage = false;
     let firstErr = null;
     try {
-      const fastRes = await withTimeout(
-        ai.interactions.create({
-          model: FAST_MODEL,
-          system_instruction: subSysInstruction,
-          input: subInputs,
-          generation_config: { thinking_level: "minimal" },
-          store: false,
-          response_format: subFormat
+      const audioAi = getAudioGeminiClient();
+      const transcribeHint = castList.length ? `Transkripsikan seluruh dialog Bahasa Indonesia dalam audio ini secara verbatim dan akurat (termasuk ucapan singkat di balik musik latar). Daftar ejaan nama tokoh/istilah: ${castList.join(", ")}. Jangan tambahkan komentar.` : "Transkripsikan seluruh dialog Bahasa Indonesia dalam audio ini secara verbatim dan akurat (termasuk ucapan singkat atau seruan di balik musik latar). Jangan tambahkan komentar.";
+      const txRes = await withTimeout(
+        audioAi.interactions.create({
+          model: TRANSCRIBE_MODEL,
+          input: [audioBlock, { type: "text", text: transcribeHint }],
+          store: false
         }),
-        18e3
+        24e3
       );
-      rawSubText = fastRes.output_text ?? "";
+      const txText = (txRes.output_text ?? "").trim();
+      if (txText.length >= 2 && !/^(no speech|tidak ada ucapan|musik saja|silence|\[music\])/i.test(txText)) {
+        verbatimTranscript = txText.slice(0, 8e3);
+        usedTranscribeStage = true;
+      }
     } catch (err) {
       if (isFatalAuthOrQuotaError(err)) throw err;
       firstErr = err;
-      rawSubText = "";
     }
+    const subPrompt = `Klip: ${String(sourceTitle || "Video")} (${maxDuration.toFixed(1)} detik)
+Mode: ${String(briefObj.mode || niche || "universal")}
+${castList.length ? `Nama tokoh / istilah acuan (ejaan benar): ${castList.join(", ")}` : ""}
+${verbatimTranscript ? `TRANSKRIP VERBATIM ACUAN (dari model transkripsi audio khusus \u2014 cocokkan timestampnya ke audio!):
+"""
+${verbatimTranscript}
+"""
+Pecah transkrip verbatim di atas menjadi baris subtitle 2\u20134 kata dengan timestamp start/end akurat mengikuti suara pada audio terlampir.` : "Transkripsikan seluruh ucapan nyata dalam audio terlampir beserta timestamp start/end yang akurat."}`;
+    const subInputs = [audioBlock, { type: "text", text: subPrompt }];
     let normalizedSubs = [];
-    if (rawSubText.trim()) {
-      try {
-        const parsedFast = JSON.parse(sanitizeJsonText(rawSubText));
-        normalizedSubs = normalizeSubtitleRows(parsedFast.subtitles, maxDuration, bannedWords);
-      } catch {
-        normalizedSubs = [];
+    let modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${PRO_MODEL}` : PRO_MODEL;
+    try {
+      const proRes = await withTimeout(
+        ai.interactions.create({
+          model: PRO_MODEL,
+          system_instruction: subSysInstruction,
+          input: subInputs,
+          generation_config: { thinking_level: "low" },
+          store: false,
+          response_format: subFormat
+        }),
+        32e3
+      );
+      const proText = proRes.output_text ?? "";
+      if (proText.trim()) {
+        const parsedPro = JSON.parse(sanitizeJsonText(proText));
+        normalizedSubs = normalizeSubtitleRows(parsedPro.subtitles, maxDuration, bannedWords);
       }
+    } catch (err) {
+      if (isFatalAuthOrQuotaError(err)) throw err;
+      if (!firstErr) firstErr = err;
+      normalizedSubs = [];
     }
     if (normalizedSubs.length === 0) {
-      modelUsed = PRO_MODEL;
+      modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${FAST_MODEL}` : FAST_MODEL;
       try {
-        const proRes = await withTimeout(
+        const fastRes = await withTimeout(
           ai.interactions.create({
-            model: PRO_MODEL,
+            model: FAST_MODEL,
             system_instruction: subSysInstruction,
             input: subInputs,
             generation_config: { thinking_level: "minimal" },
             store: false,
             response_format: subFormat
           }),
-          22e3
+          24e3
         );
-        const proText = proRes.output_text ?? "";
-        if (proText.trim()) {
-          const parsedPro = JSON.parse(sanitizeJsonText(proText));
-          normalizedSubs = normalizeSubtitleRows(parsedPro.subtitles, maxDuration, bannedWords);
+        const fastText = fastRes.output_text ?? "";
+        if (fastText.trim()) {
+          const parsedFast = JSON.parse(sanitizeJsonText(fastText));
+          normalizedSubs = normalizeSubtitleRows(parsedFast.subtitles, maxDuration, bannedWords);
         }
       } catch (err) {
         if (isFatalAuthOrQuotaError(err)) throw err;
-        if (firstErr) throw firstErr;
-        throw err;
+        if (verbatimTranscript) {
+          const words = verbatimTranscript.split(/\s+/).filter(Boolean);
+          const chunkSize = 3;
+          const chunks = [];
+          for (let i = 0; i < words.length; i += chunkSize) {
+            chunks.push(words.slice(i, i + chunkSize).join(" "));
+          }
+          const slot = Math.max(0.6, maxDuration / Math.max(1, chunks.length));
+          normalizedSubs = normalizeSubtitleRows(
+            chunks.map((text, idx) => ({
+              start: idx * slot,
+              end: Math.min(maxDuration, (idx + 1) * slot),
+              text
+            })),
+            maxDuration,
+            bannedWords
+          );
+          modelUsed = TRANSCRIBE_MODEL;
+        } else {
+          if (firstErr) throw firstErr;
+          throw err;
+        }
       }
     }
     return {
@@ -825,6 +988,7 @@ Transkripsikan seluruh ucapan nyata dalam audio terlampir beserta timestamp star
           }
         ],
         modelUsed,
+        usedTranscribeStage,
         latencyMs: Date.now() - t0
       }
     };
@@ -898,11 +1062,11 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
         model: analyzeModel,
         system_instruction: systemInstruction,
         input: inputBlocks,
-        generation_config: { thinking_level: "minimal" },
+        generation_config: { thinking_level: hasAudio ? "low" : "minimal" },
         store: false,
         response_format: analyzeFormat
       }),
-      hasAudio ? 22e3 : 18e3
+      hasAudio ? 32e3 : 22e3
     );
     rawText = interaction.output_text ?? "";
   } catch (err) {
@@ -1036,17 +1200,20 @@ PENTING LAINNYA:
 - Deteksi "hasBakedSubtitles" = true HANYA bila terlihat **subtitle dialog terbakar yang berganti-ganti mengikuti ucapan** di bagian tengah/bawah video. JANGAN tandai true hanya karena judul film, kartu promo, logo, tanggal tayang, atau watermark!
 - "editDirection": tentukan paket visual & audio paling pas dengan mood frame asli:
   \u2022 Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", sfxVolume 0.8, letterboxBars true, cutShake true, vignetteIntensity 0.28, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Film komedi / keluarga / drama hangat / promosi bioskop -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "cinema", sfxVolume 0.78, letterboxBars false, cutShake false, vignetteIntensity 0.12, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Trailer aksi/epik gelap -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "cinema", sfxVolume 0.82, letterboxBars false, cutShake false, vignetteIntensity 0.18, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "whip-zoom", sfxPack "hype", sfxVolume 0.74, letterboxBars false, hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
+  \u2022 Film komedi / keluarga / drama hangat / promosi bioskop -> preset "cinema-film", grade "cinema", transisi "film-burn" atau "crossfade", sfxPack "comedy" (jika komedi/lucu) atau "cinema", sfxVolume 0.72, letterboxBars false, cutShake false, vignetteIntensity 0.12, hookStyle "cinema-stack", hookFont "bebas".
+  \u2022 Trailer aksi/epik gelap -> preset "cinema-film", grade "cinema", transisi "zoom-blur" atau "crossfade", sfxPack "cinema", sfxVolume 0.82, letterboxBars false, cutShake false, vignetteIntensity 0.18, hookStyle "cinema-stack", hookFont "bebas".
+  \u2022 Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "slide-left" atau "whip-zoom", sfxPack "podcast" atau "hype", sfxVolume 0.68, letterboxBars false, hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
   \u2022 Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", sfxVolume 0.78, cutShake true, letterboxBars false, hookStyle "accent", hookFont "anton".
-  \u2022 Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "crossfade", sfxPack "hype", sfxVolume 0.65, letterboxBars false, hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
-  \u2022 Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "subtle", sfxVolume 0.6, letterboxBars false, hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
-  \u2022 Isi "directorNote" dengan 1 kalimat Bahasa Indonesia tajam & spesifik menyebut isi video dan alasan potongan, warna, transisi, serta SFX.`;
+  \u2022 Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "slide-left" atau "crossfade", sfxPack "subtle", sfxVolume 0.62, letterboxBars false, hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
+  \u2022 Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "podcast" atau "subtle", sfxVolume 0.58, letterboxBars false, hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
+  \u2022 Isi "directorNote" dengan 1 kalimat Bahasa Indonesia tajam & spesifik menyebut isi video dan alasan potongan, warna, transisi, serta SFX.
+- "viralityScore" (0..99) dan "scoreBreakdown" ({ hook, pacing, emotion, clarity } masing-masing 0..99): beri penilaian jujur berdasarkan kualitas hook, ritme potongan, puncak emosi/reaksi, dan kejelasan pesan terhadap brief!
+- "scoredHooks": kembalikan 3 hook terbaik dengan format { text, angle, score } (selaras dengan hookOptions).`;
   inputBlocks.push({ type: "text", text: briefHeader });
   for (let i = 0; i < assets.length; i++) {
     const a = assets[i];
     const stampsText = Array.isArray(a.frameTimestamps) && a.frameTimestamps.length > 0 ? a.frameTimestamps.map((t) => `${Number(t).toFixed(1)}s`).join(", ") : "terlihat di label kuning pada setiap tile";
+    const peaksText = Array.isArray(a.audioPeaks) && a.audioPeaks.length > 0 ? a.audioPeaks.slice(0, 5).map((p) => `${Number(p.start).toFixed(1)}\u2013${Number(p.end).toFixed(1)}s (${Math.round(Number(p.score) * 100)}%)`).join(", ") : "tidak tersedia";
     inputBlocks.push({
       type: "text",
       text: `
@@ -1055,7 +1222,8 @@ id: ${a.id}
 nama_file: ${a.name}
 durasi_dtk: ${Number(a.duration).toFixed(1)}
 resolusi: ${a.width || "?"}x${a.height || "?"}
-timestamp_storyboard: ${stampsText}`
+timestamp_storyboard: ${stampsText}
+puncak_energi_audio: ${peaksText}`
     });
     if (typeof a.storyboard === "string" && a.storyboard.length > 100) {
       inputBlocks.push({
@@ -1088,6 +1256,29 @@ timestamp_storyboard: ${stampsText}`
         overallSummary: { type: "string" },
         suggestedHook: { type: "string" },
         hookOptions: { type: "array", items: { type: "string" } },
+        scoredHooks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              text: { type: "string" },
+              angle: { type: "string" },
+              score: { type: "integer" }
+            },
+            required: ["text", "angle", "score"]
+          }
+        },
+        viralityScore: { type: "integer" },
+        scoreBreakdown: {
+          type: "object",
+          properties: {
+            hook: { type: "integer" },
+            pacing: { type: "integer" },
+            emotion: { type: "integer" },
+            clarity: { type: "integer" }
+          },
+          required: ["hook", "pacing", "emotion", "clarity"]
+        },
         suggestedCaption: { type: "string" },
         cueSheet: {
           type: "array",
@@ -1122,11 +1313,11 @@ timestamp_storyboard: ${stampsText}`
             },
             transitionStyle: {
               type: "string",
-              enum: ["none", "flash-white", "flash-black", "whip-zoom", "crossfade", "glitch-rgb"]
+              enum: ["none", "flash-white", "flash-black", "whip-zoom", "crossfade", "glitch-rgb", "slide-left", "film-burn", "zoom-blur"]
             },
             sfxPack: {
               type: "string",
-              enum: ["none", "subtle", "hype", "cinema", "gaming"]
+              enum: ["none", "subtle", "hype", "cinema", "gaming", "comedy", "podcast"]
             },
             sfxVolume: { type: "number" },
             bgmDucking: { type: "boolean" },
@@ -1214,11 +1405,11 @@ timestamp_storyboard: ${stampsText}`
         model: PRO_MODEL,
         system_instruction: scanSystemInstruction,
         input: inputBlocks,
-        generation_config: { thinking_level: "minimal" },
+        generation_config: { thinking_level: "medium" },
         store: false,
         response_format: scanResponseFormat
       }),
-      24e3
+      38e3
     );
     rawText = proInteraction.output_text ?? "";
   } catch (err) {
@@ -1235,11 +1426,11 @@ timestamp_storyboard: ${stampsText}`
         model: FAST_MODEL,
         system_instruction: scanSystemInstruction,
         input: inputBlocks,
-        generation_config: { thinking_level: "minimal" },
+        generation_config: { thinking_level: "low" },
         store: false,
         response_format: scanResponseFormat
       }),
-      22e3
+      26e3
     );
     rawText = fastInteraction.output_text ?? "";
   }

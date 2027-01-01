@@ -41,17 +41,24 @@ import {
   computeHookFontPx,
   computeSubtitleFontPx,
   getOverlayFontCanvas,
+  pickViralEmojiForText,
   resolveSubtitleRenderY,
 } from '../utils/overlayStyles';
 import {
   computeBgmDuckMultiplier,
+  computeColorFilterString,
   computeHookEntrance,
   computeTransitionFrameFx,
   describeViralStyle,
-  getColorGradeMeta,
   VIRAL_STYLE_PRESETS,
 } from '../utils/viralStyles';
-import { playLiveSfx, resolveCtaSfx, resolveCutSfx, unlockSfxAudio } from '../utils/sfxEngine';
+import {
+  playLiveSfx,
+  resolveClimaxSfx,
+  resolveCtaSfx,
+  resolveCutSfx,
+  unlockSfxAudio,
+} from '../utils/sfxEngine';
 import { TimelineDock } from './TimelineDock';
 
 interface PreviewStageProps {
@@ -161,6 +168,7 @@ export function PreviewStage({
   const progressBarRef = useRef<HTMLDivElement | null>(null);
   const flashWhiteRef = useRef<HTMLDivElement | null>(null);
   const flashBlackRef = useRef<HTMLDivElement | null>(null);
+  const filmBurnRef = useRef<HTMLDivElement | null>(null);
   const glitchLayerRef = useRef<HTMLDivElement | null>(null);
   const stageMotionRef = useRef<HTMLDivElement | null>(null);
   const lastCutClipIdRef = useRef<string>('');
@@ -324,11 +332,17 @@ export function PreviewStage({
       if (flashBlackRef.current) {
         flashBlackRef.current.style.opacity = String(fx.flashBlackAlpha);
       }
+      if (filmBurnRef.current) {
+        filmBurnRef.current.style.opacity = String(fx.filmBurnAlpha);
+      }
       if (glitchLayerRef.current) {
-        glitchLayerRef.current.style.opacity = String(fx.glitchStrength > 0.02 ? Math.min(0.65, fx.glitchStrength * 0.7) : 0);
+        glitchLayerRef.current.style.opacity = String(fx.glitchStrength > 0.02 ? Math.min(0.85, fx.glitchStrength * 0.9) : 0);
+        const shiftPx = (fx.glitchStrength * 14).toFixed(1);
+        glitchLayerRef.current.style.transform = fx.glitchStrength > 0.02 ? `translate3d(${shiftPx}px, 0, 0)` : 'none';
       }
       if (stageMotionRef.current) {
-        const tx = fx.shakeX * 5;
+        const slidePx = fx.slideX * (stageBoxRef.current?.clientWidth || 320);
+        const tx = fx.shakeX * 5 + slidePx;
         const ty = fx.shakeY * 4;
         stageMotionRef.current.style.transform =
           fx.zoomBoost > 1.001 || Math.abs(tx) > 0.05 || Math.abs(ty) > 0.05
@@ -692,15 +706,14 @@ export function PreviewStage({
         );
         s.localSeqTime = computed;
 
-        // Live procedural SFX trigger when entering a clip cut
+        // Live procedural SFX trigger when entering a clip cut (extra sting for climax cues!)
         if (lastCutClipIdRef.current !== clip.id) {
           lastCutClipIdRef.current = clip.id;
           if (!s.isMuted) {
-            const cutSfx = resolveCutSfx(
-              s.project.sfxPack,
-              cur.index,
-              clip.category === 'bumper'
-            );
+            const isClimax = clip.category !== 'bumper' && clip.cueRole === 'climax' && cur.index > 0;
+            const cutSfx = isClimax
+              ? resolveClimaxSfx(s.project.sfxPack)
+              : resolveCutSfx(s.project.sfxPack, cur.index, clip.category === 'bumper');
             if (cutSfx) {
               playLiveSfx(cutSfx, s.project.sfxVolume ?? 0.72);
             }
@@ -750,8 +763,11 @@ export function PreviewStage({
             : 0;
         const dynPose = resolveClipFocusAndZoomAtProgress(clip, clipProgress);
         vid.style.objectPosition = `${(dynPose.focusX * 100).toFixed(1)}% ${(dynPose.focusY * 100).toFixed(1)}%`;
+        const sx = clip.flipX ? -dynPose.zoom : dynPose.zoom;
         vid.style.transform =
-          dynPose.zoom > 1.002 ? `translateZ(0) scale(${dynPose.zoom.toFixed(4)})` : 'translateZ(0)';
+          dynPose.zoom > 1.002 || clip.flipX
+            ? `translateZ(0) scale(${sx.toFixed(4)}, ${dynPose.zoom.toFixed(4)})`
+            : 'translateZ(0)';
 
         if (clip.fitMode === 'fit-blur' && ambientCanvasRef.current && now - s.lastAmbientDraw > 1200) {
           s.lastAmbientDraw = now;
@@ -1005,7 +1021,13 @@ export function PreviewStage({
     project.hookFont === 'anton' ||
     project.hookFont === 'bebas' ||
     project.hookStyle === 'impact-bar';
-  const colorGrade = getColorGradeMeta(project.colorGrade);
+  const activeFilterString = computeColorFilterString(
+    project.colorGrade,
+    project.brightness ?? 1,
+    project.contrast ?? 1,
+    project.saturation ?? 1
+  );
+  const filmGrainAlpha = Math.max(0, Math.min(0.35, project.filmGrain ?? 0));
   const vignetteAlpha = Math.max(0, Math.min(0.6, project.vignetteIntensity ?? 0));
   const hookAnim = computeHookEntrance(isPlaying ? seqTime : 1);
   const styleSummary = describeViralStyle(project);
@@ -1336,10 +1358,10 @@ export function PreviewStage({
                       objectPosition: deckClip
                         ? `${Math.round(deckClip.focusX * 100)}% ${Math.round(deckClip.focusY * 100)}%`
                         : '50% 50%',
-                      filter: deckIsBumper ? 'none' : colorGrade.cssFilter,
+                      filter: deckIsBumper ? 'none' : activeFilterString,
                       transform:
-                        !deckIsBumper && deckClip && deckClip.zoom > 1
-                          ? `translateZ(0) scale(${deckClip.zoom})`
+                        !deckIsBumper && deckClip && (deckClip.zoom > 1 || deckClip.flipX)
+                          ? `translateZ(0) scale(${deckClip.flipX ? -deckClip.zoom : deckClip.zoom}, ${deckClip.zoom})`
                           : 'translateZ(0)',
                     }}
                   />
@@ -1419,15 +1441,51 @@ export function PreviewStage({
               </>
             )}
 
-            {/* Zero-re-render RGB glitch bars on cut */}
+            {/* Subtle organic film grain texture overlay */}
+            {!isBumperClip && filmGrainAlpha > 0.01 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-[13] mix-blend-overlay"
+                style={{
+                  opacity: filmGrainAlpha,
+                  backgroundImage:
+                    'radial-gradient(rgba(255,255,255,0.55) 1px, transparent 0), radial-gradient(rgba(0,0,0,0.45) 1px, transparent 0)',
+                  backgroundSize: '3px 3px',
+                  backgroundPosition: '0 0, 1.5px 1.5px',
+                }}
+              />
+            )}
+
+            {/* Zero-re-render RGB chromatic split + scanline glitch overlay on cut */}
             <div
               ref={glitchLayerRef}
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-[26] opacity-0"
+              className="pointer-events-none absolute inset-0 z-[26] opacity-0 mix-blend-screen"
             >
-              <div className="absolute inset-x-0 top-[24%] h-[5%] bg-[#22D3EE]/55" />
-              <div className="absolute inset-x-0 top-[62%] h-[3.5%] bg-[#EF4444]/55" />
+              <div className="absolute inset-x-0 top-[18%] h-[2.5%] bg-[#22D3EE]/55" />
+              <div className="absolute inset-x-0 top-[21%] h-[0.7%] bg-white/65" />
+              <div className="absolute inset-x-0 top-[44%] h-[1.8%] bg-[#FF3B6B]/45" />
+              <div className="absolute inset-x-0 top-[63%] h-[3.0%] bg-[#EF4444]/52" />
+              <div className="absolute inset-x-0 top-[79%] h-[1.2%] bg-[#22D3EE]/45" />
+              <div
+                className="absolute inset-0 opacity-30"
+                style={{
+                  backgroundImage:
+                    'repeating-linear-gradient(0deg, rgba(255,255,255,0.18) 0px, rgba(255,255,255,0.18) 1px, transparent 1px, transparent 4px)',
+                }}
+              />
             </div>
+
+            {/* Warm amber/orange cinematic Film Burn light-leak transition */}
+            <div
+              ref={filmBurnRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-[27] opacity-0 mix-blend-screen"
+              style={{
+                background:
+                  'radial-gradient(circle at 22% 35%, rgba(255,210,120,0.92) 0%, rgba(255,105,30,0.72) 42%, rgba(160,30,5,0.22) 78%, rgba(0,0,0,0) 100%)',
+              }}
+            />
 
             {/* Zero-re-render white & black cut flash overlays */}
             <div
@@ -1698,6 +1756,14 @@ export function PreviewStage({
                           </span>
                         );
                       })}
+                    {project.subtitleAutoEmoji && (() => {
+                      const emoji = pickViralEmojiForText(activeSub.text);
+                      return emoji ? (
+                        <span className="ml-1 inline-block align-middle text-[0.92em]" aria-hidden="true">
+                          {emoji}
+                        </span>
+                      ) : null;
+                    })()}
                   </p>
                 )}
               </div>

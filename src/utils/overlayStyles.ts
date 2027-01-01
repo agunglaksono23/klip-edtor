@@ -632,3 +632,134 @@ export async function readJsonSafe<T = Record<string, unknown>>(
     };
   }
 }
+
+const INDONESIAN_FILLER_TOKENS = new Set([
+  'eh',
+  'ehh',
+  'ee',
+  'eee',
+  'eeee',
+  'em',
+  'emm',
+  'er',
+  'erm',
+  'uh',
+  'uhh',
+  'um',
+  'umm',
+  'hm',
+  'hmm',
+  'hmmm',
+  'anu',
+]);
+
+/**
+ * Removes common Indonesian & English spoken filler words ("eh", "eee", "anu", "umm", "hmm")
+ * like Descript so captions read punchy and crisp. Drops lines that become empty.
+ */
+export function removeFillerWordsFromSubtitles(
+  segments: SubtitleSegment[]
+): { subtitles: SubtitleSegment[]; removedCount: number } {
+  let removedCount = 0;
+  const out: SubtitleSegment[] = [];
+
+  for (const seg of segments) {
+    const tokens = seg.text.trim().split(/\s+/).filter(Boolean);
+    const kept: string[] = [];
+    for (const tok of tokens) {
+      const bare = tok.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (bare && INDONESIAN_FILLER_TOKENS.has(bare)) {
+        removedCount += 1;
+        continue;
+      }
+      kept.push(tok);
+    }
+    if (kept.length === 0) continue;
+    const cleanText = kept
+      .join(' ')
+      .replace(/^[,.\-–—\s]+|[,.\-–—\s]+$/g, (m) => (m.includes('.') || m.includes(',') ? '' : m))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleanText) continue;
+    out.push({
+      ...seg,
+      text: cleanText,
+      highlightWord:
+        seg.highlightWord && !INDONESIAN_FILLER_TOKENS.has(seg.highlightWord.toLowerCase())
+          ? seg.highlightWord
+          : pickHighlightWord(kept),
+    });
+  }
+
+  return { subtitles: out, removedCount };
+}
+
+/**
+ * Shifts all subtitle timestamps by `deltaSec` (e.g. -0.2 or +0.2) to fix audio/caption sync
+ * instantaneously without re-running AI transcription.
+ */
+export function shiftSubtitles(
+  segments: SubtitleSegment[],
+  deltaSec: number,
+  maxDurationSec?: number
+): SubtitleSegment[] {
+  const cap =
+    typeof maxDurationSec === 'number' && Number.isFinite(maxDurationSec) && maxDurationSec > 0
+      ? maxDurationSec
+      : Infinity;
+
+  return segments
+    .map((seg) => {
+      const len = Math.max(0.2, seg.end - seg.start);
+      const nextStart = Math.max(0, seg.start + deltaSec);
+      const nextEnd = Math.min(cap, Math.max(nextStart + 0.18, nextStart + len));
+      if (nextStart >= cap - 0.1) return null;
+      return {
+        ...seg,
+        start: Number(nextStart.toFixed(2)),
+        end: Number(nextEnd.toFixed(2)),
+      };
+    })
+    .filter((s): s is SubtitleSegment => Boolean(s));
+}
+
+/**
+ * Automatically populates missing `highlightWord` values with the strongest
+ * noun/number/power word in each subtitle line.
+ */
+export function autoAssignHighlightWords(segments: SubtitleSegment[]): SubtitleSegment[] {
+  return segments.map((seg) => {
+    const words = seg.text.trim().split(/\s+/).filter(Boolean);
+    const chosen = pickHighlightWord(words);
+    return {
+      ...seg,
+      highlightWord: chosen ?? seg.highlightWord,
+    };
+  });
+}
+
+const EMOJI_KEYWORD_RULES: Array<[RegExp, string]> = [
+  [/\b(uang|duit|gaji|kaya|rupiah|juta|miliar|cuan|untung|profit|harga|diskon|murah|promo|gratis)\b/i, '💰'],
+  [/\b(kaget|shock|gila|parah|anjir|astaga|waduh|terkejut|sumpah|beneran)\b/i, '😱'],
+  [/\b(lucu|ngakak|ketawa|kocak|lawak|komedi|receh|gokil)\b/i, '😂'],
+  [/\b(api|panas|viral|trending|meledak|pecah|mantap|keren|juara|gacor)\b/i, '🔥'],
+  [/\b(rahasia|fakta|ternyata|bukti|terbongkar|spoil|bongkar|twist|Plot)\b/i, '🤫'],
+  [/\b(hati|cinta|sayang|baper|sedih|nangis|haru|keluarga|ibu|ayah)\b/i, '❤️'],
+  [/\b(awas|bahaya|jangan|stop|salah|gagal|hancur|rugi|warning)\b/i, '⚠️'],
+  [/\b(bioskop|film|nonton|trailer|layar|akting|tayang)\b/i, '🎬'],
+  [/\b(tips|cara|trik|langkah|ide|belajar|strategi|sukses)\b/i, '💡'],
+  [/\b(cepat|detik|sekarang|langsung|waktu|hari|besok|akhirnya)\b/i, '⚡'],
+  [/\b(game|gaming|clutch|win|menang|kill|pro|rank)\b/i, '🎮'],
+  [/\b(horor|hantu|seram|takut|misteri|gelap|merinding)\b/i, '👻'],
+];
+
+/**
+ * Lightweight Indonesian keyword -> emoji accent helper (Opus Clip / CapCut style).
+ */
+export function pickViralEmojiForText(text: string): string | null {
+  if (!text || text.trim().length < 2) return null;
+  for (const [regex, emoji] of EMOJI_KEYWORD_RULES) {
+    if (regex.test(text)) return emoji;
+  }
+  return null;
+}

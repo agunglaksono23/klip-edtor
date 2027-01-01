@@ -15,10 +15,12 @@ import type {
   CampaignBrief,
   CueSheetItem,
   MediaAsset,
+  ScoredHookOption,
   SequenceProject,
   TimelineClip,
   TrendResearchResult,
   ViralStylePresetId,
+  ViralityScoreBreakdown,
 } from './types/clip';
 import {
   analyzeMaterialReadiness,
@@ -86,6 +88,29 @@ import { trackSubjectKeyframesInClip } from './utils/faceTracker';
 
 const STORAGE_BRIEFS_KEY = 'klipsiap_custom_briefs_v3';
 const STORAGE_QUEUE_KEY = 'klipsiap_sequence_queue_v3';
+
+function sanitizeAiSubtitleRows(raw: unknown): RawTimedSubtitle[] {
+  if (!Array.isArray(raw)) return [];
+  const rows: RawTimedSubtitle[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Record<string, unknown>;
+    const text = String(s.text || '').trim();
+    if (!text) continue;
+    const rawStart = Number(s.start);
+    const rawEnd = Number(s.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+    const start = Math.max(0, rawStart);
+    const end = Math.max(start + 0.25, rawEnd);
+    rows.push({
+      start,
+      end,
+      text,
+      highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+    });
+  }
+  return rows;
+}
 
 function createInitialProject(brief: CampaignBrief): SequenceProject {
   const stylePreset = getRecommendedPresetForMode(brief.mode);
@@ -837,6 +862,9 @@ export default function App() {
       overallSummary: string;
       suggestedHook: string;
       hookOptions: string[];
+      scoredHooks: ScoredHookOption[];
+      viralityScore?: number;
+      scoreBreakdown?: ViralityScoreBreakdown;
       suggestedCaption: string;
       hasAnyBakedSubtitles: boolean;
       editDirection: AiEditDirection;
@@ -858,16 +886,24 @@ export default function App() {
         storyboard?: string;
         frameTimestamps?: number[];
         frames?: string[];
+        audioPeaks?: Array<{ start: number; end: number; score: number }>;
       }> = [];
 
-      // Compact storyboard density so Vision Director stays super fast inside Vercel 60s limit
+      // Richer storyboard density + audio RMS peaks so Vision Director spots punchlines & key reactions
       const videoCount = videos.length;
-      const adaptiveFrames = videoCount >= 6 ? 4 : videoCount >= 4 ? 5 : 6;
-      const adaptiveQuality = videoCount >= 6 ? 0.5 : 0.58;
-      const MAX_STORYBOARD_BYTES = 2_100_000;
+      const adaptiveFrames = videoCount >= 6 ? 6 : videoCount >= 4 ? 7 : 9;
+      const adaptiveQuality = videoCount >= 6 ? 0.6 : 0.68;
+      const MAX_STORYBOARD_BYTES = 2_700_000;
       let totalB64Bytes = 0;
 
       for (const v of videos) {
+        const audioPeaks =
+          v.category !== 'bumper' &&
+          !v.name.toLowerCase().includes('bumper') &&
+          v.sizeBytes <= 95 * 1024 * 1024 &&
+          v.duration >= 3
+            ? await findPeakMomentsInAsset(v.file, 0, v.duration, 4, 5).catch(() => [])
+            : [];
         if (totalB64Bytes >= MAX_STORYBOARD_BYTES) {
           payloadAssets.push({
             id: v.id,
@@ -875,6 +911,7 @@ export default function App() {
             duration: v.duration,
             width: v.width,
             height: v.height,
+            audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
           });
           continue;
         }
@@ -882,8 +919,8 @@ export default function App() {
         const board = await captureTimestampedStoryboard(
           v.objectUrl,
           v.duration,
-          remainingBudget < 260_000 ? 4 : adaptiveFrames,
-          remainingBudget < 260_000 ? 0.46 : adaptiveQuality
+          remainingBudget < 320_000 ? 4 : adaptiveFrames,
+          remainingBudget < 320_000 ? 0.54 : adaptiveQuality
         );
         if (board && board.base64) {
           totalB64Bytes += board.base64.length;
@@ -895,9 +932,10 @@ export default function App() {
             height: v.height,
             storyboard: board.base64,
             frameTimestamps: board.frameTimestamps,
+            audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
           });
         } else {
-          const frames = await captureSampleFramesForAi(v.objectUrl, v.duration, 2);
+          const frames = await captureSampleFramesForAi(v.objectUrl, v.duration, 3);
           totalB64Bytes += frames.reduce((sum, f) => sum + f.length, 0);
           payloadAssets.push({
             id: v.id,
@@ -906,6 +944,7 @@ export default function App() {
             width: v.width,
             height: v.height,
             frames,
+            audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
           });
         }
       }
@@ -948,6 +987,9 @@ export default function App() {
         overallSummary?: string;
         suggestedHook?: string;
         hookOptions?: unknown[];
+        scoredHooks?: Array<{ text?: string; angle?: string; score?: number }>;
+        viralityScore?: number;
+        scoreBreakdown?: ViralityScoreBreakdown;
         suggestedCaption?: string;
         cueSheet?: unknown[];
         editDirection?: Record<string, unknown>;
@@ -1004,8 +1046,18 @@ export default function App() {
             .filter((h) => h.length >= 4)
             .slice(0, 3)
         : [];
+      const cleanScoredHooks: ScoredHookOption[] = Array.isArray(parsed.data.scoredHooks)
+        ? parsed.data.scoredHooks
+            .map((sh) => ({
+              text: scrubBannedWords(String(sh?.text || ''), targetBrief.bannedWords).clean.trim(),
+              angle: String(sh?.angle || 'Curiosity').trim(),
+              score: Math.max(10, Math.min(99, Math.round(Number(sh?.score) || 75))),
+            }))
+            .filter((sh) => sh.text.length >= 4)
+            .slice(0, 5)
+        : [];
       const cleanHook = scrubBannedWords(
-        String(parsed.data.suggestedHook || cleanHookOptions[0] || ''),
+        String(parsed.data.suggestedHook || cleanScoredHooks[0]?.text || cleanHookOptions[0] || ''),
         targetBrief.bannedWords
       ).clean;
       const mergedHookOptions =
@@ -1021,6 +1073,19 @@ export default function App() {
       const editDirection = sanitizeAiEditDirection(parsed.data.editDirection, targetBrief.mode);
       const cueSheet = sanitizeAiCueSheet(parsed.data.cueSheet, updatedAssets, targetBrief);
 
+      const viralityScore = Number.isFinite(Number(parsed.data.viralityScore))
+        ? Math.max(10, Math.min(99, Math.round(Number(parsed.data.viralityScore))))
+        : undefined;
+      const scoreBreakdown =
+        parsed.data.scoreBreakdown && typeof parsed.data.scoreBreakdown === 'object'
+          ? {
+              hook: Math.max(0, Math.min(100, Math.round(Number(parsed.data.scoreBreakdown.hook) || 0))),
+              pacing: Math.max(0, Math.min(100, Math.round(Number(parsed.data.scoreBreakdown.pacing) || 0))),
+              emotion: Math.max(0, Math.min(100, Math.round(Number(parsed.data.scoreBreakdown.emotion) || 0))),
+              clarity: Math.max(0, Math.min(100, Math.round(Number(parsed.data.scoreBreakdown.clarity) || 0))),
+            }
+          : undefined;
+
       return {
         updatedAssets,
         selectedConcept: parsed.data.selectedConcept
@@ -1029,6 +1094,9 @@ export default function App() {
         overallSummary: String(parsed.data.overallSummary || '').trim(),
         suggestedHook: cleanHook,
         hookOptions: mergedHookOptions,
+        scoredHooks: cleanScoredHooks,
+        viralityScore,
+        scoreBreakdown,
         suggestedCaption: enforcedCaption,
         hasAnyBakedSubtitles,
         editDirection,
@@ -1068,6 +1136,9 @@ export default function App() {
         ...directionToProjectPatch(scan.editDirection),
         cueSheet: scan.cueSheet,
         hookOptions: scan.hookOptions.length > 0 ? scan.hookOptions : prev.hookOptions,
+        scoredHooks: scan.scoredHooks.length > 0 ? scan.scoredHooks : prev.scoredHooks,
+        viralityScore: scan.viralityScore ?? prev.viralityScore,
+        scoreBreakdown: scan.scoreBreakdown ?? prev.scoreBreakdown,
         hookText: scan.suggestedHook || prev.hookText,
         showHookBanner: Boolean(scan.suggestedHook || prev.hookText),
         caption: prev.caption.trim() || scan.suggestedCaption,
@@ -1177,12 +1248,12 @@ export default function App() {
         ).clean;
         const rawSubs =
           hasRealTranscript && Array.isArray(firstClip.subtitles)
-            ? firstClip.subtitles.map((s: Record<string, unknown>, i: number) => ({
+            ? sanitizeAiSubtitleRows(firstClip.subtitles).map((s, i) => ({
                 id: `sub-ai-${Date.now()}-${i}`,
-                start: Math.max(0, Number(s.start) || i * 2.5),
-                end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
-                text: String(s.text || ''),
-                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+                start: s.start,
+                end: s.end,
+                text: s.text,
+                highlightWord: s.highlightWord,
               }))
             : [];
         const viralSubs = rawSubs.length > 0 ? chunkSubtitlesForViral(rawSubs, 3) : [];
@@ -1440,7 +1511,9 @@ export default function App() {
 
       const slots = buildSequenceSlots(project.clips);
       const bodySlots = slots.filter((s) => s.clip.category !== 'bumper');
-      const preferSingleShot = totalUniqueBytes <= 85 * 1024 * 1024 && bodyDurSec <= 55;
+      // Prefer per-clip extraction for multi-clip timelines so timestamps never drift across cuts
+      const preferSingleShot =
+        bodySlots.length === 1 && totalUniqueBytes <= 85 * 1024 * 1024 && bodyDurSec <= 48;
       if (preferSingleShot) {
         try {
           const extracted = await extractClipSequenceAudioWavBase64(project.clips, assets, 95);
@@ -1473,12 +1546,7 @@ export default function App() {
               : Array.isArray(firstClip?.subtitles)
                 ? firstClip.subtitles
                 : [];
-            collectedSubs = aiSubs.map((s: Record<string, unknown>, i: number) => ({
-              start: Math.max(0, Number(s.start) || i * 2.5),
-              end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
-              text: String(s.text || ''),
-              highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-            }));
+            collectedSubs = sanitizeAiSubtitleRows(aiSubs);
           } else if (!res.ok) {
             lastSubErr = res.error || 'Subtitle server gagal diproses.';
           }
@@ -1538,12 +1606,7 @@ export default function App() {
               : Array.isArray(firstClip?.subtitles)
                 ? firstClip.subtitles
                 : [];
-            const rawRows: RawTimedSubtitle[] = aiSubs.map((s: Record<string, unknown>, i: number) => ({
-              start: Math.max(0, Number(s.start) || i * 2),
-              end: Math.max(0.6, Number(s.end) || (i + 1) * 2),
-              text: String(s.text || ''),
-              highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-            }));
+            const rawRows: RawTimedSubtitle[] = sanitizeAiSubtitleRows(aiSubs);
             collectedSubs.push(
               ...offsetSubtitleSegments(rawRows, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
             );
@@ -1935,6 +1998,9 @@ export default function App() {
       let scanCaption = '';
       let scanBaked = false;
       let scanCueSheet: CueSheetItem[] = [];
+      let scanScoredHooks: ScoredHookOption[] = [];
+      let scanViralityScore: number | undefined;
+      let scanScoreBreakdown: ViralityScoreBreakdown | undefined;
       let selectedConcept = '';
       let aiDirection: AiEditDirection | null = null;
       let scanErrorMessage = '';
@@ -1945,9 +2011,11 @@ export default function App() {
         trendRefreshed ||
         !cachedTrendMatches;
 
-      // 2a) Audio-First pass: pre-transcribe up to 3 primary dialogue clips (<= 95MB, <= 50s) BEFORE Vision Director cuts!
+      // 2a) Audio-First pass: pre-transcribe up to 3 primary dialogue clips (prioritizing hook & reaksi!)
       let audioTranscriptHint = '';
       if (needsScan && aiConfigured === true && !transcript.trim()) {
+        const categoryPriority = (cat: AssetCategory) =>
+          cat === 'hook' ? 0 : cat === 'reaksi' ? 1 : cat === 'trailer' ? 2 : 3;
         const preCandidates = videoAssets
           .filter(
             (v) =>
@@ -1956,7 +2024,10 @@ export default function App() {
               v.sizeBytes <= 95 * 1024 * 1024 &&
               v.duration >= 3
           )
-          .sort((a, b) => b.duration - a.duration)
+          .sort((a, b) => {
+            const pDiff = categoryPriority(a.category) - categoryPriority(b.category);
+            return pDiff !== 0 ? pDiff : b.duration - a.duration;
+          })
           .slice(0, 3);
         const hintEntries: Array<{ assetName: string; rows: RawTimedSubtitle[] }> = [];
         for (let i = 0; i < preCandidates.length; i++) {
@@ -1995,14 +2066,7 @@ export default function App() {
                 : Array.isArray(firstPre?.subtitles)
                   ? firstPre.subtitles
                   : [];
-            const cleanedRows: RawTimedSubtitle[] = rawSubs
-              .map((s: Record<string, unknown>) => ({
-                start: Math.max(0, Number(s.start) || 0),
-                end: Math.max(0.4, Number(s.end) || 1.2),
-                text: String(s.text || '').trim(),
-                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-              }))
-              .filter((r) => r.text.length > 0);
+            const cleanedRows: RawTimedSubtitle[] = sanitizeAiSubtitleRows(rawSubs);
             if (cleanedRows.length > 0) {
               perClipTranscriptRef.current.set(cand.id, cleanedRows);
               hintEntries.push({ assetName: cand.name, rows: cleanedRows });
@@ -2025,6 +2089,9 @@ export default function App() {
           selectedConcept = scan.selectedConcept || '';
           scanHook = scan.suggestedHook;
           scanHookOptions = scan.hookOptions.length > 0 ? scan.hookOptions : scanHookOptions;
+          scanScoredHooks = scan.scoredHooks;
+          scanViralityScore = scan.viralityScore;
+          scanScoreBreakdown = scan.scoreBreakdown;
           scanCaption = scan.suggestedCaption;
           scanBaked = scan.hasAnyBakedSubtitles;
           scanCueSheet = scan.cueSheet;
@@ -2321,12 +2388,13 @@ export default function App() {
 
         const missingAfterCache = findMissingSubtitleSlotIndices(bodySlots, rawCollected, 1.8);
 
-        // Fast single-shot extraction only when cache didn't cover everything and files are light
+        // Fast single-shot extraction only for single-clip timelines so multi-clip cuts never drift
         if (
           missingAfterCache.length > 0 &&
+          bodySlots.length === 1 &&
           rawCollected.length === 0 &&
           uniqueBodyBytes <= 85 * 1024 * 1024 &&
-          bodyDuration <= 55
+          bodyDuration <= 48
         ) {
           try {
             setFullAutoStageText('5/5 Gemini Audio AI mengekstrak subtitle presisi...');
@@ -2359,12 +2427,7 @@ export default function App() {
                 : Array.isArray(firstClip?.subtitles)
                   ? firstClip.subtitles
                   : [];
-              rawCollected = aiSubs.map((s: Record<string, unknown>, i: number) => ({
-                start: Math.max(0, Number(s.start) || i * 2.5),
-                end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
-                text: String(s.text || ''),
-                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-              }));
+              rawCollected = sanitizeAiSubtitleRows(aiSubs);
             }
           } catch (err) {
             subtitleAiErrorMsg =
@@ -2418,12 +2481,7 @@ export default function App() {
                     : Array.isArray(firstClip?.subtitles)
                       ? firstClip.subtitles
                       : [];
-                  clipRows = aiSubs.map((s: Record<string, unknown>, j: number) => ({
-                    start: Math.max(0, Number(s.start) || j * 2),
-                    end: Math.max(0.6, Number(s.end) || (j + 1) * 2),
-                    text: String(s.text || ''),
-                    highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-                  }));
+                  clipRows = sanitizeAiSubtitleRows(aiSubs);
                 } else if (!subParsed.ok && attempt === 1) {
                   subtitleAiErrorMsg = subParsed.error || 'Sebagian subtitle klip gagal diproses.';
                 }
@@ -2517,6 +2575,9 @@ export default function App() {
           cueSheet: finalCueSheet,
           hookOptions:
             scanHookOptions.length > 0 ? scanHookOptions : finalHook ? [finalHook] : prev.hookOptions,
+          scoredHooks: scanScoredHooks.length > 0 ? scanScoredHooks : prev.scoredHooks,
+          viralityScore: scanViralityScore ?? prev.viralityScore,
+          scoreBreakdown: scanScoreBreakdown ?? prev.scoreBreakdown,
           bgmAssetId: builtMeta.bgmAssetId ?? prev.bgmAssetId,
           aspectRatio: effectiveBrief.aspectRatio,
           ...finalStylePatch,

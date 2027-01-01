@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 
 export const PRO_MODEL = 'gemini-helium';
 export const FAST_MODEL = 'gemini-3.5-flash-lite';
+export const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 
 export const ALLOWED_PRESETS = new Set([
   'hormozi',
@@ -55,6 +56,8 @@ export function hasGeminiApiKey(): boolean {
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedKey: string | undefined;
+let cachedAudioClient: GoogleGenAI | null = null;
+let cachedAudioKey: string | undefined;
 
 export function getGeminiClient(): GoogleGenAI {
   const apiKey = readGeminiApiKey();
@@ -69,6 +72,26 @@ export function getGeminiClient(): GoogleGenAI {
     });
   }
   return cachedClient;
+}
+
+/**
+ * Dedicated module-scope v1beta client for gemini-3.5-transcribe & TTS models.
+ * @google/genai >= 3.0 defaults to v1 where transcribe returns HTTP 404.
+ */
+export function getAudioGeminiClient(): GoogleGenAI {
+  const apiKey = readGeminiApiKey();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY_MISSING');
+  }
+  if (!cachedAudioClient || cachedAudioKey !== apiKey) {
+    cachedAudioKey = apiKey;
+    cachedAudioClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedAudioClient;
 }
 
 export function mapGeminiError(
@@ -359,8 +382,10 @@ export function normalizeSubtitleRows(
   for (const item of rawSubs) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as { start?: unknown; end?: unknown; text?: unknown; highlightWord?: unknown };
-    const cleanText = scrubServerText(String(obj.text ?? '').trim(), bannedWords);
-    if (!cleanText) continue;
+    const cleanText = scrubServerText(String(obj.text ?? '').trim(), bannedWords)
+      .replace(/^[\s.,!?;:\-–—]+|[\s\-–—]+$/g, '')
+      .trim();
+    if (!cleanText || !/[\p{L}\p{N}]/u.test(cleanText)) continue;
 
     const rawStart = Number(obj.start);
     const rawEnd = Number(obj.end);
@@ -380,7 +405,37 @@ export function normalizeSubtitleRows(
     });
   }
 
-  return rows.sort((a, b) => a.start - b.start).slice(0, 120);
+  // Sort chronologically and fix overlapping adjacent intervals / duplicate echo rows
+  rows.sort((a, b) => a.start - b.start || a.end - b.end);
+  const deduped: Array<{ start: number; end: number; text: string; highlightWord?: string }> = [];
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]+/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  for (const row of rows) {
+    const prev = deduped[deduped.length - 1];
+    if (prev) {
+      // Merge immediate duplicate echo lines
+      if (norm(prev.text) === norm(row.text) && row.start - prev.end < 0.4) {
+        prev.end = Number(Math.max(prev.end, row.end).toFixed(2));
+        continue;
+      }
+      // Trim previous segment end so adjacent captions never flicker/overlap
+      if (prev.end > row.start) {
+        const clampedEnd = Number(Math.max(prev.start + 0.12, row.start - 0.03).toFixed(2));
+        prev.end = clampedEnd;
+      }
+      if (row.start < prev.start + 0.08 && row.end <= prev.end + 0.08) {
+        continue;
+      }
+    }
+    deduped.push(row);
+  }
+
+  return deduped.slice(0, 140);
 }
 
 export function sanitizeScanResponse(
@@ -467,6 +522,44 @@ export function sanitizeScanResponse(
         }
       : parsed.editDirection;
 
+  const clampScore = (v: unknown, fallback: number): number => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(10, Math.min(99, Math.round(n)));
+  };
+
+  const viralityScore =
+    parsed.viralityScore !== undefined ? clampScore(parsed.viralityScore, 75) : undefined;
+  const rawBd =
+    parsed.scoreBreakdown && typeof parsed.scoreBreakdown === 'object'
+      ? (parsed.scoreBreakdown as Record<string, unknown>)
+      : null;
+  const scoreBreakdown = rawBd
+    ? {
+        hook: clampScore(rawBd.hook, viralityScore ?? 75),
+        pacing: clampScore(rawBd.pacing, viralityScore ?? 75),
+        emotion: clampScore(rawBd.emotion, viralityScore ?? 75),
+        clarity: clampScore(rawBd.clarity, viralityScore ?? 75),
+      }
+    : undefined;
+
+  const rawScoredHooks = Array.isArray(parsed.scoredHooks)
+    ? parsed.scoredHooks
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const o = item as Record<string, unknown>;
+          const text = scrubServerText(String(o.text ?? '').trim(), bannedWords);
+          if (text.length < 4) return null;
+          return {
+            text,
+            angle: String(o.angle ?? 'Hook Viral').trim().slice(0, 32),
+            score: clampScore(o.score, 80),
+          };
+        })
+        .filter((x): x is { text: string; angle: string; score: number } => Boolean(x))
+        .slice(0, 4)
+    : undefined;
+
   const selectedConcept = parsed.selectedConcept
     ? scrubServerText(String(parsed.selectedConcept).trim(), bannedWords).slice(0, 100)
     : undefined;
@@ -480,6 +573,9 @@ export function sanitizeScanResponse(
     cueSheet,
     assets,
     editDirection,
+    ...(viralityScore !== undefined ? { viralityScore } : {}),
+    ...(scoreBreakdown ? { scoreBreakdown } : {}),
+    ...(rawScoredHooks && rawScoredHooks.length > 0 ? { scoredHooks: rawScoredHooks } : {}),
     ...(selectedConcept ? { selectedConcept } : {}),
   };
 }

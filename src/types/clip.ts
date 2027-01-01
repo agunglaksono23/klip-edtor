@@ -60,6 +60,7 @@ export interface TimelineClip {
   focusEndY?: number;  // 0..1 (optional end keyframe for smooth pan/follow)
   zoom: number;        // 1..2
   kenBurnsZoom?: number; // optional subtle zoom delta over clip duration (e.g. 0.08 = +8%)
+  flipX?: boolean;     // horizontal mirror (useful for reaction/UGC clips)
   speed: number;       // 0.75..2
   volume: number;      // 0..1.5
   cueRole?: CueRole;
@@ -109,11 +110,27 @@ export type TransitionId =
   | 'flash-black'
   | 'whip-zoom'
   | 'crossfade'
-  | 'glitch-rgb';
+  | 'glitch-rgb'
+  | 'slide-left'
+  | 'film-burn'
+  | 'zoom-blur';
 
-export type SfxPackId = 'none' | 'subtle' | 'hype' | 'cinema' | 'gaming';
+export type SfxPackId = 'none' | 'subtle' | 'hype' | 'cinema' | 'gaming' | 'comedy' | 'podcast';
 
-export type SfxKind = 'whoosh' | 'boom' | 'flash' | 'riser' | 'pop' | 'glitch';
+export type SfxKind =
+  | 'whoosh'
+  | 'boom'
+  | 'flash'
+  | 'riser'
+  | 'pop'
+  | 'glitch'
+  | 'vine-boom'
+  | 'ding'
+  | 'swoosh-down'
+  | 'shutter'
+  | 'bass-drop'
+  | 'tick'
+  | 'record-scratch';
 
 export type ViralStylePresetId =
   | 'hormozi'
@@ -122,6 +139,19 @@ export type ViralStylePresetId =
   | 'ugc-affiliate'
   | 'clean-editorial'
   | 'drama-noir';
+
+export interface ViralityScoreBreakdown {
+  hook: number;     // 0..100
+  pacing: number;   // 0..100
+  emotion: number;  // 0..100
+  clarity: number;  // 0..100
+}
+
+export interface ScoredHookOption {
+  text: string;
+  angle: string;
+  score: number;    // 0..100
+}
 
 export interface AiEditDirection {
   viralStylePreset: ViralStylePresetId;
@@ -205,6 +235,7 @@ export interface SequenceProject {
   subtitleFont?: OverlayFontId;
   subtitleSize?: SubtitleSize;
   subtitleUppercase?: boolean;
+  subtitleAutoEmoji?: boolean;
   subtitlePositionY: number; // 0.18..0.84 vertical position from top
   hookText: string;
   hookStyle: HookStyle;
@@ -221,6 +252,10 @@ export interface SequenceProject {
   suppressSubtitlesForBaked?: boolean;
   viralStylePreset?: ViralStylePresetId;
   colorGrade?: ColorGradeId;
+  brightness?: number;         // 0.7..1.3 (default 1)
+  contrast?: number;           // 0.7..1.4 (default 1)
+  saturation?: number;         // 0..1.8 (default 1)
+  filmGrain?: number;          // 0..0.35 (default 0)
   transitionStyle?: TransitionId;
   sfxPack?: SfxPackId;
   sfxVolume?: number;          // 0..1
@@ -231,8 +266,11 @@ export interface SequenceProject {
   letterboxBars?: boolean;
   cutShake?: boolean;
   aiDirectorNote?: string;
+  viralityScore?: number;      // 0..99
+  scoreBreakdown?: ViralityScoreBreakdown;
   cueSheet?: CueSheetItem[];
   hookOptions?: string[];
+  scoredHooks?: ScoredHookOption[];
   trendResearch?: TrendResearchResult;
   watermarkText: string;
   caption: string;
