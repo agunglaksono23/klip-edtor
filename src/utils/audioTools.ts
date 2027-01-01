@@ -258,6 +258,86 @@ export async function extractAudioWav16kBase64(
   };
 }
 
+export interface RawTimedSubtitle {
+  start: number;
+  end: number;
+  text: string;
+  highlightWord?: string;
+}
+
+/**
+ * Pure helper: shifts per-clip subtitle timestamps into sequence timeline coordinates
+ * while clamping safely inside [offsetSec, maxEndSec] and skipping tiny slivers.
+ */
+export function offsetSubtitleSegments(
+  rows: RawTimedSubtitle[],
+  offsetSec: number,
+  maxEndSec: number,
+  speed = 1
+): RawTimedSubtitle[] {
+  const safeSpeed = speed > 0 ? speed : 1;
+  const out: RawTimedSubtitle[] = [];
+  for (const row of rows) {
+    const text = String(row.text ?? '').trim();
+    if (!text) continue;
+    const rawStart = Number(row.start);
+    const rawEnd = Number(row.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+    const s = Math.max(offsetSec, offsetSec + Math.max(0, rawStart) / safeSpeed);
+    const e = Math.min(maxEndSec, offsetSec + Math.max(0, rawEnd) / safeSpeed);
+    if (e - s <= 0.14) continue;
+    out.push({
+      start: Number(s.toFixed(2)),
+      end: Number(e.toFixed(2)),
+      text,
+      ...(row.highlightWord ? { highlightWord: String(row.highlightWord).trim() } : {}),
+    });
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * Pure helper: formats pre-transcribed timestamped dialogue into a compact hint
+ * for Gemini Vision Director so cuts align cleanly with sentence/punchline boundaries.
+ */
+export function formatTranscriptHintFromSubtitles(
+  entries: Array<{ assetName: string; rows: RawTimedSubtitle[] }>,
+  maxChars = 1900
+): string {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    const cleanName = entry.assetName.replace(/\.[^/.]+$/, '').slice(0, 28);
+    for (const r of entry.rows) {
+      const s = Math.max(0, r.start).toFixed(1);
+      const e = Math.max(0, r.end).toFixed(1);
+      lines.push(`[${cleanName} ${s}s-${e}s] ${r.text.trim()}`);
+      if (lines.join('\n').length >= maxChars) {
+        return lines.join('\n').slice(0, maxChars);
+      }
+    }
+  }
+  return lines.join('\n').slice(0, maxChars);
+}
+
+/**
+ * Extracts ONE clip window [clipStart, clipEnd] as crisp mono WAV (16 kHz <= 45s)
+ * so chunked per-clip transcription works reliably even when total project files exceed 200 MB.
+ */
+export async function extractSingleClipAudioWavBase64(
+  file: File,
+  clipStart: number,
+  clipEnd: number,
+  maxSeconds = 45
+): Promise<{
+  base64: string;
+  mimeType: 'audio/wav';
+  durationSec: number;
+  sizeBytes: number;
+  sampleRate: number;
+}> {
+  return extractAudioWav16kBase64(file, maxSeconds, clipStart, clipEnd);
+}
+
 /**
  * Extracts and concatenates the EXACT active timeline sequence audio
  * (respecting clip order, in/out trim points, and clip speed!) into one

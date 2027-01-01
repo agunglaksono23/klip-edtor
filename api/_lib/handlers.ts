@@ -531,7 +531,7 @@ CTA wajib: ${String(brief.requiredCta || '-')}
 Hashtag wajib: ${reqHashtags.join(' ') || '-'}
 Kata terlarang: ${bannedWords.join(', ') || '-'}
 ${masterDirectives ? `\n=== ATURAN WAJIB MASTER BRIEF ===\n${masterDirectives}` : ''}
-${transcriptHint ? `\nKONTEKS TREN LIVE & TRANSKRIP (wajib disinkronkan dengan hook dan pilihan potongan!):\n${transcriptHint}` : ''}
+${transcriptHint ? `\nKONTEKS DIALOG ASLI & TREN LIVE (PRIORITAS TINGGI! Potong tepat di awal/akhir kalimat atau punchline sesuai timestamp di bawah, JANGAN potong tengah kata!):\n${transcriptHint}` : ''}
 
 PANDUAN KLASIFIKASI ASSET:
 - "bumper": logo akhir, judul film + tanggal tayang, sponsor end card (selalu taruh paling akhir, orderRank 99).
@@ -542,14 +542,14 @@ PANDUAN KLASIFIKASI ASSET:
 - "other": klip tidak relevan dengan brief.
 
 ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK):
-1. Baca timestamp kuning pada setiap tile contact sheet! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
+1. Baca timestamp kuning pada setiap tile contact sheet${transcriptHint ? ' DAN timestamp dialog asli di atas' : ''}! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
 2. Buat 4–9 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep cerita utuh (isi field "selectedConcept"):
-   - Cut #1 WAJIB role="hook" durasi 2.5–4.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / konflik / kejutan di video mana pun (cold open, boleh lompat dari tengah video!).
-   - Cut tengah: selang-seling "setup", "reaction", "climax" (masing-masing 3–9 detik, JANGAN lebih dari 12 detik!). Jaga kesinambungan cerita & jangan mengarang dialog.
+   - Cut #1 WAJIB role="hook" durasi 2.5–4.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / konflik / kejutan / punchline dialog (cold open). Pastikan kalimat pembuka utuh!
+   - Cut tengah: selang-seling "setup", "reaction", "climax" (masing-masing 3–11 detik, JANGAN lebih dari 14 detik!). Jaga kesinambungan cerita, jeda komedi, dan jangan memotong tengah kalimat atau mengarang dialog.
    - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh (MUTLAK JANGAN DIPOTONG!).
 3. Total durasi semua cut cueSheet WAJIB padat (~${idealTotal} dtk bila bahan cukup) dan MUTLAK <= ${maxDur} dtk!
-4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual timestamp) kenapa momen detik itu dipilih, dan "energy" 1–5 (5 paling panas/viral).
-5. Zoom: 1.0–1.16 (hook/reaksi/puncak bisa 1.08–1.14, bumper WAJIB 1.0).
+4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual/dialog timestamp) kenapa momen detik itu dipilih, dan "energy" 1–5 (5 paling panas/viral).
+5. Zoom: 1.0–1.14 (hook/reaksi/puncak bisa 1.06–1.12, bumper WAJIB 1.0).
 
 ATURAN WAJIB HOOK (anti bias & patuh brief!):
 - Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 9 KATA, merujuk ke adegan Cut #1 (role="hook") + konsep yang dipilih${hookKeywords.length ? ` — DAN WAJIB MENYEBUT SALAH SATU: ${hookKeywords.join(' / ')}!` : '!'}
@@ -558,14 +558,15 @@ ATURAN WAJIB HOOK (anti bias & patuh brief!):
 - "suggestedCaption" = caption natural yang memuat pesan promosi wajib (bila ada), CTA wajib, hashtag wajib, dan ZERO kata/larangan campaign.
 
 PENTING LAINNYA:
-- Deteksi "hasBakedSubtitles" = true bila terlihat subtitle/teks dialog/tulisan besar bawaan yang sudah tertanam di area tengah/bawah video, agar sistem TIDAK menumpuk subtitle baru di atasnya!
+- Deteksi "hasBakedSubtitles" = true HANYA bila terlihat **subtitle dialog terbakar yang berganti-ganti mengikuti ucapan** di bagian tengah/bawah video. JANGAN tandai true hanya karena judul film, kartu promo, logo, tanggal tayang, atau watermark!
 - "editDirection": tentukan paket visual & audio paling pas dengan mood frame asli:
-  • Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", letterboxBars true, cutShake true, hookStyle "cinema-stack", hookFont "bebas".
-  • Film bioskop / trailer / reaksi penonton emosional -> preset "cinema-film", grade "cinema", transisi "flash-white", sfxPack "cinema", letterboxBars true, hookStyle "cinema-stack", hookFont "bebas".
-  • Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "whip-zoom", sfxPack "hype", hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
-  • Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", cutShake true, hookStyle "accent", hookFont "anton".
-  • Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "flash-white", sfxPack "subtle", hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
-  • Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "subtle", hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
+  • Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", letterboxBars true, cutShake true, vignetteIntensity 0.28, hookStyle "cinema-stack", hookFont "bebas".
+  • Film komedi / keluarga / drama hangat / promosi bioskop -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "subtle", letterboxBars false, cutShake false, vignetteIntensity 0.12, hookStyle "cinema-stack", hookFont "bebas".
+  • Trailer aksi/epik gelap -> preset "cinema-film", grade "cinema", transisi "crossfade", sfxPack "cinema", letterboxBars false, cutShake false, vignetteIntensity 0.18, hookStyle "cinema-stack", hookFont "bebas".
+  • Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "whip-zoom", sfxPack "hype", letterboxBars false, hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
+  • Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", cutShake true, letterboxBars false, hookStyle "accent", hookFont "anton".
+  • Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "crossfade", sfxPack "subtle", letterboxBars false, hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
+  • Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "subtle", letterboxBars false, hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
   • Isi "directorNote" dengan 1 kalimat Bahasa Indonesia tajam & spesifik menyebut isi video dan alasan potongan, warna, transisi, serta SFX.`;
 
   inputBlocks.push({ type: 'text', text: briefHeader });
@@ -604,11 +605,11 @@ PENTING LAINNYA:
   const ai = getGeminiClient();
   const interaction = await withTimeout(
     ai.interactions.create({
-      model: FAST_MODEL,
+      model: PRO_MODEL,
       system_instruction:
-        'Kamu senior editor video pendek viral Indonesia. Baca timestamp kuning pada storyboard contact sheet, susun Cue Sheet potongan detik nyata yang padat (jangan dump video mentah utuh!), tulis 3 hook tajam non-generik, dan tentukan paket edit viral. Kembalikan JSON ketat sesuai schema.',
+        'Kamu senior editor video pendek viral Indonesia. Baca timestamp kuning pada storyboard contact sheet DAN dialog ber-timestamp (jika tersedia). Potong tepat pada batas kalimat & punchline komedi/emosi (jangan dump video mentah utuh dan jangan potong tengah kata!), tulis 3 hook tajam non-generik, dan tentukan paket edit bersih tanpa flash keras untuk konten komedi/promo. Kembalikan JSON ketat sesuai schema.',
       input: inputBlocks,
-      generation_config: { thinking_level: 'minimal' },
+      generation_config: { thinking_level: 'low' },
       store: false,
       response_format: {
         type: 'text',
@@ -739,7 +740,7 @@ PENTING LAINNYA:
         },
       },
     }),
-    42_000
+    48_000
   );
 
   const rawText = interaction.output_text ?? '';
@@ -753,7 +754,7 @@ PENTING LAINNYA:
     status: 200,
     body: {
       ...sanitized,
-      modelUsed: FAST_MODEL,
+      modelUsed: PRO_MODEL,
       latencyMs: Date.now() - t0,
     },
   };

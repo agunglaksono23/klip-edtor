@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeActiveSpeechIntervals, splitClipBySpeechIntervals } from './audioTools';
+import {
+  computeActiveSpeechIntervals,
+  formatTranscriptHintFromSubtitles,
+  offsetSubtitleSegments,
+  splitClipBySpeechIntervals,
+} from './audioTools';
 import type { TimelineClip } from '../types/clip';
 
 test('computeActiveSpeechIntervals trims long silence and preserves padded speech', () => {
@@ -70,4 +75,34 @@ test('splitClipBySpeechIntervals creates trimmed timeline segments accurately', 
   assert.equal(split[0].endTime, 4.5);
   assert.equal(split[1].startTime, 6);
   assert.equal(split[1].endTime, 9);
+});
+
+test('offsetSubtitleSegments shifts per-clip rows cleanly and clamps within clip slot', () => {
+  const shifted = offsetSubtitleSegments(
+    [
+      { start: 0.5, end: 2.0, text: 'Kerani!' },
+      { start: 3.0, end: 9.0, text: 'Melewati batas', highlightWord: 'batas' },
+      { start: 4.95, end: 5.05, text: 'Terlalu pendek' },
+    ],
+    10,
+    15,
+    1
+  );
+  assert.equal(shifted.length, 2);
+  assert.deepEqual(shifted[0], { start: 10.5, end: 12, text: 'Kerani!' });
+  assert.deepEqual(shifted[1], { start: 13, end: 15, text: 'Melewati batas', highlightWord: 'batas' });
+});
+
+test('formatTranscriptHintFromSubtitles builds compact timestamped dialogue hint for AI Director', () => {
+  const hint = formatTranscriptHintFromSubtitles([
+    {
+      assetName: '1. KLIP MSB.mp4',
+      rows: [
+        { start: 1.2, end: 3.0, text: 'Kerani! Sini kamu!' },
+        { start: 3.5, end: 5.2, text: 'Iya Bos?' },
+      ],
+    },
+  ]);
+  assert.match(hint, /\[1\. KLIP MSB 1\.2s-3\.0s\] Kerani! Sini kamu!/);
+  assert.match(hint, /\[1\. KLIP MSB 3\.5s-5\.2s\] Iya Bos\?/);
 });

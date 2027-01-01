@@ -7,6 +7,7 @@ import {
   generateSrtContent,
   getCanvasDimensions,
   getSequenceDuration,
+  runPreExportQualityChecks,
   validateProjectAgainstBrief,
 } from '../utils/briefEngine';
 import {
@@ -90,6 +91,8 @@ export function ExportModal({
   if (!open) return null;
 
   const compliance = validateProjectAgainstBrief(project, brief);
+  const qcItems = runPreExportQualityChecks(project, brief);
+  const qcIssues = qcItems.filter((item) => item.status !== 'ok');
   const totalDuration = getSequenceDuration(project.clips);
   const dims720 = getCanvasDimensions(project.aspectRatio, 720);
   const dims1080 = getCanvasDimensions(project.aspectRatio, 1080);
@@ -291,6 +294,42 @@ export function ExportModal({
           {!compliance.ready && project.clips.length > 0 && (
             <div className="rounded-lg border border-[#F59E0B]/35 bg-[#1D160B] px-3 py-2 text-xs text-[#FCD34D]">
               {compliance.totalCount - compliance.passedCount} aturan brief belum lengkap — tetap bisa dirender sebagai draf.
+            </div>
+          )}
+
+          {project.clips.length > 0 && qcItems.length > 0 && (
+            <div
+              data-testid="pre-export-qc"
+              className="space-y-1 rounded-lg border border-[#232730] bg-[#0B0C0E] px-3 py-2"
+            >
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-[#F4F5F7]">QC Otomatis Sebelum Ekspor</span>
+                <span className={qcIssues.length === 0 ? 'text-[#4ADE80]' : 'text-[#FCD34D]'}>
+                  {qcIssues.length === 0
+                    ? 'Semua aman'
+                    : `${qcIssues.length} perlu dicek`}
+                </span>
+              </div>
+              <div className="grid gap-1 pt-0.5 sm:grid-cols-2">
+                {qcItems.map((item) => (
+                  <div
+                    key={item.id}
+                    title={item.detail}
+                    className={`flex items-start gap-1.5 text-[11px] leading-snug ${
+                      item.status === 'error'
+                        ? 'text-[#FCA5A5]'
+                        : item.status === 'warn'
+                          ? 'text-[#FCD34D]'
+                          : 'text-[#86EFAC]'
+                    }`}
+                  >
+                    <span className="shrink-0 font-mono">
+                      {item.status === 'error' ? '!' : item.status === 'warn' ? '•' : '✓'}
+                    </span>
+                    <span>{item.label}</span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

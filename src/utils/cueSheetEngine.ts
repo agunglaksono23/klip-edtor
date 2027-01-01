@@ -346,6 +346,7 @@ export function cueSheetToTimelineClips(
       volume: 1,
       cueRole: cue.role,
       cueReason: cue.reason,
+      hasBakedSubtitles: !isBumper && Boolean(asset?.hasBakedSubtitles),
     };
   });
 }

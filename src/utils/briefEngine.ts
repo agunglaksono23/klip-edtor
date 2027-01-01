@@ -1135,6 +1135,7 @@ export function autoBuildSequenceFromBrief(
       zoom: 1,
       speed: 1,
       volume: 1,
+      hasBakedSubtitles: !isBumper && Boolean(a.hasBakedSubtitles),
     };
   };
 
@@ -1232,7 +1233,10 @@ export function autoBuildSequenceFromBrief(
     hookText: chosenHook,
     showHookBanner: Boolean(chosenHook),
     suppressOverlaysOnBumper: true,
-    suppressSubtitlesForBaked: videos.some((v) => v.category !== 'bumper' && Boolean(v.hasBakedSubtitles)),
+    suppressSubtitlesForBaked: (() => {
+      const bodyVideos = videos.filter((v) => v.category !== 'bumper');
+      return bodyVideos.length > 0 && bodyVideos.every((v) => Boolean(v.hasBakedSubtitles));
+    })(),
     trimmedForMaxDuration,
   };
 }
@@ -1366,4 +1370,152 @@ export function resolveClipFocusAndZoomAtProgress(
     zoom: Math.max(1, clip.zoom + deltaZoom * eased),
   };
 }
+
+export interface PreExportQcItem {
+  id: string;
+  status: 'ok' | 'warn' | 'error';
+  label: string;
+  detail: string;
+}
+
+/**
+ * Automated pre-export Quality Control checks verifying bumper safety,
+ * hook brief compliance, subtitle coverage, TikTok/Reels safe zone,
+ * and pre-bumper promo/CTA placement.
+ */
+export function runPreExportQualityChecks(
+  project: SequenceProject,
+  brief: CampaignBrief
+): PreExportQcItem[] {
+  const items: PreExportQcItem[] = [];
+  const totalDur = getSequenceDuration(project.clips);
+  const bumperIdx = project.clips.findIndex((c) => c.category === 'bumper');
+  const hasTrailingBumper = bumperIdx === project.clips.length - 1 && bumperIdx >= 0;
+
+  if (brief.requireBumperEnding) {
+    if (!hasTrailingBumper) {
+      items.push({
+        id: 'qc-bumper-order',
+        status: 'error',
+        label: 'Official Bumper belum di akhir',
+        detail: 'Brief mewajibkan Official Bumper utuh di bagian paling akhir video.',
+      });
+    } else {
+      const bClip = project.clips[bumperIdx];
+      items.push({
+        id: 'qc-bumper-fit',
+        status: 'ok',
+        label: 'Official Bumper utuh di akhir',
+        detail:
+          bClip.fitMode === 'fit-blur'
+            ? 'Mode Fit-Blur aktif agar logo & tanggal tayang tidak terpotong.'
+            : 'Rasio 9:16 pas dan diputar penuh tanpa zoom/filter.',
+      });
+    }
+  }
+
+  if (totalDur < brief.minDuration || totalDur > brief.maxDuration + 0.5) {
+    items.push({
+      id: 'qc-duration',
+      status: 'warn',
+      label: `Durasi ${totalDur.toFixed(1)} dtk di luar brief`,
+      detail: `Rentang wajib brief adalah ${brief.minDuration}–${brief.maxDuration} detik.`,
+    });
+  } else {
+    items.push({
+      id: 'qc-duration',
+      status: 'ok',
+      label: `Durasi pas (${totalDur.toFixed(1)} dtk)`,
+      detail: `Sesuai target ${brief.minDuration}–${brief.maxDuration} detik.`,
+    });
+  }
+
+  const bodyClips = project.clips.filter((c) => c.category !== 'bumper');
+  const unbakedBody = bodyClips.filter((c) => !c.hasBakedSubtitles);
+  if (unbakedBody.length > 0 && project.subtitles.length === 0) {
+    items.push({
+      id: 'qc-subtitles',
+      status: 'warn',
+      label: 'Subtitle otomatis belum terisi',
+      detail: `${unbakedBody.length} klip dialog belum memiliki subtitle.`,
+    });
+  } else if (project.suppressSubtitlesForBaked && project.subtitles.length > 0) {
+    items.push({
+      id: 'qc-subtitles',
+      status: 'warn',
+      label: 'Subtitle disembunyikan global',
+      detail: 'Matikan "Sembunyikan subtitle bawaan" bila hanya sebagian klip yang bersubtitle.',
+    });
+  } else {
+    items.push({
+      id: 'qc-subtitles',
+      status: 'ok',
+      label: `${project.subtitles.length} baris subtitle aktif`,
+      detail: 'Subtitle otomatis hanya disembunyikan pada bumper & klip yang sudah bersubtitle bawaan.',
+    });
+  }
+
+  if (project.aspectRatio === '9:16' && project.subtitlePositionY > 0.8) {
+    items.push({
+      id: 'qc-safe-zone',
+      status: 'warn',
+      label: 'Subtitle terlalu dekat bawah',
+      detail: 'Posisi Y > 80% berisiko tertutup tombol TikTok/Reels (disarankan 68%–76%).',
+    });
+  }
+
+  if (project.showHookBanner && project.hookText.trim()) {
+    const kws = brief.requiredHookKeywords ?? [];
+    if (kws.length > 0) {
+      const lower = project.hookText.toLowerCase();
+      const matched = kws.some((k) => lower.includes(k.toLowerCase()));
+      items.push({
+        id: 'qc-hook',
+        status: matched ? 'ok' : 'warn',
+        label: matched ? 'Headline hook sesuai brief' : 'Headline hook kurang kata kunci wajib',
+        detail: matched
+          ? `Hook aktif: "${project.hookText.slice(0, 48)}".`
+          : `Wajib memuat salah satu kata kunci: ${kws.join(', ')}.`,
+      });
+    } else {
+      items.push({
+        id: 'qc-hook',
+        status: 'ok',
+        label: 'Headline hook aktif',
+        detail: `Tampil ${project.hookDurationSec || 4} dtk pertama.`,
+      });
+    }
+  } else {
+    items.push({
+      id: 'qc-hook',
+      status: 'warn',
+      label: 'Hook pembuka kosong',
+      detail: 'Tambahkan headline 3 detik pertama agar penonton berhenti scrolling.',
+    });
+  }
+
+  if ((brief.requiredPromoMessage?.trim() || brief.requiredCta?.trim()) && !project.showCtaEndCard) {
+    items.push({
+      id: 'qc-cta',
+      status: 'warn',
+      label: 'Kartu Promo / CTA belum aktif',
+      detail: 'Aktifkan agar pesan promosi & CTA muncul tepat sebelum Official Bumper.',
+    });
+  } else if (brief.requiredPromoMessage?.trim() || brief.requiredCta?.trim()) {
+    const win = resolvePreBumperCtaWindow(
+      project.clips,
+      totalDur,
+      project.ctaEndDurationSec || (project.promoBannerText?.trim() ? 5 : 3.5)
+    );
+    items.push({
+      id: 'qc-cta',
+      status: 'ok',
+      label: 'Promo & CTA siap sebelum ending',
+      detail: `Ditampilkan pada ${win.start.toFixed(1)}–${win.end.toFixed(1)} dtk${win.hasTrailingBumper ? ' sebelum Official Bumper' : ''}.`,
+    });
+  }
+
+  return items;
+}
+
 

@@ -928,7 +928,7 @@ export function PreviewStage({
   const effectiveLetterbox =
     !isBumperClip && Boolean(project.letterboxBars) && activeClip?.fitMode === 'fill';
   const activeSub =
-    isBumperClip || project.suppressSubtitlesForBaked
+    isBumperClip || project.suppressSubtitlesForBaked || activeClip?.hasBakedSubtitles
       ? null
       : getActiveSubtitleAtTime(project.subtitles, seqTime);
   const activeWordIdx = activeSub ? getActiveWordIndex(activeSub, seqTime) : -1;

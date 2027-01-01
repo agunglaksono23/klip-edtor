@@ -48,7 +48,11 @@ import {
 import {
   detectClipSilenceIntervals,
   extractClipSequenceAudioWavBase64,
+  extractSingleClipAudioWavBase64,
+  formatTranscriptHintFromSubtitles,
+  offsetSubtitleSegments,
   splitClipBySpeechIntervals,
+  type RawTimedSubtitle,
 } from './utils/audioTools';
 import {
   captureSampleFramesForAi,
@@ -248,6 +252,7 @@ export default function App() {
   const [isRunningLocalSmart, setIsRunningLocalSmart] = useState<boolean>(false);
   const quickUploadRef = useRef<HTMLInputElement>(null);
   const assetsRef = useRef<MediaAsset[]>([]);
+  const perClipTranscriptRef = useRef<Map<string, RawTimedSubtitle[]>>(new Map());
   assetsRef.current = assets;
 
   // Lightweight Undo / Redo snapshot stack (max 25 steps)
@@ -980,9 +985,11 @@ export default function App() {
         };
       });
 
-      const hasAnyBakedSubtitles = updatedAssets.some(
-        (a) => a.kind === 'video' && a.category !== 'bumper' && Boolean(a.hasBakedSubtitles)
+      const bodyVideoAssets = updatedAssets.filter(
+        (a) => a.kind === 'video' && a.category !== 'bumper'
       );
+      const hasAnyBakedSubtitles =
+        bodyVideoAssets.length > 0 && bodyVideoAssets.every((a) => Boolean(a.hasBakedSubtitles));
       const cleanHookOptions = Array.isArray(parsed.data.hookOptions)
         ? parsed.data.hookOptions
             .map((h) => scrubBannedWords(String(h || ''), targetBrief.bannedWords).clean.trim())
@@ -1037,13 +1044,18 @@ export default function App() {
       const scan = await runAiAssetScan(activeBrief, assets);
       setAssets(scan.updatedAssets);
 
-      // Sync categories, AI Creative Director style/FX/SFX & baked-subtitle guard onto current project
-      const catByAsset = new Map(scan.updatedAssets.map((a) => [a.id, a.category]));
+      // Sync categories, per-clip baked-subtitle flags & AI Creative Director style/FX/SFX
+      const assetById = new Map(scan.updatedAssets.map((a) => [a.id, a]));
       setProject((prev) => ({
         ...prev,
         clips: prev.clips.map((c) => {
-          const nextCat = catByAsset.get(c.assetId);
-          return nextCat ? { ...c, category: nextCat } : c;
+          const hitAsset = assetById.get(c.assetId);
+          if (!hitAsset) return c;
+          return {
+            ...c,
+            category: hitAsset.category,
+            hasBakedSubtitles: hitAsset.category !== 'bumper' && Boolean(hitAsset.hasBakedSubtitles),
+          };
         }),
         ...directionToProjectPatch(scan.editDirection),
         cueSheet: scan.cueSheet,
@@ -1051,13 +1063,16 @@ export default function App() {
         hookText: scan.suggestedHook || prev.hookText,
         showHookBanner: Boolean(scan.suggestedHook || prev.hookText),
         caption: prev.caption.trim() || scan.suggestedCaption,
-        suppressSubtitlesForBaked: scan.hasAnyBakedSubtitles ? true : prev.suppressSubtitlesForBaked,
+        suppressSubtitlesForBaked: scan.hasAnyBakedSubtitles ? true : false,
       }));
 
       const lat =
         typeof scan.latencyMs === 'number' ? ` (${(scan.latencyMs / 1000).toFixed(1)} dtk)` : '';
-      const bakedNote = scan.hasAnyBakedSubtitles
-        ? ' Subtitle bawaan terdeteksi (teks ganda disembunyikan).'
+      const bakedCount = scan.updatedAssets.filter(
+        (a) => a.kind === 'video' && a.category !== 'bumper' && Boolean(a.hasBakedSubtitles)
+      ).length;
+      const bakedNote = bakedCount > 0
+        ? ` Subtitle bawaan terdeteksi pada ${bakedCount} klip (teks ganda disembunyikan khusus klip tersebut).`
         : '';
       setAiScanSummary(`${scan.overallSummary || 'Analisa video selesai.'}${lat}${bakedNote}`);
     } catch (err) {
@@ -1312,43 +1327,137 @@ export default function App() {
     setIsExtractingAudio(true);
     setAnalyzeStatus('Mengekstrak audio sesuai urutan & potongan timeline...');
     try {
-      const extracted = await extractClipSequenceAudioWavBase64(project.clips, assets, 95);
-      setAnalyzeStatus(
-        `Audio timeline siap (${Math.round(extracted.sizeBytes / 1024)} KB, ${Math.round(extracted.sampleRate / 1000)} kHz) — menyusun subtitle AI...`
+      const uniqueAssetIds = Array.from(
+        new Set(project.clips.filter((c) => c.category !== 'bumper').map((c) => c.assetId))
       );
-      const response = await fetch('/api/analyze-brief', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          brief: activeBrief,
-          audioBase64: extracted.base64,
-          audioMimeType: extracted.mimeType,
-          durationSeconds: extracted.durationSec,
-          niche: activeBrief.mode,
-          sourceTitle: project.title,
-        }),
-      });
-      const res = await readJsonSafe<{
-        clips?: Array<Record<string, unknown>>;
-        latencyMs?: number;
-      }>(response);
-      if (!res.ok || !res.data) {
-        throw new Error(res.error || 'Gagal membuat subtitle dari suara video.');
+      const totalUniqueBytes = uniqueAssetIds.reduce(
+        (sum, id) => sum + (assets.find((a) => a.id === id)?.sizeBytes ?? 0),
+        0
+      );
+      const bodyDurSec = project.clips
+        .filter((c) => c.category !== 'bumper')
+        .reduce((sum, c) => sum + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)), 0);
+
+      let collectedSubs: RawTimedSubtitle[] = [];
+      let hookCandidate = '';
+      let captionCandidate = '';
+      let totalLatencyMs: number | undefined;
+      let usedChunked = false;
+
+      const preferSingleShot = totalUniqueBytes <= 85 * 1024 * 1024 && bodyDurSec <= 55;
+      if (preferSingleShot) {
+        try {
+          const extracted = await extractClipSequenceAudioWavBase64(project.clips, assets, 95);
+          setAnalyzeStatus(
+            `Audio timeline siap (${Math.round(extracted.sizeBytes / 1024)} KB, ${Math.round(extracted.sampleRate / 1000)} kHz) — menyusun subtitle AI...`
+          );
+          const response = await fetch('/api/analyze-brief', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              brief: activeBrief,
+              audioBase64: extracted.base64,
+              audioMimeType: extracted.mimeType,
+              durationSeconds: extracted.durationSec,
+              niche: activeBrief.mode,
+              sourceTitle: project.title,
+            }),
+          });
+          const res = await readJsonSafe<{
+            clips?: Array<Record<string, unknown>>;
+            latencyMs?: number;
+          }>(response);
+          if (res.ok && res.data) {
+            totalLatencyMs = res.data.latencyMs;
+            const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
+            hookCandidate = String(firstClip?.hookText || '');
+            captionCandidate = String(firstClip?.caption || '');
+            const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+            collectedSubs = aiSubs.map((s: Record<string, unknown>, i: number) => ({
+              start: Math.max(0, Number(s.start) || i * 2.5),
+              end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
+              text: String(s.text || ''),
+              highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+            }));
+          }
+        } catch {
+          // Fall through cleanly to chunked per-clip extraction
+        }
       }
 
-      const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
-      const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
-      if (aiSubs.length === 0) {
+      if (collectedSubs.length === 0) {
+        usedChunked = true;
+        const slots = buildSequenceSlots(project.clips);
+        const bodySlots = slots.filter(
+          (s) => s.clip.category !== 'bumper' && !s.clip.hasBakedSubtitles
+        );
+        let failedClips = 0;
+        for (let idx = 0; idx < bodySlots.length; idx++) {
+          const slot = bodySlots[idx];
+          const asset = assets.find((a) => a.id === slot.clip.assetId);
+          if (!asset) continue;
+          setAnalyzeStatus(
+            `Mengekstrak subtitle per klip (${idx + 1}/${bodySlots.length}): ${slot.clip.title}...`
+          );
+          try {
+            const clipWav = await extractSingleClipAudioWavBase64(
+              asset.file,
+              slot.clip.startTime,
+              slot.clip.endTime,
+              40
+            );
+            const response = await fetch('/api/analyze-brief', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                brief: activeBrief,
+                audioBase64: clipWav.base64,
+                audioMimeType: clipWav.mimeType,
+                durationSeconds: clipWav.durationSec,
+                niche: activeBrief.mode,
+                sourceTitle: slot.clip.title,
+              }),
+            });
+            const res = await readJsonSafe<{ clips?: Array<Record<string, unknown>> }>(response);
+            if (!res.ok || !res.data) {
+              failedClips++;
+              continue;
+            }
+            const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
+            if (!hookCandidate && firstClip?.hookText) hookCandidate = String(firstClip.hookText);
+            if (!captionCandidate && firstClip?.caption) captionCandidate = String(firstClip.caption);
+            const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+            const rawRows: RawTimedSubtitle[] = aiSubs.map((s: Record<string, unknown>, i: number) => ({
+              start: Math.max(0, Number(s.start) || i * 2),
+              end: Math.max(0.6, Number(s.end) || (i + 1) * 2),
+              text: String(s.text || ''),
+              highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+            }));
+            collectedSubs.push(
+              ...offsetSubtitleSegments(rawRows, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
+            );
+          } catch {
+            failedClips++;
+          }
+        }
+        if (collectedSubs.length === 0 && failedClips > 0) {
+          throw new Error(
+            'Gagal memproses audio di semua klip. Pastikan AI server aktif dan file memiliki trek suara.'
+          );
+        }
+      }
+
+      if (collectedSubs.length === 0) {
         setAnalyzeStatus('Tidak terdeteksi dialog ucapan yang jelas pada audio timeline ini.');
         return;
       }
 
-      const mappedSubs = aiSubs.map((s: Record<string, unknown>, i: number) => ({
+      const mappedSubs = collectedSubs.map((s, i) => ({
         id: `sub-wav-${Date.now()}-${i}`,
-        start: Math.max(0, Number(s.start) || i * 2.5),
-        end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
-        text: String(s.text || ''),
-        highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+        start: s.start,
+        end: s.end,
+        text: s.text,
+        highlightWord: s.highlightWord,
       }));
       const viralSubs = chunkSubtitlesForViral(mappedSubs, 3);
 
@@ -1358,10 +1467,10 @@ export default function App() {
           ...prev,
           hookText:
             prev.hookText.trim() ||
-            scrubBannedWords(String(firstClip?.hookText || ''), activeBrief.bannedWords).clean,
-          showHookBanner: prev.showHookBanner || Boolean(firstClip?.hookText),
+            scrubBannedWords(hookCandidate, activeBrief.bannedWords).clean,
+          showHookBanner: prev.showHookBanner || Boolean(hookCandidate),
           caption: enforceBriefCaption(
-            prev.caption.trim() || String(firstClip?.caption || ''),
+            prev.caption.trim() || captionCandidate,
             activeBrief
           ),
           // Preserve user's chosen captionStyle & subtitleFont!
@@ -1369,9 +1478,11 @@ export default function App() {
         };
       });
       const lat =
-        typeof res.data.latencyMs === 'number'
-          ? ` (${(res.data.latencyMs / 1000).toFixed(1)} dtk)`
-          : '';
+        typeof totalLatencyMs === 'number'
+          ? ` (${(totalLatencyMs / 1000).toFixed(1)} dtk)`
+          : usedChunked
+            ? ' (mode per-klip)'
+            : '';
       setAnalyzeStatus(
         `${viralSubs.length} baris subtitle pendek dibuat sinkron timeline${lat}.`
       );
@@ -1716,10 +1827,73 @@ export default function App() {
         trendRefreshed ||
         !cachedTrendMatches;
 
+      // 2a) Audio-First pass: pre-transcribe up to 2 primary dialogue clips BEFORE Vision Director cuts!
+      let audioTranscriptHint = '';
+      if (needsScan && aiConfigured === true && !transcript.trim()) {
+        const preCandidates = videoAssets
+          .filter(
+            (v) =>
+              v.category !== 'bumper' &&
+              !v.name.toLowerCase().includes('bumper') &&
+              v.sizeBytes <= 65 * 1024 * 1024 &&
+              v.duration >= 3
+          )
+          .sort((a, b) => b.duration - a.duration)
+          .slice(0, 2);
+        const hintEntries: Array<{ assetName: string; rows: RawTimedSubtitle[] }> = [];
+        for (let i = 0; i < preCandidates.length; i++) {
+          const cand = preCandidates[i];
+          const cachedRows = perClipTranscriptRef.current.get(cand.id);
+          if (cachedRows && cachedRows.length > 0) {
+            hintEntries.push({ assetName: cand.name, rows: cachedRows });
+            continue;
+          }
+          setFullAutoStageText(
+            `2/5 Audio-First: mendengar dialog klip ${i + 1}/${preCandidates.length} (${cand.name.slice(0, 24)})...`
+          );
+          try {
+            const clipWav = await extractSingleClipAudioWavBase64(cand.file, 0, Math.min(cand.duration, 38), 38);
+            const preRes = await fetch('/api/analyze-brief', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                brief: effectiveBrief,
+                audioBase64: clipWav.base64,
+                audioMimeType: clipWav.mimeType,
+                durationSeconds: clipWav.durationSec,
+                niche: effectiveBrief.mode,
+                sourceTitle: cand.name,
+              }),
+            });
+            const preParsed = await readJsonSafe<{ clips?: Array<Record<string, unknown>> }>(preRes);
+            const firstPre = preParsed.ok && Array.isArray(preParsed.data?.clips) ? preParsed.data.clips[0] : null;
+            const rawSubs = Array.isArray(firstPre?.subtitles) ? firstPre.subtitles : [];
+            const cleanedRows: RawTimedSubtitle[] = rawSubs
+              .map((s: Record<string, unknown>) => ({
+                start: Math.max(0, Number(s.start) || 0),
+                end: Math.max(0.4, Number(s.end) || 1.2),
+                text: String(s.text || '').trim(),
+                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+              }))
+              .filter((r) => r.text.length > 0);
+            if (cleanedRows.length > 0) {
+              perClipTranscriptRef.current.set(cand.id, cleanedRows);
+              hintEntries.push({ assetName: cand.name, rows: cleanedRows });
+            }
+          } catch {
+            // Best-effort Audio-First pre-pass: continue to Vision scan cleanly
+          }
+        }
+        audioTranscriptHint = formatTranscriptHintFromSubtitles(hintEntries, 1900);
+      }
+
       if (needsScan && aiConfigured !== false) {
-        setFullAutoStageText('2/4 Gemini Vision Director membaca storyboard sesuai Master Brief...');
+        setFullAutoStageText('3/5 Gemini Vision Director (Pro) menyusun potongan sesuai dialog & brief...');
         try {
-          const scan = await runAiAssetScan(effectiveBrief, assets, trendContextForScan);
+          const combinedScanContext = [trendContextForScan, audioTranscriptHint]
+            .filter(Boolean)
+            .join('\n\n');
+          const scan = await runAiAssetScan(effectiveBrief, assets, combinedScanContext);
           workingAssets = scan.updatedAssets;
           selectedConcept = scan.selectedConcept || '';
           scanHook = scan.suggestedHook;
@@ -1730,9 +1904,12 @@ export default function App() {
           aiDirection = scan.editDirection;
           setAssets(workingAssets);
           if (scan.overallSummary) {
+            const bakedCount = workingAssets.filter(
+              (a) => a.kind === 'video' && a.category !== 'bumper' && Boolean(a.hasBakedSubtitles)
+            ).length;
             setAiScanSummary(
-              scan.hasAnyBakedSubtitles
-                ? `${scan.overallSummary} (Subtitle bawaan terdeteksi — teks tambahan disembunyikan).`
+              bakedCount > 0
+                ? `${scan.overallSummary} (Subtitle bawaan terdeteksi di ${bakedCount} klip — teks ganda disembunyikan khusus klip itu).`
                 : scan.overallSummary
             );
           }
@@ -1746,9 +1923,10 @@ export default function App() {
           );
         }
       } else {
-        scanBaked = workingAssets.some(
-          (a) => a.kind === 'video' && a.category !== 'bumper' && Boolean(a.hasBakedSubtitles)
+        const bodyVids = workingAssets.filter(
+          (a) => a.kind === 'video' && a.category !== 'bumper'
         );
+        scanBaked = bodyVids.length > 0 && bodyVids.every((a) => Boolean(a.hasBakedSubtitles));
         scanCueSheet = project.cueSheet ?? [];
       }
 
@@ -1910,15 +2088,58 @@ export default function App() {
         };
       });
 
-      // 5) Final hook, caption, subtitle sync & anti double-subtitle guard
-      setFullAutoStageText('4/4 Memasang warna, transisi, SFX, subtitle & hook viral...');
+      // Auto face/subject reframing on cropped non-bumper body clips (best-effort, max 5 clips)
+      setFullAutoStageText('4/5 Melacak posisi wajah/subjek & memasang subtitle...');
+      const framedClips: TimelineClip[] = [];
+      let trackedCount = 0;
+      for (const c of zoomed) {
+        if (
+          c.category === 'bumper' ||
+          c.fitMode !== 'fill' ||
+          trackedCount >= 5 ||
+          c.endTime - c.startTime < 1.2
+        ) {
+          framedClips.push(c);
+          continue;
+        }
+        const asset = workingAssets.find((a) => a.id === c.assetId);
+        if (!asset || asset.kind !== 'video') {
+          framedClips.push(c);
+          continue;
+        }
+        try {
+          const tracked = await trackSubjectKeyframesInClip(
+            asset.objectUrl,
+            c.startTime,
+            c.endTime,
+            3
+          );
+          trackedCount++;
+          if (tracked.confidence >= 0.25) {
+            framedClips.push({
+              ...c,
+              focusX: tracked.focusX,
+              focusY: tracked.focusY,
+              focusEndX: tracked.focusEndX,
+              focusEndY: tracked.focusEndY,
+            });
+          } else {
+            framedClips.push(c);
+          }
+        } catch {
+          framedClips.push(c);
+        }
+      }
+
+      // 5) Final hook, caption, subtitle sync & per-clip anti double-subtitle guard
+      setFullAutoStageText('5/5 Memasang warna, transisi, SFX, subtitle & hook viral...');
       const bodyDuration = Math.max(
         1,
-        zoomed
+        framedClips
           .filter((c) => c.category !== 'bumper')
           .reduce((acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)), 0)
       );
-      const totalCutDuration = zoomed.reduce(
+      const totalCutDuration = framedClips.reduce(
         (acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)),
         0
       );
@@ -1927,61 +2148,148 @@ export default function App() {
         .reduce((acc, a) => acc + Math.max(0, a.duration), 0);
 
       // Only remap existing subtitles if the new cueClips preserve the same source clip order & ranges.
-      // When cueSheet generates brand-new highlight windows, clear stale subtitles so text never desyncs.
       const preservedSourceWindows = clipsMatchSourceRanges(project.clips, cueClips);
       let nextSubs =
         project.subtitles.length > 0 && preservedSourceWindows
           ? remapSubtitlesForSilenceCut(chunkSubtitlesForViral(project.subtitles, 3), silenceReplacements)
           : [];
 
-      // Automatically extract real sequence-aligned subtitles via Gemini Audio AI (even if Vision scan recovered!)
-      const suppressBaked = scanBaked || builtMeta.suppressSubtitlesForBaked;
+      // Per-clip baked-subtitle guard: only suppress globally if ALL body clips have burned-in dialogue subtitles
+      const suppressBaked = scanBaked && builtMeta.suppressSubtitlesForBaked;
       let subtitleAiErrorMsg: string | null = null;
       if (nextSubs.length === 0 && !suppressBaked && aiConfigured === true) {
-        try {
-          setFullAutoStageText('4/4 Gemini Audio AI mengekstrak subtitle presisi...');
-          const extracted = await extractClipSequenceAudioWavBase64(zoomed, workingAssets, 95);
-          const subRes = await fetch('/api/analyze-brief', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              brief: effectiveBrief,
-              audioBase64: extracted.base64,
-              audioMimeType: extracted.mimeType,
-              durationSeconds: extracted.durationSec,
-              niche: effectiveBrief.mode,
-              sourceTitle: zoomed[0]?.title || project.title,
-            }),
-          });
-          const subParsed = await readJsonSafe<{
-            clips?: Array<Record<string, unknown>>;
-          }>(subRes);
-          if (!subParsed.ok) {
-            subtitleAiErrorMsg = subParsed.error || 'Subtitle audio AI gagal diproses.';
-            setAnalyzeError(subtitleAiErrorMsg);
-          } else {
-            const firstClip = Array.isArray(subParsed.data?.clips)
-              ? subParsed.data.clips[0]
-              : null;
-            const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
-            if (aiSubs.length > 0) {
-              nextSubs = chunkSubtitlesForViral(
-                aiSubs.map((s: Record<string, unknown>, i: number) => ({
-                  id: `sub-auto-${Date.now()}-${i}`,
-                  start: Math.max(0, Number(s.start) || i * 2.5),
-                  end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
+        const finalSlots = buildSequenceSlots(framedClips);
+        const bodySlots = finalSlots.filter(
+          (s) => s.clip.category !== 'bumper' && !s.clip.hasBakedSubtitles
+        );
+        const uniqueBodyBytes = Array.from(new Set(bodySlots.map((s) => s.clip.assetId))).reduce(
+          (sum, id) => sum + (workingAssets.find((a) => a.id === id)?.sizeBytes ?? 0),
+          0
+        );
+        let rawCollected: RawTimedSubtitle[] = [];
+
+        // Fast single-shot extraction only when files are light & compact
+        if (uniqueBodyBytes <= 85 * 1024 * 1024 && bodyDuration <= 55) {
+          try {
+            setFullAutoStageText('5/5 Gemini Audio AI mengekstrak subtitle presisi...');
+            const extracted = await extractClipSequenceAudioWavBase64(framedClips, workingAssets, 95);
+            const subRes = await fetch('/api/analyze-brief', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                brief: effectiveBrief,
+                audioBase64: extracted.base64,
+                audioMimeType: extracted.mimeType,
+                durationSeconds: extracted.durationSec,
+                niche: effectiveBrief.mode,
+                sourceTitle: framedClips[0]?.title || project.title,
+              }),
+            });
+            const subParsed = await readJsonSafe<{
+              clips?: Array<Record<string, unknown>>;
+            }>(subRes);
+            if (!subParsed.ok) {
+              subtitleAiErrorMsg = subParsed.error || 'Subtitle audio AI gagal diproses.';
+            } else {
+              const firstClip = Array.isArray(subParsed.data?.clips)
+                ? subParsed.data.clips[0]
+                : null;
+              const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+              rawCollected = aiSubs.map((s: Record<string, unknown>, i: number) => ({
+                start: Math.max(0, Number(s.start) || i * 2.5),
+                end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
+                text: String(s.text || ''),
+                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+              }));
+            }
+          } catch (err) {
+            subtitleAiErrorMsg =
+              err instanceof Error ? err.message : 'Ekstraksi subtitle audio gabungan gagal.';
+          }
+        }
+
+        // Reliable per-clip fallback (handles 220+ MB projects & reuses Audio-First cache!)
+        if (rawCollected.length === 0 && bodySlots.length > 0) {
+          subtitleAiErrorMsg = null;
+          for (let i = 0; i < bodySlots.length; i++) {
+            const slot = bodySlots[i];
+            const asset = workingAssets.find((a) => a.id === slot.clip.assetId);
+            if (!asset) continue;
+            // Reuse Audio-First pre-transcript rows when they cover this cut
+            const cached = perClipTranscriptRef.current.get(asset.id);
+            const coverHit =
+              cached &&
+              cached.filter((r) => r.end > slot.clip.startTime && r.start < slot.clip.endTime - 0.1);
+            if (coverHit && coverHit.length > 0 && slot.clip.endTime <= 38) {
+              const shifted = coverHit.map((r) => ({
+                ...r,
+                start: r.start - slot.clip.startTime,
+                end: r.end - slot.clip.startTime,
+              }));
+              rawCollected.push(
+                ...offsetSubtitleSegments(shifted, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
+              );
+              continue;
+            }
+            setFullAutoStageText(
+              `5/5 Subtitle per klip (${i + 1}/${bodySlots.length}): ${slot.clip.title}...`
+            );
+            try {
+              const clipWav = await extractSingleClipAudioWavBase64(
+                asset.file,
+                slot.clip.startTime,
+                slot.clip.endTime,
+                40
+              );
+              const subRes = await fetch('/api/analyze-brief', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  brief: effectiveBrief,
+                  audioBase64: clipWav.base64,
+                  audioMimeType: clipWav.mimeType,
+                  durationSeconds: clipWav.durationSec,
+                  niche: effectiveBrief.mode,
+                  sourceTitle: slot.clip.title,
+                }),
+              });
+              const subParsed = await readJsonSafe<{
+                clips?: Array<Record<string, unknown>>;
+              }>(subRes);
+              if (subParsed.ok && Array.isArray(subParsed.data?.clips)) {
+                const firstClip = subParsed.data.clips[0];
+                const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+                const rows: RawTimedSubtitle[] = aiSubs.map((s: Record<string, unknown>, j: number) => ({
+                  start: Math.max(0, Number(s.start) || j * 2),
+                  end: Math.max(0.6, Number(s.end) || (j + 1) * 2),
                   text: String(s.text || ''),
                   highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-                })),
-                3
-              );
+                }));
+                rawCollected.push(
+                  ...offsetSubtitleSegments(rows, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
+                );
+              } else if (!subParsed.ok) {
+                subtitleAiErrorMsg = subParsed.error || 'Sebagian subtitle klip gagal diproses.';
+              }
+            } catch (err) {
+              subtitleAiErrorMsg =
+                err instanceof Error ? err.message : 'Sebagian audio klip gagal dibaca.';
             }
           }
-        } catch (err) {
-          subtitleAiErrorMsg =
-            err instanceof Error
-              ? err.message
-              : 'Ekstraksi subtitle audio AI gagal.';
+        }
+
+        if (rawCollected.length > 0) {
+          nextSubs = chunkSubtitlesForViral(
+            rawCollected.map((s, i) => ({
+              id: `sub-auto-${Date.now()}-${i}`,
+              start: s.start,
+              end: s.end,
+              text: s.text,
+              highlightWord: s.highlightWord,
+            })),
+            3
+          );
+        } else if (subtitleAiErrorMsg) {
           setAnalyzeError(subtitleAiErrorMsg);
         }
       }
@@ -2012,8 +2320,8 @@ export default function App() {
         recordHistory(prev);
         return {
           ...prev,
-          title: zoomed[0]?.title || prev.title,
-          clips: zoomed,
+          title: framedClips[0]?.title || prev.title,
+          clips: framedClips,
           cueSheet: finalCueSheet,
           hookOptions:
             scanHookOptions.length > 0 ? scanHookOptions : finalHook ? [finalHook] : prev.hookOptions,
@@ -2048,7 +2356,7 @@ export default function App() {
           suppressSubtitlesForBaked: suppressBaked,
         };
       });
-      if (zoomed[0]) setSelectedClipId(zoomed[0].id);
+      if (framedClips[0]) setSelectedClipId(framedClips[0].id);
       setSeekCommand({ seqTime: 0, nonce: Date.now() });
 
       const presetLabel = getViralStylePreset(finalDirection.viralStylePreset).label;
@@ -2057,19 +2365,22 @@ export default function App() {
         ? ` · Tren "${liveTrend.detectedFigures[0]?.name || liveTrend.trendingTopics[0] || 'live'}"`
         : '';
       const bakedMsg = suppressBaked ? ' · anti subtitle ganda' : '';
+      const trackMsg = trackedCount > 0 ? ` · ${trackedCount} klip auto-fokus wajah` : '';
       const conceptMsg = selectedConcept ? ` · Konsep: "${selectedConcept}"` : '';
       const subMsg = nextSubs.length > 0
         ? ` · ${nextSubs.length} subtitle AI`
         : subtitleAiErrorMsg
           ? ` · subtitle AI gagal (${subtitleAiErrorMsg})`
-          : '';
+          : aiConfigured === false
+            ? ' · subtitle otomatis dilewati (AI server belum aktif)'
+            : '';
       const fallbackMsg = usedFallbackHeuristic
         ? ' · Catatan: analisa visual AI dilewati/gagal, potongan memakai cadangan.'
         : '';
       const warnSuffix = !updatedReadiness.canAutoEdit
         ? ` · Peringatan: ${updatedReadiness.warningMessage}`
         : '';
-      const finalMsg = `Selesai! ${finalCueSheet.length} cut (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${conceptMsg}${trendMsg}${bakedMsg}${subMsg}${fallbackMsg}.${warnSuffix}`;
+      const finalMsg = `Selesai! ${finalCueSheet.length} cut (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${trackMsg}${conceptMsg}${trendMsg}${bakedMsg}${subMsg}${fallbackMsg}.${warnSuffix}`;
       setPacingNotice(finalMsg);
       setAutoEditNotice(finalMsg);
     } finally {
@@ -2077,7 +2388,7 @@ export default function App() {
       setIsFullAutoRunning(false);
       setFullAutoStageText(null);
     }
-  }, [assets, activeBrief, project, callAiParseBrief, runAiAssetScan, handleResearchTrends, aiConfigured, aiHealthError, recordHistory]);
+  }, [assets, activeBrief, project, transcript, callAiParseBrief, runAiAssetScan, handleResearchTrends, aiConfigured, aiHealthError, recordHistory]);
 
   const handleBeatSyncCuts = useCallback(async () => {
     setPacingNotice(null);

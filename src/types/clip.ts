@@ -64,6 +64,7 @@ export interface TimelineClip {
   volume: number;      // 0..1.5
   cueRole?: CueRole;
   cueReason?: string;
+  hasBakedSubtitles?: boolean;
 }
 
 export interface SubtitleSegment {

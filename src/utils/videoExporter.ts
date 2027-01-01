@@ -321,9 +321,10 @@ export function drawOverlays(
   }
 
   // Dynamic subtitle positioned at exact user-controlled Y (1:1 WYSIWYG with PreviewStage!)
-  const activeSub = project.suppressSubtitlesForBaked
-    ? null
-    : getActiveSubtitleAtTime(project.subtitles, seqTime);
+  const activeSub =
+    project.suppressSubtitlesForBaked || clip.hasBakedSubtitles
+      ? null
+      : getActiveSubtitleAtTime(project.subtitles, seqTime);
   if (activeSub && activeSub.text.trim()) {
     const subMeta = getOverlayFontCanvas(project.subtitleFont ?? 'poppins');
     const subTextRaw = project.subtitleUppercase

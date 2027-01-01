@@ -17,6 +17,7 @@ import {
   parseRawBriefText,
   resolveClipAtSequenceTime,
   resolvePreBumperCtaWindow,
+  runPreExportQualityChecks,
   shouldWarnHeavyFile,
   validateProjectAgainstBrief,
 } from './briefEngine';
@@ -481,7 +482,9 @@ test('autoBuildSequenceFromBrief honors AI vision orderRank, skips off-brief cli
     built.clips.map((c) => c.assetId),
     ['first', 'second', 'bumper']
   );
-  assert.equal(built.suppressSubtitlesForBaked, true);
+  assert.equal(built.clips[0].hasBakedSubtitles, false);
+  assert.equal(built.clips[1].hasBakedSubtitles, true);
+  assert.equal(built.suppressSubtitlesForBaked, false);
 });
 
 test('parseRawBriefText extracts MSB3 Master Creative Brief fields including multi-line DILARANG and Official Bumper', () => {
@@ -525,4 +528,27 @@ test('resolvePreBumperCtaWindow anchors Promo+CTA strictly before any trailing O
   assert.equal(noBumperWin.hasTrailingBumper, false);
   assert.equal(noBumperWin.end, 32);
   assert.equal(noBumperWin.start, 28);
+});
+
+test('runPreExportQualityChecks flags missing subtitles, unsafe Y position, and missing hook keyword', () => {
+  const qc = runPreExportQualityChecks(
+    {
+      ...baseProject,
+      subtitles: [],
+      subtitlePositionY: 0.84,
+      hookText: 'Video lucu banget',
+      showHookBanner: true,
+      showCtaEndCard: false,
+    },
+    {
+      ...masaIndahBrief,
+      requiredHookKeywords: ['Bossman'],
+      requiredPromoMessage: 'Tayang Lebaran 2027',
+    }
+  );
+  assert.equal(qc.find((i) => i.id === 'qc-subtitles')?.status, 'warn');
+  assert.equal(qc.find((i) => i.id === 'qc-safe-zone')?.status, 'warn');
+  assert.equal(qc.find((i) => i.id === 'qc-hook')?.status, 'warn');
+  assert.equal(qc.find((i) => i.id === 'qc-cta')?.status, 'warn');
+  assert.equal(qc.find((i) => i.id === 'qc-bumper-fit')?.status, 'ok');
 });
