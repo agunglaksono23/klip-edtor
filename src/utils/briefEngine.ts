@@ -184,9 +184,15 @@ export function resolvePreBumperCtaWindow(
     }
   }
   const hasTrailingBumper = firstTrailingBumperIdx > 0 && firstTrailingBumperIdx < clips.length;
+  const lastBodyIdx = firstTrailingBumperIdx - 1;
+  const lastBodySlot = lastBodyIdx >= 0 ? slots[lastBodyIdx] : null;
   const end = hasTrailingBumper ? slots[firstTrailingBumperIdx].seqStart : totalDuration;
   const dur = Math.max(2.5, Number.isFinite(ctaDurationSec) && ctaDurationSec > 0 ? ctaDurationSec : 4);
-  const start = Math.max(0, end - dur);
+  let start = Math.max(0, end - dur);
+  // Keep card cleanly anchored within the final body clip when it is long enough to read (>= 2.0s)
+  if (lastBodySlot && end - lastBodySlot.seqStart >= 2.0 && start < lastBodySlot.seqStart) {
+    start = lastBodySlot.seqStart;
+  }
   return { start, end, hasTrailingBumper };
 }
 

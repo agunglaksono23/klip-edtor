@@ -40,6 +40,7 @@ import {
 import {
   computeHookFontPx,
   computeSubtitleFontPx,
+  dedupePromoAndCta,
   getOverlayFontCanvas,
   pickViralEmojiForText,
   resolveSubtitleRenderY,
@@ -990,12 +991,13 @@ export function PreviewStage({
     (project.hookDurationSec <= 0 || seqTime <= project.hookDurationSec);
   const showPersistentNow =
     !isBumperClip && project.showPersistentLabel && project.persistentLabel.trim().length > 0;
-  const hasPromoText = Boolean(project.promoBannerText?.trim());
-  const hasCtaText = Boolean(project.ctaBannerText.trim());
+  const dedupedCard = dedupePromoAndCta(project.promoBannerText, project.ctaBannerText);
+  const hasPromoText = Boolean(dedupedCard.promo);
+  const hasCtaText = Boolean(dedupedCard.cta);
   const ctaWin = resolvePreBumperCtaWindow(
     project.clips,
     totalDuration,
-    project.ctaEndDurationSec || (hasPromoText ? 5 : 3.5)
+    project.ctaEndDurationSec || (hasPromoText ? 4.5 : 3.5)
   );
   const showCtaNow =
     !isBumperClip &&
@@ -1302,8 +1304,16 @@ export function PreviewStage({
                 <div
                   aria-hidden="true"
                   className={`pointer-events-none absolute inset-0 ${
-                    isBumperClip ? 'bg-black/6' : 'bg-black/10'
+                    isBumperClip ? 'bg-black/14' : 'bg-black/32'
                   }`}
+                />
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    background:
+                      'linear-gradient(180deg, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0) 22%, rgba(0,0,0,0) 78%, rgba(0,0,0,0.38) 100%)',
+                  }}
                 />
               </>
             )}
@@ -1703,11 +1713,13 @@ export function PreviewStage({
                     className="max-w-[92%] leading-snug text-white"
                     style={{
                       fontFamily: subFontMeta.cssFamily,
-                      fontWeight: Math.min(700, subFontMeta.weight),
+                      fontWeight: Math.min(800, subFontMeta.weight),
                       letterSpacing: subFontMeta.letterSpacing,
-                      fontSize: `${(wysiwygSubFontPx * 0.82).toFixed(1)}px`,
+                      fontSize: `${(wysiwygSubFontPx * 0.9).toFixed(1)}px`,
                       textTransform: subUpper ? 'uppercase' : 'none',
-                      textShadow: '0 2px 7px rgba(0,0,0,0.95)',
+                      WebkitTextStroke: `${Math.max(1.4, wysiwygSubFontPx * 0.08).toFixed(1)}px rgba(0,0,0,0.88)`,
+                      paintOrder: 'stroke fill',
+                      textShadow: '0 2px 8px rgba(0,0,0,0.95)',
                       textWrap: 'balance',
                     }}
                   >
@@ -1788,7 +1800,7 @@ export function PreviewStage({
                 <div className="max-w-[92%] rounded-xl border border-[#FF5A1F]/65 bg-[#0B0C0E]/88 px-3 py-2 text-center leading-snug">
                   {hasPromoText && (
                     <p className="text-[9.5px] font-medium leading-tight text-white/92">
-                      {project.promoBannerText}
+                      {dedupedCard.promo}
                     </p>
                   )}
                   {hasCtaText && (
@@ -1797,7 +1809,7 @@ export function PreviewStage({
                         hasPromoText ? 'mt-1' : ''
                       }`}
                     >
-                      {project.ctaBannerText}
+                      {dedupedCard.cta}
                     </p>
                   )}
                 </div>

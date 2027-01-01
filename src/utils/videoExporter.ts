@@ -11,6 +11,7 @@ import {
 import {
   computeHookFontPx,
   computeSubtitleFontPx,
+  dedupePromoAndCta,
   getOverlayFontCanvas,
   pickViralEmojiForText,
   resolveSubtitleRenderY,
@@ -445,29 +446,38 @@ export function drawOverlays(
         ctx.fillText(line, width / 2, y);
       });
     } else {
-      const cleanFont = Math.round(fontSize * 0.82);
-      ctx.font = `${Math.min(700, subMeta.weight)} ${cleanFont}px ${subMeta.canvasFamily}`;
+      const cleanFont = Math.round(fontSize * 0.9);
+      ctx.font = `${Math.min(800, subMeta.weight)} ${cleanFont}px ${subMeta.canvasFamily}`;
       const lines = wrapLines(ctx, subTextRaw, maxLineW);
-      const lineH = cleanFont * 1.32;
+      const lineH = cleanFont * 1.3;
       const startY = baseY - ((lines.length - 1) * lineH) / 2;
       ctx.save();
       ctx.textAlign = 'center';
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.lineWidth = Math.max(2.5, Math.round(fontSize * 0.12));
+      ctx.strokeStyle = 'rgba(0,0,0,0.88)';
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.95)';
       ctx.shadowBlur = Math.max(6, Math.round(width * 0.01));
       ctx.shadowOffsetY = 2;
-      lines.forEach((line, idx) => ctx.fillText(line, width / 2, startY + idx * lineH));
+      lines.forEach((line, idx) => {
+        const ly = startY + idx * lineH;
+        ctx.strokeText(line, width / 2, ly);
+        ctx.fillText(line, width / 2, ly);
+      });
       ctx.restore();
     }
   }
 
-  // Pre-bumper Promo Message + CTA End Card (anchored strictly BEFORE any trailing Official Bumper!)
-  const hasPromo = Boolean(project.promoBannerText?.trim());
-  const hasCta = Boolean(project.ctaBannerText?.trim());
+  // Pre-bumper Promo Message + CTA End Card (anchored strictly inside final body clip BEFORE any trailing Official Bumper!)
+  const dedupedCard = dedupePromoAndCta(project.promoBannerText, project.ctaBannerText);
+  const hasPromo = Boolean(dedupedCard.promo);
+  const hasCta = Boolean(dedupedCard.cta);
   const ctaWin = resolvePreBumperCtaWindow(
     project.clips,
     totalDuration,
-    project.ctaEndDurationSec || (hasPromo ? 5 : 3.5)
+    project.ctaEndDurationSec || (hasPromo ? 4.5 : 3.5)
   );
   if (
     project.showCtaEndCard &&
@@ -479,9 +489,9 @@ export function drawOverlays(
     const ctaSize = Math.round(Math.max(14, width * 0.032));
     const promoSize = Math.round(Math.max(11, width * 0.024));
     ctx.font = `700 ${ctaSize}px "Plus Jakarta Sans", sans-serif`;
-    const ctaLines = hasCta ? wrapLines(ctx, project.ctaBannerText.trim(), width * 0.82) : [];
+    const ctaLines = hasCta ? wrapLines(ctx, dedupedCard.cta, width * 0.82) : [];
     ctx.font = `500 ${promoSize}px "Plus Jakarta Sans", sans-serif`;
-    const promoLines = hasPromo ? wrapLines(ctx, project.promoBannerText!.trim(), width * 0.82) : [];
+    const promoLines = hasPromo ? wrapLines(ctx, dedupedCard.promo, width * 0.82) : [];
 
     const promoLh = promoSize * 1.3;
     const ctaLh = ctaSize * 1.28;
@@ -1002,7 +1012,14 @@ export async function exportSequenceToVideo({
                 overscanH
               );
               ctx.filter = 'none';
-              ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.10)';
+              ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.14)' : 'rgba(0,0,0,0.32)';
+              ctx.fillRect(0, 0, dims.width, dims.height);
+              const barGrad = ctx.createLinearGradient(0, 0, 0, dims.height);
+              barGrad.addColorStop(0, 'rgba(0,0,0,0.34)');
+              barGrad.addColorStop(0.22, 'rgba(0,0,0,0)');
+              barGrad.addColorStop(0.78, 'rgba(0,0,0,0)');
+              barGrad.addColorStop(1, 'rgba(0,0,0,0.38)');
+              ctx.fillStyle = barGrad;
               ctx.fillRect(0, 0, dims.width, dims.height);
               if (!isBumperClip && activeFilterString !== 'none') {
                 ctx.filter = activeFilterString;

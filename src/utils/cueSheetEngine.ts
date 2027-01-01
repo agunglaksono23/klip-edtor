@@ -382,20 +382,68 @@ export function sanitizeAiCueSheet(
     });
   }
 
+  // Group non-bumper cuts from the same source video together chronologically (anti-zigzag continuity!)
+  const continuous = enforceSceneContinuity(deduped);
+
   // Strictly obey brief.maxDuration + keep bumper last
-  return enforceCueSheetBudget(deduped, brief);
+  return enforceCueSheetBudget(continuous, brief);
+}
+
+/**
+ * Prevents jarring zigzag edits (e.g. Scene A -> Scene B -> back to Scene A) by grouping
+ * non-bumper cuts from the same assetId into contiguous chronological blocks while
+ * preserving the opening asset's priority and keeping any bumper strictly last.
+ */
+export function enforceSceneContinuity(items: CueSheetItem[]): CueSheetItem[] {
+  if (items.length <= 2) return items;
+  const bumpers = items.filter((i) => i.role === 'bumper');
+  const body = items.filter((i) => i.role !== 'bumper');
+  if (body.length <= 2) return [...body, ...bumpers];
+
+  // Preserve order of first appearance for each assetId
+  const assetOrder: string[] = [];
+  const grouped = new Map<string, CueSheetItem[]>();
+  for (const item of body) {
+    if (!grouped.has(item.assetId)) {
+      assetOrder.push(item.assetId);
+      grouped.set(item.assetId, []);
+    }
+    grouped.get(item.assetId)!.push(item);
+  }
+
+  // If no asset repeats non-contiguously, preserve original order as-is
+  let seenChanges = 0;
+  for (let i = 1; i < body.length; i++) {
+    if (body[i].assetId !== body[i - 1].assetId) seenChanges++;
+  }
+  const hasZigzag = seenChanges > assetOrder.length - 1;
+  if (!hasZigzag) return [...body, ...bumpers];
+
+  const out: CueSheetItem[] = [];
+  for (const assetId of assetOrder) {
+    const segs = grouped.get(assetId)!.sort((a, b) => a.startTime - b.startTime);
+    out.push(...segs);
+  }
+
+  // Keep the first item tagged as 'hook' so the cold-open structure stays consistent
+  if (out.length > 0 && body[0].role === 'hook' && out[0].role !== 'hook') {
+    out[0] = { ...out[0], role: 'hook' };
+  }
+
+  return [...out, ...bumpers];
 }
 
 /**
  * Snaps body cue-sheet cut boundaries to the nearest real spoken sentence start/end
- * from Audio-First transcripts (within ±1.8s) so edits never slice mid-word/mid-sentence.
+ * from Audio-First transcripts (within ±2.2s) with natural lead-in/lead-out padding
+ * so edits never slice opening syllables or final punchlines mid-word.
  */
 export function snapCueSheetToTranscriptBoundaries(
   items: CueSheetItem[],
   transcriptByAsset: Map<string, TranscriptBoundaryRow[]>,
   assets: MediaAsset[],
   brief: CampaignBrief,
-  maxSnapSec = 1.8
+  maxSnapSec = 2.2
 ): CueSheetItem[] {
   if (items.length === 0 || transcriptByAsset.size === 0) return items;
   const assetMap = new Map(assets.map((a) => [a.id, a]));
@@ -410,7 +458,7 @@ export function snapCueSheetToTranscriptBoundaries(
     let nextEnd = item.endTime;
 
     // Snap startTime to nearest sentence start (avoid cutting into middle of an active line)
-    if (item.startTime > 0.2) {
+    if (item.startTime > 0.15) {
       let bestStart = item.startTime;
       let bestDist = maxSnapSec + 0.001;
       for (const r of rows) {
@@ -420,10 +468,10 @@ export function snapCueSheetToTranscriptBoundaries(
           bestStart = r.start;
         }
       }
-      nextStart = Math.max(0, bestStart - 0.1);
+      nextStart = Math.max(0, bestStart - 0.2);
     }
 
-    // Snap endTime to nearest sentence end (keep punchlines intact!)
+    // Snap endTime to nearest sentence end (keep punchlines & trailing words intact!)
     let bestEnd = item.endTime;
     let bestEndDist = maxSnapSec + 0.001;
     for (const r of rows) {
@@ -434,7 +482,7 @@ export function snapCueSheetToTranscriptBoundaries(
       }
     }
     if (bestEnd !== item.endTime) {
-      nextEnd = Math.min(asset.duration, bestEnd + 0.18);
+      nextEnd = Math.min(asset.duration, bestEnd + 0.28);
     }
 
     // Also keep contiguous cuts from the same asset gap-free so hook->body flows naturally

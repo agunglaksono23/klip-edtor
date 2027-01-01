@@ -438,6 +438,235 @@ export function normalizeSubtitleRows(
   return deduped.slice(0, 140);
 }
 
+export function extractCastBareNames(raw: unknown, limit = 15): string[] {
+  if (!Array.isArray(raw)) return [];
+  const names: string[] = [];
+  for (const item of raw) {
+    const rawName =
+      typeof item === 'string'
+        ? item.split('(')[0]
+        : item && typeof item === 'object'
+          ? String((item as { name?: unknown }).name ?? '')
+          : '';
+    const cleaned = rawName.trim();
+    if (cleaned.length >= 3) {
+      names.push(cleaned);
+    }
+    if (names.length >= limit) break;
+  }
+  return Array.from(new Set(names));
+}
+
+function phoneticSkeleton(word: string): string {
+  return word
+    .toLowerCase()
+    .replace(/[^a-z]/g, '')
+    .replace(/ph/g, 'f')
+    .replace(/[ckq]/g, 'k')
+    .replace(/[gj]/g, 'g')
+    .replace(/[dt]/g, 't')
+    .replace(/[bp]/g, 'p')
+    .replace(/[vw]/g, 'v')
+    .replace(/[sz]/g, 's')
+    .replace(/y/g, 'i')
+    .replace(/[aeiou]+/g, 'a')
+    .replace(/(.)\1+/g, '$1');
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = curr;
+  }
+  return prev[n];
+}
+
+/**
+ * Generic cast-list spelling correction: repairs close phonetic/edit-distance STT slips
+ * (e.g. a shouted proper noun misheard as a near-sounding word) strictly against the active
+ * campaign's castList without any hardcoded movie/character names.
+ */
+export function correctCastNamesInText(text: string, castNames: string[]): string {
+  if (!text.trim() || castNames.length === 0) return text;
+  const targets = castNames
+    .map((n) => n.trim())
+    .filter((n) => n.length >= 4 && !n.includes(' '))
+    .map((n) => ({
+      canonical: n,
+      lower: n.toLowerCase(),
+      skel: phoneticSkeleton(n),
+    }));
+  if (targets.length === 0) return text;
+
+  const commonIndonesianWords = new Set([
+    'dengan',
+    'dalam',
+    'dapat',
+    'datang',
+    'jalan',
+    'jangan',
+    'karena',
+    'keren',
+    'kerja',
+    'kecil',
+    'besar',
+    'banyak',
+    'bagus',
+    'benar',
+    'belum',
+    'bukan',
+    'makan',
+    'makanan',
+    'minum',
+    'masuk',
+    'masih',
+    'mulai',
+    'orang',
+    'punya',
+    'pakai',
+    'pasti',
+    'pergi',
+    'pesan',
+    'salah',
+    'sama',
+    'sangat',
+    'selalu',
+    'semua',
+    'senang',
+    'siapa',
+    'sudah',
+    'suka',
+    'tahu',
+    'tahun',
+    'tapi',
+    'teman',
+    'terima',
+    'tidak',
+    'untuk',
+    'waktu',
+    'kalau',
+    'rasanya',
+    'masakan',
+    'doyan',
+    'sini',
+    'ganti',
+  ]);
+
+  return text
+    .split(/(\s+)/)
+    .map((token) => {
+      if (!token.trim()) return token;
+      const match = token.match(/^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$/);
+      if (!match) return token;
+      const [, prefix, core, suffix] = match;
+      const lower = core.toLowerCase();
+      if (core.length < 4 || commonIndonesianWords.has(lower)) return token;
+      // Already matches a cast name exactly
+      const exact = targets.find((t) => t.lower === lower);
+      if (exact) return `${prefix}${exact.canonical}${suffix}`;
+
+      const tokenSkel = phoneticSkeleton(core);
+      // Only correct strong phonetic/spelling candidates (capitalized callouts or near-identical skeletons)
+      const isCapitalized = core[0] === core[0].toUpperCase() && core[0] !== core[0].toLowerCase();
+      let best: { canonical: string; score: number } | null = null;
+      for (const t of targets) {
+        if (Math.abs(core.length - t.lower.length) > 2) continue;
+        const dist = levenshteinDistance(lower, t.lower);
+        const skelDist = levenshteinDistance(tokenSkel, t.skel);
+        const maxLen = Math.max(lower.length, t.lower.length);
+        const sim = 1 - dist / maxLen;
+        const sameInitial = lower[0] === t.lower[0];
+        const strongMatch =
+          (sameInitial && skelDist === 0 && dist <= 2) ||
+          (isCapitalized && sameInitial && skelDist <= 1 && sim >= 0.6) ||
+          (isCapitalized && sameInitial && dist === 1 && maxLen >= 5);
+        if (strongMatch && (!best || sim > best.score)) {
+          best = { canonical: t.canonical, score: sim };
+        }
+      }
+      return best ? `${prefix}${best.canonical}${suffix}` : token;
+    })
+    .join('');
+}
+
+/**
+ * Ensures Stage 2 subtitle alignment never shreds dialogue into sparse single-word flickers
+ * or drops >22% of words from the verified verbatim transcript.
+ */
+export function ensureSubtitlePhraseQuality(
+  aligned: Array<{ start: number; end: number; text: string; highlightWord?: string }>,
+  verbatimTranscript: string,
+  maxDuration: number,
+  bannedWords: string[] = []
+): { rows: Array<{ start: number; end: number; text: string; highlightWord?: string }>; usedFallback: boolean } {
+  const cleanWords = verbatimTranscript
+    .replace(/\[(musik|music|tertawa|applause|sfx|hening|silence)\]/gi, ' ')
+    .replace(/\((musik|music|tertawa|applause|sfx)\)/gi, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+
+  if (cleanWords.length === 0) {
+    return { rows: aligned, usedFallback: false };
+  }
+
+  const alignedWordsCount = aligned.reduce(
+    (sum, r) => sum + r.text.trim().split(/\s+/).filter(Boolean).length,
+    0
+  );
+  const singleWordRows = aligned.filter(
+    (r) => r.text.trim().split(/\s+/).filter(Boolean).length === 1
+  ).length;
+
+  const droppedTooMany = cleanWords.length >= 6 && alignedWordsCount < cleanWords.length * 0.78;
+  const shreddedToSingles =
+    aligned.length >= 4 && cleanWords.length >= 8 && singleWordRows / aligned.length > 0.5;
+
+  if (aligned.length > 0 && !droppedTooMany && !shreddedToSingles) {
+    return { rows: aligned, usedFallback: false };
+  }
+
+  // Group verbatim words into balanced 3-word phrases (avoiding lonely 1-word trailing orphans)
+  const chunkSize = 3;
+  const groups: string[][] = [];
+  for (let i = 0; i < cleanWords.length; i += chunkSize) {
+    groups.push(cleanWords.slice(i, i + chunkSize));
+  }
+  if (groups.length >= 2 && groups[groups.length - 1].length === 1 && groups[groups.length - 2].length >= 3) {
+    const moved = groups[groups.length - 2].pop();
+    if (moved) groups[groups.length - 1].unshift(moved);
+  }
+
+  const totalWords = Math.max(1, cleanWords.length);
+  const safeDur = Number.isFinite(maxDuration) && maxDuration > 0 ? maxDuration : Math.max(2, totalWords * 0.45);
+  let cursor = 0;
+  const rebuilt = normalizeSubtitleRows(
+    groups.map((g, idx) => {
+      const text = g.join(' ');
+      const dur =
+        idx === groups.length - 1
+          ? Math.max(0.45, safeDur - cursor)
+          : Math.max(0.55, (g.length / totalWords) * safeDur);
+      const row = { start: cursor, end: Math.min(safeDur, cursor + dur), text };
+      cursor += dur;
+      return row;
+    }),
+    safeDur,
+    bannedWords
+  );
+
+  return { rows: rebuilt, usedFallback: true };
+}
+
 export function sanitizeScanResponse(
   parsed: Record<string, unknown>,
   inputAssets: Array<{ id: string; duration: number }>,

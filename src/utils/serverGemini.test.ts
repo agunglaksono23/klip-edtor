@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  correctCastNamesInText,
+  ensureSubtitlePhraseQuality,
   normalizeBriefPayload,
   normalizeHashtags,
   normalizeSubtitleRows,
@@ -140,5 +142,37 @@ test('sanitizeScanResponse preserves viralityScore, scoreBreakdown, and scrubbed
   assert.equal(sh[0].text, 'Jangan rahasia ini');
   assert.equal(sh[0].angle, 'Controversy');
   assert.equal(sh[0].score, 92);
+});
+
+test('correctCastNamesInText fixes close phonetic STT slips strictly against castList without altering common words', () => {
+  assert.equal(correctCastNamesInText('Krani! Kerany! Kerrani!', ['Kerani']), 'Kerani! Kerani! Kerani!');
+  assert.equal(correctCastNamesInText('berani dengan karena makanan enak', ['Kerani']), 'berani dengan karena makanan enak');
+  assert.equal(correctCastNamesInText('Raka bilang sama Dina', ['Raka', 'Dina']), 'Raka bilang sama Dina');
+});
+
+test('ensureSubtitlePhraseQuality rebuilds balanced phrases when alignment drops words or shreds into single words', () => {
+  const verbatim = 'Pak Boss sepakat dengan Bossman ya makanan bininya ini rasanya amburadul sekali';
+  const shredded = [
+    { start: 0, end: 0.6, text: 'sepakat' },
+    { start: 1, end: 1.4, text: 'ya' },
+    { start: 2, end: 2.5, text: 'ini' },
+    { start: 3, end: 3.6, text: 'amburadul' },
+  ];
+  const fixed = ensureSubtitlePhraseQuality(shredded, verbatim, 8, []);
+  assert.equal(fixed.usedFallback, true);
+  assert.ok(fixed.rows.length >= 3);
+  const rebuiltWords = fixed.rows.map((r) => r.text).join(' ').split(/\s+/);
+  assert.equal(rebuiltWords.length, verbatim.split(/\s+/).length);
+  assert.ok(fixed.rows.every((r) => r.text.split(/\s+/).length >= 2));
+
+  const healthy = [
+    { start: 0, end: 2, text: 'Pak Boss sepakat' },
+    { start: 2, end: 4, text: 'dengan Bossman ya' },
+    { start: 4, end: 6, text: 'makanan bininya ini' },
+    { start: 6, end: 8, text: 'rasanya amburadul sekali' },
+  ];
+  const kept = ensureSubtitlePhraseQuality(healthy, verbatim, 8, []);
+  assert.equal(kept.usedFallback, false);
+  assert.deepEqual(kept.rows, healthy);
 });
 

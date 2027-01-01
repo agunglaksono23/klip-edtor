@@ -4,6 +4,7 @@ import {
   autoAssignHighlightWords,
   chunkSubtitlesForViral,
   cleanSequentialDuplicateSubtitles,
+  dedupePromoAndCta,
   enforceBriefCaption,
   findMissingSubtitleSlotIndices,
   getDefaultFontsForMode,
@@ -214,6 +215,21 @@ test('subtitle polish tools remove fillers, shift timing safely, auto-highlight,
   assert.equal(pickViralEmojiForText('Untung 10 juta rupiah!'), '💰');
   assert.equal(pickViralEmojiForText('Sumpah kaget banget'), '😱');
   assert.equal(pickViralEmojiForText('Meja kayu biasa'), null);
+});
+
+test('dedupePromoAndCta collapses heavily overlapping promo and CTA copy into a single clean line', () => {
+  const dup = dedupePromoAndCta(
+    'My Stupid Boss 3 tayang Lebaran 2027 di bioskop, hiburan wajib saat libur panjang.',
+    'Nonton My Stupid Boss 3, Lebaran 2027 di Bioskop!'
+  );
+  assert.ok(dup.promo && !dup.cta, `Expected fuller promo alone, got ${JSON.stringify(dup)}`);
+
+  const distinct = dedupePromoAndCta(
+    'Rilis resmi 14 Mei hanya di bioskop kesayangan.',
+    'Komentar karakter favoritmu sekarang!'
+  );
+  assert.equal(distinct.promo, 'Rilis resmi 14 Mei hanya di bioskop kesayangan.');
+  assert.equal(distinct.cta, 'Komentar karakter favoritmu sekarang!');
 });
 
 

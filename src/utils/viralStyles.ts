@@ -168,7 +168,7 @@ export const VIRAL_STYLE_PRESETS: ViralStylePreset[] = [
     accentColor: '#FF5A1F',
     hookStyle: 'cinema-stack',
     hookFont: 'bebas',
-    captionStyle: 'clean-editorial',
+    captionStyle: 'bold-pop',
     subtitleFont: 'poppins',
     subtitleSize: 'md',
     subtitleUppercase: false,

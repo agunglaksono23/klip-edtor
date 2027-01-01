@@ -587,6 +587,49 @@ export function enforceBriefCaption(caption: string, brief: CampaignBrief): stri
 }
 
 /**
+ * Deduplicates stacked Promo + CTA card copy so identical movie titles / release dates
+ * are never repeated across two stacked lines at the bottom of the video.
+ */
+export function dedupePromoAndCta(
+  promoText?: string,
+  ctaText?: string
+): { promo: string; cta: string } {
+  const promo = (promoText ?? '').trim();
+  const cta = (ctaText ?? '').trim();
+  if (!promo || !cta) return { promo, cta };
+
+  const tokenize = (s: string) =>
+    Array.from(
+      new Set(
+        s
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+          .split(/\s+/)
+          .filter((t) => t.length >= 3 && !INDONESIAN_STOPWORDS.has(t))
+      )
+    );
+
+  const ctaTokens = tokenize(cta);
+  const promoTokens = tokenize(promo);
+  if (ctaTokens.length === 0 || promoTokens.length === 0) return { promo, cta };
+
+  const promoSet = new Set(promoTokens);
+  const overlapWithPromo = ctaTokens.filter((t) => promoSet.has(t)).length;
+  const ctaCoveredRatio = overlapWithPromo / ctaTokens.length;
+
+  // If CTA repeats >=65% of its key words inside Promo, keep the cleaner, fuller Promo text alone
+  // OR if Promo is basically the same short phrase as CTA, keep the punchier CTA alone.
+  if (ctaCoveredRatio >= 0.65) {
+    if (promo.length >= cta.length + 12) {
+      return { promo, cta: '' };
+    }
+    return { promo: '', cta };
+  }
+
+  return { promo, cta };
+}
+
+/**
  * Safely reads a fetch Response as JSON, giving clear Indonesian error messages
  * when Vercel/proxy returns HTML or empty 413/504 responses instead of JSON.
  */

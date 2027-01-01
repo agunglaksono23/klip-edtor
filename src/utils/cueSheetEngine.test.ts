@@ -6,6 +6,7 @@ import {
   cueSheetToTimelineClips,
   deduplicateVariantAssets,
   enforceCueSheetBudget,
+  enforceSceneContinuity,
   formatCueStamp,
   getIdealViralTargetDuration,
   resolveSafeFitMode,
@@ -226,8 +227,23 @@ test('sanitizeAiCueSheet drops heavily overlapping repeated cuts and snapCueShee
     ],
   ]);
   const snapped = snapCueSheetToTranscriptBoundaries(sanitized, transcriptMap, assets, BASE_BRIEF);
-  assert.equal(snapped[0].startTime, 1.9);
-  assert.equal(snapped[0].endTime, 7.0);
-  assert.equal(snapped[1].startTime, 9.9);
-  assert.equal(snapped[1].endTime, 17.4);
+  assert.equal(snapped[0].startTime, 1.8);
+  assert.equal(snapped[0].endTime, 7.1);
+  assert.equal(snapped[1].startTime, 9.8);
+  assert.equal(snapped[1].endTime, 17.5);
+});
+
+test('enforceSceneContinuity removes zigzag A->B->A jumps while keeping bumper strictly last', () => {
+  const ordered = enforceSceneContinuity([
+    { id: '1', assetId: 'dinner', assetName: 'Dinner.mp4', startTime: 2, endTime: 6, role: 'hook', label: 'H', reason: '', energy: 5, zoom: 1 },
+    { id: '2', assetId: 'office', assetName: 'Office.mp4', startTime: 1, endTime: 5, role: 'setup', label: 'O', reason: '', energy: 3, zoom: 1 },
+    { id: '3', assetId: 'dinner', assetName: 'Dinner.mp4', startTime: 9, endTime: 14, role: 'reaction', label: 'R', reason: '', energy: 4, zoom: 1 },
+    { id: '4', assetId: 'bumper', assetName: 'Bumper.mp4', startTime: 0, endTime: 8, role: 'bumper', label: 'B', reason: '', energy: 2, zoom: 1 },
+  ]);
+  assert.deepEqual(
+    ordered.map((c) => c.id),
+    ['1', '3', '2', '4']
+  );
+  assert.equal(ordered[0].role, 'hook');
+  assert.equal(ordered[3].role, 'bumper');
 });
