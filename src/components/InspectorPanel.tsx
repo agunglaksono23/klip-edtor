@@ -28,11 +28,13 @@ import type {
   SfxPackId,
   SubtitleSegment,
   SubtitleSize,
+  TimelineClip,
   TransitionId,
   ViralStylePresetId,
 } from '../types/clip';
 import {
   composeFullCaption,
+  resolveCueSheetSeekTimes,
   validateProjectAgainstBrief,
 } from '../utils/briefEngine';
 import {
@@ -82,6 +84,8 @@ interface InspectorPanelProps {
   onApplyViralPreset: (presetId: ViralStylePresetId) => void;
   onSaveToQueue: () => void;
   onSeekToTime?: (seqTime: number) => void;
+  selectedClip?: TimelineClip | null;
+  onUpdateClip?: (clipId: string, patch: Partial<TimelineClip>) => void;
   onRewriteHookAi: () => Promise<{
     hooks: string[];
     caption: string;
@@ -144,6 +148,8 @@ export const InspectorPanel = memo(function InspectorPanel({
   onApplyViralPreset,
   onSaveToQueue,
   onSeekToTime,
+  selectedClip,
+  onUpdateClip,
   onRewriteHookAi,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('edit');
@@ -419,6 +425,86 @@ export const InspectorPanel = memo(function InspectorPanel({
                 </button>
               </div>
             </div>
+
+            {/* Fokus Wajah / Reframe (controls focusX & focusY for fill-cropped clips) */}
+            {selectedClip && onUpdateClip && (
+              <div className="space-y-2 border-t border-[#232730] pt-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-semibold text-[#F4F5F7]">Fokus Wajah / Reframe</h2>
+                  <span className="truncate pl-2 font-mono text-[9.5px] text-[#9CA3B0]">
+                    {selectedClip.fitMode === 'fill' ? 'Full' : 'Fit'}
+                  </span>
+                </div>
+                {selectedClip.fitMode === 'fill' ? (
+                  <>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10.5px] text-[#6E7685]">
+                        <span>Posisi Horizontal (X)</span>
+                        <span className="font-mono text-[#F4F5F7] tabular-nums">
+                          {Math.round(selectedClip.focusX * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={selectedClip.focusX}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, { focusX: Number(e.target.value) })
+                        }
+                        aria-label="Fokus horizontal klip"
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10.5px] text-[#6E7685]">
+                        <span>Posisi Vertikal (Y)</span>
+                        <span className="font-mono text-[#F4F5F7] tabular-nums">
+                          {Math.round(selectedClip.focusY * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={selectedClip.focusY}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, { focusY: Number(e.target.value) })
+                        }
+                        aria-label="Fokus vertikal klip"
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                    <div className="grid grid-cols-5 gap-1">
+                      {(
+                        [
+                          { label: 'Kiri', patch: { focusX: 0.2 } },
+                          { label: 'Tengah', patch: { focusX: 0.5 } },
+                          { label: 'Kanan', patch: { focusX: 0.8 } },
+                          { label: 'Atas', patch: { focusY: 0.2 } },
+                          { label: 'Tgh Y', patch: { focusY: 0.5 } },
+                        ] as const
+                      ).map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => onUpdateClip(selectedClip.id, p.patch)}
+                          className="rounded border border-[#232730] bg-[#181B21] py-1 text-[9.5px] font-medium text-[#D4D8E0] hover:border-[#FF5A1F] hover:text-white"
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-[10.5px] leading-snug text-[#6E7685]">
+                    Ubah mode bingkai klip ke &ldquo;Full&rdquo; di preview untuk mengatur fokus wajah.
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* Sound Design & SFX */}
             <div className="space-y-2 border-t border-[#232730] pt-3">
@@ -947,7 +1033,7 @@ export const InspectorPanel = memo(function InspectorPanel({
 
               {/* Interactive Per-Second Cue Sheet (EDL) */}
               {Array.isArray(project.cueSheet) && project.cueSheet.length > 0 && (() => {
-                let runningSeq = 0;
+                const seekTimes = resolveCueSheetSeekTimes(project.cueSheet, project.clips);
                 const totalCueDur = project.cueSheet.reduce(
                   (acc, c) => acc + Math.max(0.2, c.endTime - c.startTime),
                   0
@@ -968,8 +1054,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                     <div className="max-h-72 space-y-1 overflow-y-auto pr-0.5">
                       {project.cueSheet.map((cue, idx) => {
                         const dur = Math.max(0.2, cue.endTime - cue.startTime);
-                        const seqStart = runningSeq;
-                        runningSeq += dur;
+                        const seqStart = seekTimes[idx] ?? 0;
                         const roleMeta = CUE_ROLE_META[cue.role] ?? CUE_ROLE_META.setup;
                         return (
                           <button

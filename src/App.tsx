@@ -23,14 +23,16 @@ import {
   analyzeMaterialReadiness,
   applyAutoPunchZoom,
   autoBuildSequenceFromBrief,
+  buildSequenceSlots,
   inferAssetCategory,
   parseRawBriefText,
+  remapSubtitlesForSilenceCut,
   resolveClipAtSequenceTime,
+  type SourceSpanReplacement,
 } from './utils/briefEngine';
 import {
   chunkSubtitlesForViral,
   enforceBriefCaption,
-  getDefaultFontsForMode,
   parseSrtContent,
   readJsonSafe,
   scrubBannedWords,
@@ -44,13 +46,14 @@ import {
 } from './utils/viralStyles';
 import {
   detectClipSilenceIntervals,
-  extractAudioWav16kBase64,
+  extractClipSequenceAudioWavBase64,
   splitClipBySpeechIntervals,
 } from './utils/audioTools';
 import {
   captureSampleFramesForAi,
   captureTimestampedStoryboard,
   captureVideoThumbnail,
+  computeAudioWaveformPeaks,
   fastProbeMedia,
   isPlayheadInsideClip,
 } from './utils/mediaUtils';
@@ -187,13 +190,102 @@ export default function App() {
 
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [seekCommand, setSeekCommand] = useState<{ seqTime: number; nonce: number } | null>(null);
+  const [bgmPeaks, setBgmPeaks] = useState<number[]>([]);
   const quickUploadRef = useRef<HTMLInputElement>(null);
   const assetsRef = useRef<MediaAsset[]>([]);
   assetsRef.current = assets;
 
+  // Lightweight Undo / Redo snapshot stack (max 25 steps)
+  const pastRef = useRef<SequenceProject[]>([]);
+  const futureRef = useRef<SequenceProject[]>([]);
+  const projectRef = useRef<SequenceProject>(project);
+  projectRef.current = project;
+  const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false });
+
+  const syncHistoryMeta = useCallback(() => {
+    setHistoryMeta({
+      canUndo: pastRef.current.length > 0,
+      canRedo: futureRef.current.length > 0,
+    });
+  }, []);
+
+  const recordHistory = useCallback(
+    (snapshot: SequenceProject) => {
+      pastRef.current.push(snapshot);
+      if (pastRef.current.length > 25) {
+        pastRef.current.shift();
+      }
+      futureRef.current = [];
+      syncHistoryMeta();
+    },
+    [syncHistoryMeta]
+  );
+
+  const handleUndo = useCallback(() => {
+    const prev = pastRef.current.pop();
+    if (!prev) return;
+    futureRef.current.push(projectRef.current);
+    setProject(prev);
+    syncHistoryMeta();
+  }, [syncHistoryMeta]);
+
+  const handleRedo = useCallback(() => {
+    const next = futureRef.current.pop();
+    if (!next) return;
+    pastRef.current.push(projectRef.current);
+    setProject(next);
+    syncHistoryMeta();
+  }, [syncHistoryMeta]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
+
+  // Decode real BGM audio waveform peaks for TimelineDock
+  useEffect(() => {
+    let cancelled = false;
+    if (!project.bgmAssetId) {
+      setBgmPeaks([]);
+      return;
+    }
+    const bgmAsset = assets.find((a) => a.id === project.bgmAssetId);
+    if (!bgmAsset) {
+      setBgmPeaks([]);
+      return;
+    }
+    computeAudioWaveformPeaks(bgmAsset.file, 96)
+      .then((peaks) => {
+        if (!cancelled) setBgmPeaks(peaks);
+      })
+      .catch(() => {
+        if (!cancelled) setBgmPeaks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.bgmAssetId, assets]);
+
   const readiness = useMemo(
     () => analyzeMaterialReadiness(activeBrief, assets),
     [activeBrief, assets]
+  );
+
+  const selectedClip = useMemo(
+    () => project.clips.find((c) => c.id === selectedClipId) ?? project.clips[0] ?? null,
+    [project.clips, selectedClipId]
   );
 
   useEffect(() => {
@@ -328,7 +420,7 @@ export default function App() {
       const newVideos = newAssets.filter((a) => a.kind === 'video');
       if (newVideos.length > 0) {
         setProject((prev) => {
-          if (prev.clips.length > 0 && !defaultCategory) return prev;
+          recordHistory(prev);
           const addedClips: TimelineClip[] = newVideos.map((v) => ({
             id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             assetId: v.id,
@@ -368,47 +460,57 @@ export default function App() {
     }));
   }, []);
 
-  const handleRemoveAsset = useCallback((assetId: string) => {
-    setAssets((prev) => {
-      const target = prev.find((a) => a.id === assetId);
-      if (target) URL.revokeObjectURL(target.objectUrl);
-      return prev.filter((a) => a.id !== assetId);
-    });
-    setProject((prev) => ({
-      ...prev,
-      clips: prev.clips.filter((c) => c.assetId !== assetId),
-      bgmAssetId: prev.bgmAssetId === assetId ? null : prev.bgmAssetId,
-    }));
-  }, []);
+  const handleRemoveAsset = useCallback(
+    (assetId: string) => {
+      setAssets((prev) => {
+        const target = prev.find((a) => a.id === assetId);
+        if (target) URL.revokeObjectURL(target.objectUrl);
+        return prev.filter((a) => a.id !== assetId);
+      });
+      setProject((prev) => {
+        recordHistory(prev);
+        return {
+          ...prev,
+          clips: prev.clips.filter((c) => c.assetId !== assetId),
+          bgmAssetId: prev.bgmAssetId === assetId ? null : prev.bgmAssetId,
+        };
+      });
+    },
+    [recordHistory]
+  );
 
-  const handleAddAssetToTimeline = useCallback((asset: MediaAsset) => {
-    const clip: TimelineClip = {
-      id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      assetId: asset.id,
-      title: asset.name.replace(/\.[^/.]+$/, '').slice(0, 42),
-      category: asset.category,
-      startTime: 0,
-      endTime: Number(asset.duration.toFixed(1)),
-      fitMode: asset.width && asset.height && asset.width > asset.height ? 'fit-blur' : 'fill',
-      focusX: 0.5,
-      focusY: 0.4,
-      zoom: 1,
-      speed: 1,
-      volume: 1,
-    };
-    setProject((prev) => {
-      const next = [...prev.clips, clip];
-      if (clip.category !== 'bumper') {
-        const lastIdx = next.findIndex((c) => c.category === 'bumper');
-        if (lastIdx >= 0 && lastIdx < next.length - 1) {
-          next.pop();
-          next.splice(lastIdx, 0, clip);
+  const handleAddAssetToTimeline = useCallback(
+    (asset: MediaAsset) => {
+      const clip: TimelineClip = {
+        id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        assetId: asset.id,
+        title: asset.name.replace(/\.[^/.]+$/, '').slice(0, 42),
+        category: asset.category,
+        startTime: 0,
+        endTime: Number(asset.duration.toFixed(1)),
+        fitMode: asset.width && asset.height && asset.width > asset.height ? 'fit-blur' : 'fill',
+        focusX: 0.5,
+        focusY: 0.4,
+        zoom: 1,
+        speed: 1,
+        volume: 1,
+      };
+      setProject((prev) => {
+        recordHistory(prev);
+        const next = [...prev.clips, clip];
+        if (clip.category !== 'bumper') {
+          const lastIdx = next.findIndex((c) => c.category === 'bumper');
+          if (lastIdx >= 0 && lastIdx < next.length - 1) {
+            next.pop();
+            next.splice(lastIdx, 0, clip);
+          }
         }
-      }
-      return { ...prev, clips: next };
-    });
-    setSelectedClipId(clip.id);
-  }, []);
+        return { ...prev, clips: next };
+      });
+      setSelectedClipId(clip.id);
+    },
+    [recordHistory]
+  );
 
   const handleUpdateClip = useCallback((clipId: string, patch: Partial<TimelineClip>) => {
     setProject((prev) => ({
@@ -417,47 +519,61 @@ export default function App() {
     }));
   }, []);
 
-  const handleSplitClipAtTime = useCallback((seqTime: number) => {
-    setProject((prev) => {
-      const res = resolveClipAtSequenceTime(prev.clips, seqTime);
-      if (!res || !isPlayheadInsideClip(seqTime, res.slot.seqStart, res.slot.seqEnd, 0.5)) {
-        return prev;
-      }
-      const orig = res.slot.clip;
-      const splitPoint = Number(res.sourceTime.toFixed(2));
-      const first: TimelineClip = { ...orig, endTime: splitPoint };
-      const second: TimelineClip = {
-        ...orig,
-        id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        startTime: splitPoint,
-        title: `${orig.title} (2)`.slice(0, 42),
-      };
-      const copy = [...prev.clips];
-      copy.splice(res.index, 1, first, second);
-      setSelectedClipId(second.id);
-      return { ...prev, clips: copy };
-    });
-  }, []);
+  const handleSplitClipAtTime = useCallback(
+    (seqTime: number) => {
+      setProject((prev) => {
+        const res = resolveClipAtSequenceTime(prev.clips, seqTime);
+        if (!res || !isPlayheadInsideClip(seqTime, res.slot.seqStart, res.slot.seqEnd, 0.5)) {
+          return prev;
+        }
+        recordHistory(prev);
+        const orig = res.slot.clip;
+        const splitPoint = Number(res.sourceTime.toFixed(2));
+        const first: TimelineClip = { ...orig, endTime: splitPoint };
+        const second: TimelineClip = {
+          ...orig,
+          id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          startTime: splitPoint,
+          title: `${orig.title} (2)`.slice(0, 42),
+        };
+        const copy = [...prev.clips];
+        copy.splice(res.index, 1, first, second);
+        setSelectedClipId(second.id);
+        return { ...prev, clips: copy };
+      });
+    },
+    [recordHistory]
+  );
 
-  const handleMoveClip = useCallback((clipId: string, dir: -1 | 1) => {
-    setProject((prev) => {
-      const idx = prev.clips.findIndex((c) => c.id === clipId);
-      const targetIdx = idx + dir;
-      if (idx < 0 || targetIdx < 0 || targetIdx >= prev.clips.length) return prev;
-      const copy = [...prev.clips];
-      const [item] = copy.splice(idx, 1);
-      copy.splice(targetIdx, 0, item);
-      return { ...prev, clips: copy };
-    });
-  }, []);
+  const handleMoveClip = useCallback(
+    (clipId: string, dir: -1 | 1) => {
+      setProject((prev) => {
+        const idx = prev.clips.findIndex((c) => c.id === clipId);
+        const targetIdx = idx + dir;
+        if (idx < 0 || targetIdx < 0 || targetIdx >= prev.clips.length) return prev;
+        recordHistory(prev);
+        const copy = [...prev.clips];
+        const [item] = copy.splice(idx, 1);
+        copy.splice(targetIdx, 0, item);
+        return { ...prev, clips: copy };
+      });
+    },
+    [recordHistory]
+  );
 
-  const handleRemoveClip = useCallback((clipId: string) => {
-    setProject((prev) => ({
-      ...prev,
-      clips: prev.clips.filter((c) => c.id !== clipId),
-    }));
-    setSelectedClipId((cur) => (cur === clipId ? null : cur));
-  }, []);
+  const handleRemoveClip = useCallback(
+    (clipId: string) => {
+      setProject((prev) => {
+        recordHistory(prev);
+        return {
+          ...prev,
+          clips: prev.clips.filter((c) => c.id !== clipId),
+        };
+      });
+      setSelectedClipId((cur) => (cur === clipId ? null : cur));
+    },
+    [recordHistory]
+  );
 
   const handleUpdateProject = useCallback((patch: Partial<SequenceProject>) => {
     setProject((prev) => ({ ...prev, ...patch }));
@@ -584,6 +700,7 @@ export default function App() {
             bannedWords: targetBrief.bannedWords,
           },
           assets: payloadAssets,
+          transcriptHint: transcript.trim().slice(0, 1800) || undefined,
         }),
       });
 
@@ -674,7 +791,7 @@ export default function App() {
         latencyMs: parsed.data.latencyMs,
       };
     },
-    []
+    [transcript]
   );
 
   const handleScanAssetsWithAi = useCallback(async () => {
@@ -932,26 +1049,17 @@ export default function App() {
   const handleAutoSubtitleFromAudio = useCallback(async () => {
     setAnalyzeError(null);
     setAnalyzeStatus(null);
-    const candidateClip =
-      project.clips.find((c) => c.id === selectedClipId && c.category !== 'bumper') ??
-      project.clips.find((c) => c.category !== 'bumper') ??
-      project.clips[0];
-    if (!candidateClip) {
+    if (project.clips.length === 0) {
       setAnalyzeError('Tambahkan minimal 1 video ke timeline untuk ekstrak subtitle otomatis.');
-      return;
-    }
-    const asset = assets.find((a) => a.id === candidateClip.assetId);
-    if (!asset) {
-      setAnalyzeError('File video sumber tidak ditemukan.');
       return;
     }
 
     setIsExtractingAudio(true);
-    setAnalyzeStatus('Mengekstrak audio ringan dari video...');
+    setAnalyzeStatus('Mengekstrak audio sesuai urutan & potongan timeline...');
     try {
-      const extracted = await extractAudioWav16kBase64(asset.file, 120);
+      const extracted = await extractClipSequenceAudioWavBase64(project.clips, assets, 95);
       setAnalyzeStatus(
-        `Audio siap (${Math.round(extracted.sizeBytes / 1024)} KB, ${Math.round(extracted.sampleRate / 1000)} kHz) — menyusun subtitle AI...`
+        `Audio timeline siap (${Math.round(extracted.sizeBytes / 1024)} KB, ${Math.round(extracted.sampleRate / 1000)} kHz) — menyusun subtitle AI...`
       );
       const response = await fetch('/api/analyze-brief', {
         method: 'POST',
@@ -976,7 +1084,7 @@ export default function App() {
       const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
       const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
       if (aiSubs.length === 0) {
-        setAnalyzeStatus('Tidak terdeteksi dialog ucapan yang jelas pada audio ini.');
+        setAnalyzeStatus('Tidak terdeteksi dialog ucapan yang jelas pada audio timeline ini.');
         return;
       }
 
@@ -988,36 +1096,39 @@ export default function App() {
         highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
       }));
       const viralSubs = chunkSubtitlesForViral(mappedSubs, 3);
-      const preset = getDefaultFontsForMode(activeBrief.mode);
 
-      setProject((prev) => ({
-        ...prev,
-        hookText:
-          prev.hookText.trim() ||
-          scrubBannedWords(String(firstClip?.hookText || ''), activeBrief.bannedWords).clean,
-        showHookBanner: prev.showHookBanner || Boolean(firstClip?.hookText),
-        caption: enforceBriefCaption(
-          prev.caption.trim() || String(firstClip?.caption || ''),
-          activeBrief
-        ),
-        subtitleFont: prev.subtitleFont ?? preset.subtitleFont,
-        captionStyle: preset.captionStyle,
-        subtitles: viralSubs,
-      }));
+      setProject((prev) => {
+        recordHistory(prev);
+        return {
+          ...prev,
+          hookText:
+            prev.hookText.trim() ||
+            scrubBannedWords(String(firstClip?.hookText || ''), activeBrief.bannedWords).clean,
+          showHookBanner: prev.showHookBanner || Boolean(firstClip?.hookText),
+          caption: enforceBriefCaption(
+            prev.caption.trim() || String(firstClip?.caption || ''),
+            activeBrief
+          ),
+          // Preserve user's chosen captionStyle & subtitleFont!
+          subtitles: viralSubs,
+        };
+      });
       const lat =
         typeof res.data.latencyMs === 'number'
           ? ` (${(res.data.latencyMs / 1000).toFixed(1)} dtk)`
           : '';
-      setAnalyzeStatus(`${viralSubs.length} baris subtitle pendek dibuat dari audio asli${lat}.`);
+      setAnalyzeStatus(
+        `${viralSubs.length} baris subtitle pendek dibuat sinkron timeline${lat}.`
+      );
     } catch (err) {
       setAnalyzeError(
-        err instanceof Error ? err.message : 'Gagal mengekstrak audio dari file video.'
+        err instanceof Error ? err.message : 'Gagal mengekstrak audio dari timeline.'
       );
       setAnalyzeStatus(null);
     } finally {
       setIsExtractingAudio(false);
     }
-  }, [project.clips, project.title, selectedClipId, assets, activeBrief]);
+  }, [project.clips, project.title, assets, activeBrief, recordHistory]);
 
   const handleAutoJumpCutSilence = useCallback(async () => {
     setPacingNotice(null);
@@ -1027,16 +1138,38 @@ export default function App() {
     }
     setIsCuttingSilence(true);
     try {
+      const oldSlots = buildSequenceSlots(project.clips);
       const nextClips: TimelineClip[] = [];
+      const replacements: SourceSpanReplacement[] = [];
       let totalSaved = 0;
-      for (const clip of project.clips) {
+
+      for (const slot of oldSlots) {
+        const clip = slot.clip;
         if (clip.category === 'bumper') {
           nextClips.push(clip);
+          replacements.push({
+            assetId: clip.assetId,
+            oldStart: clip.startTime,
+            oldEnd: clip.endTime,
+            speed: clip.speed || 1,
+            seqStart: slot.seqStart,
+            seqEnd: slot.seqEnd,
+            keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+          });
           continue;
         }
         const asset = assets.find((a) => a.id === clip.assetId);
         if (!asset) {
           nextClips.push(clip);
+          replacements.push({
+            assetId: clip.assetId,
+            oldStart: clip.startTime,
+            oldEnd: clip.endTime,
+            speed: clip.speed || 1,
+            seqStart: slot.seqStart,
+            seqEnd: slot.seqEnd,
+            keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+          });
           continue;
         }
         try {
@@ -1048,27 +1181,64 @@ export default function App() {
           if (detected.intervals.length > 0 && detected.savedSec >= 0.4) {
             totalSaved += detected.savedSec;
             nextClips.push(...splitClipBySpeechIntervals(clip, detected.intervals));
+            replacements.push({
+              assetId: clip.assetId,
+              oldStart: clip.startTime,
+              oldEnd: clip.endTime,
+              speed: clip.speed || 1,
+              seqStart: slot.seqStart,
+              seqEnd: slot.seqEnd,
+              keptIntervals: detected.intervals,
+            });
           } else {
             nextClips.push(clip);
+            replacements.push({
+              assetId: clip.assetId,
+              oldStart: clip.startTime,
+              oldEnd: clip.endTime,
+              speed: clip.speed || 1,
+              seqStart: slot.seqStart,
+              seqEnd: slot.seqEnd,
+              keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+            });
           }
         } catch {
           nextClips.push(clip);
+          replacements.push({
+            assetId: clip.assetId,
+            oldStart: clip.startTime,
+            oldEnd: clip.endTime,
+            speed: clip.speed || 1,
+            seqStart: slot.seqStart,
+            seqEnd: slot.seqEnd,
+            keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+          });
         }
       }
 
       if (totalSaved >= 0.4) {
-        setProject((prev) => ({ ...prev, clips: nextClips }));
+        setProject((prev) => {
+          recordHistory(prev);
+          return {
+            ...prev,
+            clips: nextClips,
+            subtitles:
+              prev.subtitles.length > 0
+                ? remapSubtitlesForSilenceCut(prev.subtitles, replacements)
+                : prev.subtitles,
+          };
+        });
         if (nextClips[0]) setSelectedClipId(nextClips[0].id);
         setPacingNotice(
-          `Jeda hening dipangkas: hemat ${totalSaved.toFixed(1)} dtk (${nextClips.length} klip).`
+          `Jeda hening dipangkas: hemat ${totalSaved.toFixed(1)} dtk (${nextClips.length} klip, subtitle ikut disinkronkan).`
         );
       } else {
-        setPacingNotice('Tidak ada jeda hening panjang (≥0.45 dtk) yang perlu dipotong.');
+        setPacingNotice('Tidak ada jeda hening panjang (≥0.45 dtk) atau musik latar terdeteksi.');
       }
     } finally {
       setIsCuttingSilence(false);
     }
-  }, [project.clips, assets]);
+  }, [project.clips, assets, recordHistory]);
 
   const handleApplyAutoPunchZoom = useCallback(() => {
     if (project.clips.length === 0) {
@@ -1076,35 +1246,37 @@ export default function App() {
       return;
     }
     const hasAnyZoom = project.clips.some((c) => c.category !== 'bumper' && c.zoom > 1.01);
-    setProject((prev) => ({
-      ...prev,
-      clips: hasAnyZoom
-        ? prev.clips.map((c) => ({ ...c, zoom: 1 }))
-        : applyAutoPunchZoom(prev.clips, 1.1),
-    }));
+    setProject((prev) => {
+      recordHistory(prev);
+      return {
+        ...prev,
+        clips: hasAnyZoom
+          ? prev.clips.map((c) => ({ ...c, zoom: 1 }))
+          : applyAutoPunchZoom(prev.clips, 1.1),
+      };
+    });
     setPacingNotice(
       hasAnyZoom
         ? 'Zoom dinamis direset ke 1.0× normal.'
         : 'Zoom dinamis 1.0× ↔ 1.1× aktif pada klip isi (bumper tetap 1.0×).'
     );
-  }, [project.clips]);
+  }, [project.clips, recordHistory]);
 
   const handleImportSrt = useCallback(
     (rawText: string) => {
       const parsed = parseSrtContent(rawText);
       if (parsed.length === 0) return { count: 0 };
       const chunked = chunkSubtitlesForViral(parsed, 3);
-      const preset = getDefaultFontsForMode(activeBrief.mode);
-      setProject((prev) => ({
-        ...prev,
-        subtitles: chunked,
-        captionStyle: preset.captionStyle,
-        subtitleFont: prev.subtitleFont ?? preset.subtitleFont,
-        subtitlePositionY: prev.subtitlePositionY || preset.subtitlePositionY,
-      }));
+      setProject((prev) => {
+        recordHistory(prev);
+        return {
+          ...prev,
+          subtitles: chunked,
+        };
+      });
       return { count: chunked.length };
     },
-    [activeBrief.mode]
+    [recordHistory]
   );
 
   const handleChunkSubtitles = useCallback(() => {
@@ -1215,6 +1387,7 @@ export default function App() {
         caption: scanCaption || project.caption,
         hashtags: project.hashtags,
       });
+      const usedFallbackHeuristic = !aiDirection && needsScan;
       const finalCueSheet = sanitizeAiCueSheet(scanCueSheet, workingAssets, effectiveBrief);
       const cueClips = cueSheetToTimelineClips(
         finalCueSheet,
@@ -1223,17 +1396,38 @@ export default function App() {
       );
 
       // Gently strip silence ONLY on longer non-bumper body clips (>= 4.5s) so tight AI hooks stay intact!
+      const cueSlots = buildSequenceSlots(cueClips);
       const cutClips: TimelineClip[] = [];
+      const silenceReplacements: SourceSpanReplacement[] = [];
       let totalSaved = 0;
-      for (const clip of cueClips) {
+      for (const slot of cueSlots) {
+        const clip = slot.clip;
         const clipLen = clip.endTime - clip.startTime;
         if (clip.category === 'bumper' || clip.cueRole === 'hook' || clipLen < 4.5) {
           cutClips.push(clip);
+          silenceReplacements.push({
+            assetId: clip.assetId,
+            oldStart: clip.startTime,
+            oldEnd: clip.endTime,
+            speed: clip.speed || 1,
+            seqStart: slot.seqStart,
+            seqEnd: slot.seqEnd,
+            keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+          });
           continue;
         }
         const asset = workingAssets.find((a) => a.id === clip.assetId);
         if (!asset) {
           cutClips.push(clip);
+          silenceReplacements.push({
+            assetId: clip.assetId,
+            oldStart: clip.startTime,
+            oldEnd: clip.endTime,
+            speed: clip.speed || 1,
+            seqStart: slot.seqStart,
+            seqEnd: slot.seqEnd,
+            keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+          });
           continue;
         }
         try {
@@ -1250,11 +1444,38 @@ export default function App() {
               cueReason: clip.cueReason,
             }));
             cutClips.push(...split);
+            silenceReplacements.push({
+              assetId: clip.assetId,
+              oldStart: clip.startTime,
+              oldEnd: clip.endTime,
+              speed: clip.speed || 1,
+              seqStart: slot.seqStart,
+              seqEnd: slot.seqEnd,
+              keptIntervals: detected.intervals,
+            });
           } else {
             cutClips.push(clip);
+            silenceReplacements.push({
+              assetId: clip.assetId,
+              oldStart: clip.startTime,
+              oldEnd: clip.endTime,
+              speed: clip.speed || 1,
+              seqStart: slot.seqStart,
+              seqEnd: slot.seqEnd,
+              keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+            });
           }
         } catch {
           cutClips.push(clip);
+          silenceReplacements.push({
+            assetId: clip.assetId,
+            oldStart: clip.startTime,
+            oldEnd: clip.endTime,
+            speed: clip.speed || 1,
+            seqStart: slot.seqStart,
+            seqEnd: slot.seqEnd,
+            keptIntervals: [{ start: clip.startTime, end: clip.endTime }],
+          });
         }
       }
 
@@ -1276,8 +1497,8 @@ export default function App() {
                 : 1,
       }));
 
-      // 5) Final hook, caption & style sync (anti double-subtitle guard!)
-      setFullAutoStageText('4/4 Memasang warna, transisi, SFX, Cue Sheet & hook viral...');
+      // 5) Final hook, caption, subtitle sync & anti double-subtitle guard
+      setFullAutoStageText('4/4 Memasang warna, transisi, SFX, subtitle & hook viral...');
       const bodyDuration = Math.max(
         1,
         zoomed
@@ -1292,9 +1513,54 @@ export default function App() {
         .filter((a) => a.kind === 'video')
         .reduce((acc, a) => acc + Math.max(0, a.duration), 0);
 
-      const rawChunkedSubs =
-        project.subtitles.length > 0 ? chunkSubtitlesForViral(project.subtitles, 3) : [];
-      const nextSubs = rawChunkedSubs
+      let nextSubs =
+        project.subtitles.length > 0
+          ? remapSubtitlesForSilenceCut(chunkSubtitlesForViral(project.subtitles, 3), silenceReplacements)
+          : [];
+
+      // Automatically extract real sequence-aligned subtitles during 1-Click when AI is live & no baked subs
+      const suppressBaked = scanBaked || builtMeta.suppressSubtitlesForBaked;
+      if (nextSubs.length === 0 && !suppressBaked && !aiHealthError && aiDirection) {
+        try {
+          setFullAutoStageText('4/4 Mengekstrak subtitle otomatis dari dialog sequence...');
+          const extracted = await extractClipSequenceAudioWavBase64(zoomed, workingAssets, 95);
+          const subRes = await fetch('/api/analyze-brief', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              brief: effectiveBrief,
+              audioBase64: extracted.base64,
+              audioMimeType: extracted.mimeType,
+              durationSeconds: extracted.durationSec,
+              niche: effectiveBrief.mode,
+              sourceTitle: zoomed[0]?.title || project.title,
+            }),
+          });
+          const subParsed = await readJsonSafe<{
+            clips?: Array<Record<string, unknown>>;
+          }>(subRes);
+          const firstClip = subParsed.ok && Array.isArray(subParsed.data?.clips)
+            ? subParsed.data.clips[0]
+            : null;
+          const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+          if (aiSubs.length > 0) {
+            nextSubs = chunkSubtitlesForViral(
+              aiSubs.map((s: Record<string, unknown>, i: number) => ({
+                id: `sub-auto-${Date.now()}-${i}`,
+                start: Math.max(0, Number(s.start) || i * 2.5),
+                end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
+                text: String(s.text || ''),
+                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+              })),
+              3
+            );
+          }
+        } catch {
+          // Graceful skip if audio extraction/subtitle AI is unavailable
+        }
+      }
+
+      nextSubs = nextSubs
         .filter((s) => s.start < bodyDuration - 0.15)
         .map((s) => ({
           ...s,
@@ -1310,42 +1576,48 @@ export default function App() {
         scanCaption || builtMeta.caption || project.caption || effectiveBrief.requiredCta || '',
         effectiveBrief
       );
-      const suppressBaked = scanBaked || builtMeta.suppressSubtitlesForBaked;
 
-      setProject((prev) => ({
-        ...prev,
-        title: zoomed[0]?.title || prev.title,
-        clips: zoomed,
-        cueSheet: finalCueSheet,
-        hookOptions: scanHookOptions.length > 0 ? scanHookOptions : finalHook ? [finalHook] : prev.hookOptions,
-        bgmAssetId: builtMeta.bgmAssetId ?? prev.bgmAssetId,
-        aspectRatio: effectiveBrief.aspectRatio,
-        ...finalStylePatch,
-        subtitles: nextSubs,
-        hookText: finalHook,
-        showHookBanner: Boolean(finalHook),
-        caption: finalCaption,
-        hashtags:
-          effectiveBrief.requiredHashtags.length > 0
-            ? Array.from(new Set([...effectiveBrief.requiredHashtags, ...prev.hashtags]))
-            : prev.hashtags,
-        persistentLabel: effectiveBrief.optionalScreenLabel,
-        showPersistentLabel: Boolean(effectiveBrief.optionalScreenLabel),
-        ctaBannerText: effectiveBrief.requiredCta,
-        showCtaEndCard: builtMeta.showCtaEndCard,
-        suppressOverlaysOnBumper: true,
-        suppressSubtitlesForBaked: suppressBaked,
-      }));
+      setProject((prev) => {
+        recordHistory(prev);
+        return {
+          ...prev,
+          title: zoomed[0]?.title || prev.title,
+          clips: zoomed,
+          cueSheet: finalCueSheet,
+          hookOptions:
+            scanHookOptions.length > 0 ? scanHookOptions : finalHook ? [finalHook] : prev.hookOptions,
+          bgmAssetId: builtMeta.bgmAssetId ?? prev.bgmAssetId,
+          aspectRatio: effectiveBrief.aspectRatio,
+          ...finalStylePatch,
+          subtitles: nextSubs,
+          hookText: finalHook,
+          showHookBanner: Boolean(finalHook),
+          caption: finalCaption,
+          hashtags:
+            effectiveBrief.requiredHashtags.length > 0
+              ? Array.from(new Set([...effectiveBrief.requiredHashtags, ...prev.hashtags]))
+              : prev.hashtags,
+          persistentLabel: effectiveBrief.optionalScreenLabel,
+          showPersistentLabel: Boolean(effectiveBrief.optionalScreenLabel),
+          ctaBannerText: effectiveBrief.requiredCta,
+          showCtaEndCard: builtMeta.showCtaEndCard,
+          suppressOverlaysOnBumper: true,
+          suppressSubtitlesForBaked: suppressBaked,
+        };
+      });
       if (zoomed[0]) setSelectedClipId(zoomed[0].id);
       setSeekCommand({ seqTime: 0, nonce: Date.now() });
 
       const presetLabel = getViralStylePreset(finalDirection.viralStylePreset).label;
       const savedMsg = totalSaved >= 0.45 ? ` (hemat ${totalSaved.toFixed(1)}s hening)` : '';
       const bakedMsg = suppressBaked ? ' · anti subtitle ganda' : '';
+      const fallbackMsg = usedFallbackHeuristic
+        ? ' · Mode heuristik (AI visual tidak aktif — isi GEMINI_API_KEY untuk potongan cerdas)'
+        : '';
       const warnSuffix = !updatedReadiness.canAutoEdit
         ? ` · Peringatan: ${updatedReadiness.warningMessage}`
         : '';
-      const finalMsg = `Selesai! ${finalCueSheet.length} cut terbaik (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${bakedMsg}.${warnSuffix}`;
+      const finalMsg = `Selesai! ${finalCueSheet.length} cut (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${bakedMsg}${fallbackMsg}.${warnSuffix}`;
       setPacingNotice(finalMsg);
       setAutoEditNotice(finalMsg);
     } finally {
@@ -1353,7 +1625,7 @@ export default function App() {
       setIsFullAutoRunning(false);
       setFullAutoStageText(null);
     }
-  }, [assets, activeBrief, project, runAiAssetScan]);
+  }, [assets, activeBrief, project, runAiAssetScan, aiHealthError, recordHistory]);
 
   const handleSeekToSeq = useCallback((seqTime: number) => {
     setSeekCommand({ seqTime, nonce: Date.now() });
@@ -1446,6 +1718,11 @@ export default function App() {
               }}
               onPlaybackActivityChange={handlePlaybackActivityChange}
               seekCommand={seekCommand}
+              bgmPeaks={bgmPeaks}
+              canUndo={historyMeta.canUndo}
+              canRedo={historyMeta.canRedo}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
             />
           </div>
 
@@ -1482,6 +1759,8 @@ export default function App() {
               onApplyViralPreset={handleApplyViralPreset}
               onSaveToQueue={handleSaveToQueue}
               onSeekToTime={handleSeekToSeq}
+              selectedClip={selectedClip}
+              onUpdateClip={handleUpdateClip}
               onRewriteHookAi={handleRewriteHookAi}
             />
           </div>
@@ -1515,7 +1794,11 @@ export default function App() {
           <QueueView
             queue={queue}
             brief={activeBrief}
+            allBriefs={briefs}
+            assets={assets}
             onOpenInStudio={(proj) => {
+              const matchedBrief = briefs.find((b) => b.id === proj.briefId);
+              if (matchedBrief) setActiveBrief(matchedBrief);
               setProject(normalizeLoadedProject(proj));
               setActiveView('studio');
             }}

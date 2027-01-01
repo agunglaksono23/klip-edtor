@@ -305,6 +305,7 @@ export function presetToProjectPatch(preset: ViralStylePreset): Partial<Sequence
 export interface TransitionFrameFx {
   flashWhiteAlpha: number;
   flashBlackAlpha: number;
+  crossfadeAlpha: number; // 0 = show new clip only, 1 = blend 100% outgoing previous frame
   zoomBoost: number;
   glitchStrength: number;
   shakeX: number; // normalized -1..1
@@ -326,6 +327,7 @@ export function computeTransitionFrameFx(
   const fx: TransitionFrameFx = {
     flashWhiteAlpha: 0,
     flashBlackAlpha: 0,
+    crossfadeAlpha: 0,
     zoomBoost: 1,
     glitchStrength: 0,
     shakeX: 0,
@@ -346,9 +348,11 @@ export function computeTransitionFrameFx(
     } else if (transition === 'flash-black' && t < 0.26) {
       const p = 1 - t / 0.26;
       fx.flashBlackAlpha = Number((p * 0.9).toFixed(3));
-    } else if (transition === 'crossfade' && t < 0.22) {
-      const p = 1 - t / 0.22;
-      fx.flashBlackAlpha = Number((p * 0.52).toFixed(3));
+    } else if (transition === 'crossfade' && t < 0.28) {
+      const p = 1 - t / 0.28;
+      // Smoothstep curve for genuine optical dissolve between clips
+      const smooth = p * p * (3 - 2 * p);
+      fx.crossfadeAlpha = Number(smooth.toFixed(3));
     } else if (transition === 'whip-zoom' && t < 0.24) {
       const p = 1 - t / 0.24;
       fx.zoomBoost = Number((1 + p * p * 0.18).toFixed(3));

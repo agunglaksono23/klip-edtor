@@ -5,10 +5,12 @@ import {
   Music,
   Pause,
   Play,
+  Redo2,
   Scissors,
   SkipBack,
   SkipForward,
   Trash2,
+  Undo2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -46,6 +48,11 @@ interface TimelineDockProps {
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onRemoveClip: (clipId: string) => void;
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
+  bgmPeaks?: number[];
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 const CLIP_ACCENTS: Record<string, { bar: string; bg: string; label: string }> = {
@@ -80,6 +87,11 @@ export const TimelineDock = memo(function TimelineDock({
   onMoveClip,
   onRemoveClip,
   onUpdateProject,
+  bgmPeaks,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
 }: TimelineDockProps) {
   const lanesRef = useRef<HTMLDivElement | null>(null);
   const scrubbingRef = useRef(false);
@@ -293,6 +305,31 @@ export const TimelineDock = memo(function TimelineDock({
           >
             {formatTime(seqTime)} / {formatTime(totalDuration)}
           </span>
+
+          {(onUndo || onRedo) && (
+            <div className="ml-1 hidden items-center gap-0.5 border-l border-[#232730] pl-1.5 sm:flex">
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={onUndo}
+                aria-label="Urungkan (Ctrl+Z)"
+                title="Urungkan (Ctrl+Z)"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#9CA3B0] transition-colors hover:bg-[#1F232B] hover:text-[#F4F5F7] disabled:opacity-30"
+              >
+                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={onRedo}
+                aria-label="Ulangi (Ctrl+Shift+Z)"
+                title="Ulangi (Ctrl+Shift+Z)"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#9CA3B0] transition-colors hover:bg-[#1F232B] hover:text-[#F4F5F7] disabled:opacity-30"
+              >
+                <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Selected Clip Quick Edit Controls */}
@@ -635,9 +672,27 @@ export const TimelineDock = memo(function TimelineDock({
           {/* Audio Lane */}
           <div className="relative mt-1 h-5 overflow-hidden rounded bg-[#0B0C0E]">
             {bgmAsset ? (
-              <div className="relative flex h-full w-full items-center bg-[#1A1310]">
-                <div className="bgm-waveform-strip pointer-events-none absolute inset-0 opacity-60" />
-                <span className="relative z-10 truncate px-2 text-[9.5px] font-medium text-[#FFB094]">
+              <div className="relative flex h-full w-full items-center overflow-hidden bg-[#1A1310]">
+                {Array.isArray(bgmPeaks) && bgmPeaks.length > 0 ? (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 flex items-center gap-[1px] px-0.5 opacity-65"
+                  >
+                    {bgmPeaks.map((amp, idx) => (
+                      <span
+                        key={idx}
+                        className="flex-1 rounded-full bg-[#FF5A1F]/70"
+                        style={{ height: `${Math.max(12, Math.round(amp * 88))}%` }}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-[#FF5A1F]/35"
+                  />
+                )}
+                <span className="relative z-10 truncate rounded bg-[#1A1310]/70 px-1.5 text-[9.5px] font-medium text-[#FFB094]">
                   BGM: {bgmAsset.name} ({Math.round(project.bgmVolume * 100)}%)
                 </span>
               </div>

@@ -90,7 +90,20 @@ export async function POST(request: Request): Promise<Response> {
       ? briefObj.narratives.filter(Boolean).slice(0, 5).join(' | ')
       : '';
     const castList = Array.isArray(briefObj.castList)
-      ? briefObj.castList.filter(Boolean).slice(0, 10).join(', ')
+      ? briefObj.castList
+          .slice(0, 10)
+          .map((c: unknown) => {
+            if (typeof c === 'string') return c.trim();
+            if (c && typeof c === 'object') {
+              const obj = c as { name?: unknown; role?: unknown };
+              const n = String(obj.name ?? '').trim();
+              const r = String(obj.role ?? '').trim();
+              return n ? (r ? `${n} (${r})` : n) : '';
+            }
+            return '';
+          })
+          .filter(Boolean)
+          .join(', ')
       : '';
     const maxHookPct = Number(briefObj.maxHookPercent) || 40;
 

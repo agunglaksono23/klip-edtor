@@ -31,10 +31,20 @@ export function computeActiveSpeechIntervals(
   const peak = rmsValues.reduce((m, v) => (v > m ? v : m), 0);
   if (peak <= 0.002) return [];
 
+  // Guard against videos with a continuous loud music bed / soundtrack (e.g. trailers/films)
+  // so RMS cutting does not slice through quiet dialogue or dramatic pauses.
+  // Use the 10th percentile (p10) rather than p20 so dense speech with brief pauses
+  // (>80% active) is not misclassified as a continuous music bed.
+  const sorted = [...rmsValues].sort((a, b) => a - b);
+  const p10 = sorted[Math.floor(sorted.length * 0.1)] ?? 0;
+  if (typeof opts.threshold !== 'number' && (p10 > 0.045 || p10 > peak * 0.28)) {
+    return [];
+  }
+
   const threshold =
     typeof opts.threshold === 'number'
       ? Math.max(0.001, opts.threshold)
-      : Math.max(0.012, Math.min(0.06, peak * 0.14));
+      : Math.max(0.012, Math.min(0.06, Math.max(p10 * 2.1, peak * 0.14)));
   const minSilenceSec = opts.minSilenceSec ?? 0.45;
   const minSpeechSec = opts.minSpeechSec ?? 0.35;
   const padSec = opts.padSec ?? 0.08;
@@ -188,13 +198,15 @@ async function decodeFileAudioBuffer(file: File): Promise<AudioBuffer> {
 }
 
 /**
- * Extracts up to `maxSeconds` of audio from a local video/audio file,
- * automatically adjusting sample rate (16 kHz / 12 kHz / 8 kHz mono WAV)
- * so encoded base64 ALWAYS stays safely under Vercel's 4.5 MB serverless body limit!
+ * Extracts up to `maxSeconds` of audio from a local video/audio file
+ * (optionally sliced to `[startSec, endSec]`), preferring crisp 16 kHz mono WAV
+ * so Indonesian speech stays accurate while staying under server body limits.
  */
 export async function extractAudioWav16kBase64(
   file: File,
-  maxSeconds = 120
+  maxSeconds = 120,
+  sliceStartSec = 0,
+  sliceEndSec?: number
 ): Promise<{
   base64: string;
   mimeType: 'audio/wav';
@@ -204,16 +216,18 @@ export async function extractAudioWav16kBase64(
 }> {
   const decoded = await decodeFileAudioBuffer(file);
   const rawDur = Math.max(0.5, decoded.duration);
-  const durationSec = Math.min(maxSeconds, rawDur);
+  const start = Math.max(0, Math.min(rawDur - 0.1, sliceStartSec));
+  const end =
+    typeof sliceEndSec === 'number' && sliceEndSec > start
+      ? Math.min(rawDur, sliceEndSec)
+      : rawDur;
+  const durationSec = Math.min(maxSeconds, Math.max(0.5, end - start));
 
-  // Target <= 2.6 MB raw WAV (~3.47 MB base64, comfortably below 4.5 MB limit)
-  const MAX_RAW_BYTES = 2_600_000;
+  // Express server supports 16 MB JSON; keep WAV <= 3.0 MB (~4.0 MB base64) so it works on both Express and Vercel!
+  const MAX_RAW_BYTES = 3_000_000;
   let targetRate = 16000;
   if (durationSec * 16000 * 2 > MAX_RAW_BYTES) {
     targetRate = 12000;
-  }
-  if (durationSec * targetRate * 2 > MAX_RAW_BYTES) {
-    targetRate = 8000;
   }
   const safeDuration = Math.min(
     durationSec,
@@ -225,7 +239,110 @@ export async function extractAudioWav16kBase64(
   const source = offline.createBufferSource();
   source.buffer = decoded;
   source.connect(offline.destination);
-  source.start(0, 0, safeDuration);
+  source.start(0, start, safeDuration);
+
+  const rendered = await offline.startRendering();
+  const pcm = rendered.getChannelData(0);
+  const wavBlob = encodeWav16kMono(pcm, targetRate);
+  const wavBuffer = await wavBlob.arrayBuffer();
+
+  return {
+    base64: arrayBufferToBase64(wavBuffer),
+    mimeType: 'audio/wav',
+    durationSec: safeDuration,
+    sizeBytes: wavBlob.size,
+    sampleRate: targetRate,
+  };
+}
+
+/**
+ * Extracts and concatenates the EXACT active timeline sequence audio
+ * (respecting clip order, in/out trim points, and clip speed!) into one
+ * mono WAV so AI subtitles match the edited video 1:1.
+ */
+export async function extractClipSequenceAudioWavBase64(
+  clips: TimelineClip[],
+  assets: Array<{ id: string; file: File }>,
+  maxTotalSeconds = 95
+): Promise<{
+  base64: string;
+  mimeType: 'audio/wav';
+  durationSec: number;
+  sizeBytes: number;
+  sampleRate: number;
+}> {
+  const nonBumper = clips.filter((c) => c.category !== 'bumper');
+  const targetClips = nonBumper.length > 0 ? nonBumper : clips;
+  if (targetClips.length === 0) {
+    throw new Error('Timeline masih kosong.');
+  }
+
+  const assetMap = new Map(assets.map((a) => [a.id, a]));
+  const decodedCache = new Map<string, AudioBuffer>();
+
+  // Calculate total effective timeline duration
+  const totalTimelineSec = targetClips.reduce(
+    (acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)),
+    0
+  );
+  const durationSec = Math.min(maxTotalSeconds, Math.max(0.5, totalTimelineSec));
+
+  // Prefer crisp 16 kHz mono WAV; drop to 12 kHz only if > 90s to stay safely under 4 MB base64
+  const MAX_RAW_BYTES = 3_000_000;
+  let targetRate = 16000;
+  if (durationSec * 16000 * 2 > MAX_RAW_BYTES) {
+    targetRate = 12000;
+  }
+  const safeDuration = Math.min(
+    durationSec,
+    Math.max(0.5, (MAX_RAW_BYTES - 44) / (targetRate * 2))
+  );
+  const frameCount = Math.max(1, Math.ceil(safeDuration * targetRate));
+  const offline = new OfflineAudioContext(1, frameCount, targetRate);
+
+  let cursor = 0;
+  let scheduledAny = false;
+  for (const clip of targetClips) {
+    if (cursor >= safeDuration - 0.05) break;
+    const asset = assetMap.get(clip.assetId);
+    if (!asset) continue;
+
+    let buf = decodedCache.get(asset.id);
+    if (!buf) {
+      try {
+        buf = await decodeFileAudioBuffer(asset.file);
+        decodedCache.set(asset.id, buf);
+      } catch {
+        // Skip silent/unreadable clips cleanly while keeping timeline cursor aligned
+        const eff = Math.max(0.1, (clip.endTime - clip.startTime) / (clip.speed || 1));
+        cursor += eff;
+        continue;
+      }
+    }
+
+    const speed = clip.speed > 0 ? clip.speed : 1;
+    const clipStart = Math.max(0, Math.min(buf.duration - 0.05, clip.startTime));
+    const clipEnd = Math.max(clipStart + 0.05, Math.min(buf.duration, clip.endTime));
+    const srcDur = clipEnd - clipStart;
+    const effDur = srcDur / speed;
+    const writeDur = Math.min(effDur, safeDuration - cursor);
+    if (writeDur <= 0.05) break;
+
+    const src = offline.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = speed;
+    const gain = offline.createGain();
+    gain.gain.value = Math.max(0, Math.min(1, clip.volume));
+    src.connect(gain);
+    gain.connect(offline.destination);
+    src.start(cursor, clipStart, writeDur * speed);
+    scheduledAny = true;
+    cursor += effDur;
+  }
+
+  if (!scheduledAny) {
+    throw new Error('Tidak ada klip dengan trek audio yang bisa diekstrak dari timeline.');
+  }
 
   const rendered = await offline.startRendering();
   const pcm = rendered.getChannelData(0);

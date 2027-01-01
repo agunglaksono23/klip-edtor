@@ -178,6 +178,40 @@ export function getOverlayFontCanvas(fontId?: OverlayFontId): OverlayFontMeta {
   return (fontId && OVERLAY_FONTS[fontId]) || OVERLAY_FONTS.jakarta;
 }
 
+/**
+ * Shared responsive font sizing for both DOM PreviewStage and Canvas VideoExporter
+ * so preview and exported MP4/WebM match 1:1 regardless of stage width or aspect ratio.
+ */
+export function computeHookFontPx(
+  stageWidth: number,
+  stageHeight: number,
+  fontId?: OverlayFontId,
+  hookStyle?: HookStyle
+): number {
+  const safeW = Math.max(180, stageWidth);
+  const safeH = Math.max(180, stageHeight);
+  const isVertical = safeH > safeW;
+  const isTallFont = fontId === 'anton' || fontId === 'bebas';
+  const baseRatio = isVertical ? (isTallFont ? 0.068 : 0.054) : isTallFont ? 0.048 : 0.039;
+  const styleBoost = hookStyle === 'impact-bar' || hookStyle === 'cinema-stack' ? 1.06 : 1;
+  return Math.max(12, safeW * baseRatio * styleBoost);
+}
+
+export function computeSubtitleFontPx(
+  stageWidth: number,
+  stageHeight: number,
+  fontId?: OverlayFontId,
+  subtitleSize?: SubtitleSize
+): number {
+  const safeW = Math.max(180, stageWidth);
+  const safeH = Math.max(180, stageHeight);
+  const isVertical = safeH > safeW;
+  const sizeScale = SUBTITLE_SIZE_SCALE[subtitleSize ?? 'md'] ?? 1;
+  const isTallFont = fontId === 'anton' || fontId === 'bebas';
+  const baseRatio = isVertical ? (isTallFont ? 0.068 : 0.056) : isTallFont ? 0.046 : 0.038;
+  return Math.max(11, safeW * baseRatio * sizeScale);
+}
+
 function parseSrtTimestamp(raw: string): number | null {
   const m = raw.trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
   if (!m) return null;

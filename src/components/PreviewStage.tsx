@@ -11,6 +11,7 @@ import {
   Maximize2,
   MessageCircle,
   Minimize2,
+  Move,
   Play,
   Share2,
   Sparkles,
@@ -35,8 +36,9 @@ import {
   type MaterialReadinessResult,
 } from '../utils/briefEngine';
 import {
+  computeHookFontPx,
+  computeSubtitleFontPx,
   getOverlayFontCanvas,
-  SUBTITLE_SIZE_SCALE,
 } from '../utils/overlayStyles';
 import {
   computeBgmDuckMultiplier,
@@ -69,6 +71,11 @@ interface PreviewStageProps {
   onPlayheadChange?: (t: number) => void;
   onPlaybackActivityChange?: (busy: boolean) => void;
   seekCommand?: { seqTime: number; nonce: number } | null;
+  bgmPeaks?: number[];
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 const ASPECT_OPTIONS: AspectRatio[] = ['9:16', '4:5', '1:1', '16:9'];
@@ -109,12 +116,30 @@ export function PreviewStage({
   onPlayheadChange,
   onPlaybackActivityChange,
   seekCommand,
+  bgmPeaks,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
 }: PreviewStageProps) {
   // Double-buffered dual video decks (zero reload flash & silky cuts!)
   const deckRefs = useRef<[VideoWithFastSeek | null, VideoWithFastSeek | null]>([null, null]);
   const [activeDeck, setActiveDeck] = useState<0 | 1>(0);
   const activeDeckRef = useRef<0 | 1>(0);
   activeDeckRef.current = activeDeck;
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
+  const [stageSize, setStageSize] = useState({ width: 270, height: 480 });
+  const [isReframeMode, setIsReframeMode] = useState(false);
+  const reframeDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origFocusX: number;
+    origFocusY: number;
+    rectW: number;
+    rectH: number;
+    clipId: string;
+  } | null>(null);
+  const deckClipRef = useRef<[TimelineClip | null, TimelineClip | null]>([null, null]);
 
   const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -194,6 +219,34 @@ export function PreviewStage({
     project.clips.find((c) => c.id === selectedClipId) ?? activeClip ?? null;
   const bgmAsset = project.bgmAssetId ? assetMap.get(project.bgmAssetId) ?? null : null;
 
+  // Measure live stage dimensions so DOM overlays match Canvas export 1:1 WYSIWYG
+  useEffect(() => {
+    const el = stageBoxRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 100 && r.height >= 100) {
+        setStageSize((prev) =>
+          Math.abs(prev.width - r.width) > 2 || Math.abs(prev.height - r.height) > 2
+            ? { width: r.width, height: r.height }
+            : prev
+        );
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [project.aspectRatio, project.clips.length]);
+
+  // Turn off reframe mode automatically when switching to fit-blur or clearing selection
+  useEffect(() => {
+    if (!selectedClip || selectedClip.fitMode !== 'fill') {
+      setIsReframeMode(false);
+    }
+  }, [selectedClip?.id, selectedClip?.fitMode]);
+
   const stateRef = useRef({
     project,
     slots,
@@ -267,6 +320,24 @@ export function PreviewStage({
           fx.zoomBoost > 1.001 || Math.abs(tx) > 0.05 || Math.abs(ty) > 0.05
             ? `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${fx.zoomBoost})`
             : 'translate3d(0, 0, 0) scale(1)';
+      }
+      // Genuine optical crossfade blend between incoming active deck & outgoing standby deck
+      const curIdx = activeDeckRef.current;
+      const otherIdx: 0 | 1 = curIdx === 0 ? 1 : 0;
+      const activeEl = deckRefs.current[curIdx];
+      const otherEl = deckRefs.current[otherIdx];
+      if (fx.crossfadeAlpha > 0.01 && clipIndex > 0) {
+        if (activeEl) activeEl.style.opacity = '1';
+        if (otherEl) {
+          otherEl.style.opacity = String(fx.crossfadeAlpha);
+          otherEl.style.zIndex = '11';
+        }
+      } else {
+        if (activeEl) activeEl.style.opacity = '1';
+        if (otherEl) {
+          otherEl.style.opacity = '0';
+          otherEl.style.zIndex = '0';
+        }
       }
     },
     []
@@ -356,6 +427,7 @@ export function PreviewStage({
     // Seamless split-clip handoff: if same source is already playing near target, DO NOT seek!
     const nearEnough = v && sameSrc && Math.abs(v.currentTime - desired) <= 0.3;
 
+    deckClipRef.current[activeDeckRef.current] = activeClip;
     loadDeck(activeDeckRef.current, activeSrcUrl, nearEnough && v ? v.currentTime : desired, {
       speed: activeClip.speed || 1,
       muted: stateRef.current.isMuted,
@@ -373,10 +445,10 @@ export function PreviewStage({
   useEffect(() => {
     if (!nextSlot || !nextSrcUrl) return;
     const standbyIdx: 0 | 1 = activeDeckRef.current === 0 ? 1 : 0;
-    // Don't overwrite standby if it's currently playing or same as active while split
     const standbyVid = deckRefs.current[standbyIdx];
     if (!standbyVid) return;
     standbyVid.pause();
+    deckClipRef.current[standbyIdx] = nextSlot.clip;
     loadDeck(standbyIdx, nextSrcUrl, nextSlot.clip.startTime, {
       speed: nextSlot.clip.speed || 1,
       muted: true,
@@ -690,6 +762,14 @@ export function PreviewStage({
           } else {
             // Reached end of sequence
             vid.pause();
+            if (bgmAudioRef.current) {
+              bgmAudioRef.current.pause();
+              try {
+                bgmAudioRef.current.currentTime = s.project.bgmStartOffset || 0;
+              } catch {
+                // Ignore
+              }
+            }
             s.localSeqTime = 0;
             seekLockRef.current = {
               active: false,
@@ -716,8 +796,9 @@ export function PreviewStage({
             s.project.showCtaEndCard &&
             s.project.ctaBannerText.trim().length > 0 &&
             s.localSeqTime >= Math.max(0, s.totalDuration - s.project.ctaEndDurationSec);
+          const hookAnimStep = hookOn && s.localSeqTime < 0.34 ? Math.floor(s.localSeqTime * 25) : 99;
 
-          const key = `${clip.id}|${sub?.id ?? ''}|${wIdx}|${hookOn ? 1 : 0}|${ctaOn ? 1 : 0}`;
+          const key = `${clip.id}|${sub?.id ?? ''}|${wIdx}|${hookOn ? 1 : 0}|${ctaOn ? 1 : 0}|${hookAnimStep}`;
           if (key !== s.overlayKey) {
             s.overlayKey = key;
             setSeqTime(s.localSeqTime);
@@ -861,7 +942,6 @@ export function PreviewStage({
 
   const hookFontMeta = getOverlayFontCanvas(project.hookFont ?? 'montserrat');
   const subFontMeta = getOverlayFontCanvas(project.subtitleFont ?? 'poppins');
-  const subScale = SUBTITLE_SIZE_SCALE[project.subtitleSize ?? 'md'];
   const subUpper = Boolean(project.subtitleUppercase);
   const hookUpper =
     project.hookFont === 'anton' ||
@@ -871,6 +951,20 @@ export function PreviewStage({
   const vignetteAlpha = Math.max(0, Math.min(0.6, project.vignetteIntensity ?? 0));
   const hookAnim = computeHookEntrance(isPlaying ? seqTime : 1);
   const styleSummary = describeViralStyle(project);
+
+  // Shared 1:1 WYSIWYG font sizes matching Canvas VideoExporter
+  const wysiwygHookFontPx = computeHookFontPx(
+    stageSize.width,
+    stageSize.height,
+    project.hookFont ?? 'montserrat',
+    project.hookStyle
+  );
+  const wysiwygSubFontPx = computeSubtitleFontPx(
+    stageSize.width,
+    stageSize.height,
+    project.subtitleFont ?? 'poppins',
+    project.subtitleSize
+  );
 
   return (
     <main
@@ -957,6 +1051,21 @@ export function PreviewStage({
             <span className="hidden text-[11px] font-medium text-[#FBBF24] sm:inline">
               Ending bersih
             </span>
+          )}
+          {selectedClip && selectedClip.fitMode === 'fill' && (
+            <button
+              type="button"
+              onClick={() => setIsReframeMode((v) => !v)}
+              title="Aktifkan mode geser bingkai untuk atur fokus wajah"
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                isReframeMode
+                  ? 'border-[#FF5A1F] bg-[#FF5A1F]/16 text-[#FFB094]'
+                  : 'border-[#232730] bg-[#181B21] text-[#9CA3B0] hover:text-[#F4F5F7]'
+              }`}
+            >
+              <Move className="h-3 w-3" aria-hidden="true" />
+              Fokus
+            </button>
           )}
           <button
             type="button"
@@ -1071,10 +1180,15 @@ export function PreviewStage({
           </div>
         ) : (
           <div
+            ref={stageBoxRef}
             data-testid="native-preview-stage"
-            onClick={handleTogglePlay}
+            onClick={() => {
+              if (!isReframeMode) handleTogglePlay();
+            }}
             style={stageAspectStyle}
-            className="relative max-w-full cursor-pointer overflow-hidden rounded-xl border border-[#2A2F3A] bg-black"
+            className={`relative max-w-full overflow-hidden rounded-xl border bg-black ${
+              isReframeMode ? 'cursor-grab border-[#FF5A1F] active:cursor-grabbing' : 'cursor-pointer border-[#2A2F3A]'
+            }`}
           >
             {activeClip?.fitMode === 'fit-blur' && (
               <>
@@ -1098,6 +1212,7 @@ export function PreviewStage({
               {/* Double-buffered video deck 0 & deck 1 — instant zero-flash clip switching! */}
               {([0, 1] as const).map((idx) => {
                 const isActive = activeDeck === idx;
+                const deckClip = isActive ? activeClip : deckClipRef.current[idx] ?? activeClip;
                 return (
                   <video
                     key={idx}
@@ -1145,22 +1260,66 @@ export function PreviewStage({
                       }
                     }}
                     className={`video-hw-layer absolute inset-0 h-full w-full ${
-                      activeClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
+                      deckClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
                     } ${isActive ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'}`}
                     style={{
-                      objectPosition: activeClip
-                        ? `${Math.round(activeClip.focusX * 100)}% ${Math.round(activeClip.focusY * 100)}%`
+                      objectPosition: deckClip
+                        ? `${Math.round(deckClip.focusX * 100)}% ${Math.round(deckClip.focusY * 100)}%`
                         : '50% 50%',
                       filter: colorGrade.cssFilter,
                       transform:
-                        isActive && activeClip && activeClip.zoom > 1
-                          ? `translateZ(0) scale(${activeClip.zoom})`
+                        deckClip && deckClip.zoom > 1
+                          ? `translateZ(0) scale(${deckClip.zoom})`
                           : 'translateZ(0)',
                     }}
                   />
                 );
               })}
             </div>
+
+            {/* Interactive draggable Fokus Wajah / Reframe overlay */}
+            {isReframeMode && selectedClip && selectedClip.fitMode === 'fill' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => {
+                  const box = stageBoxRef.current?.getBoundingClientRect();
+                  if (!box) return;
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  reframeDragRef.current = {
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    origFocusX: selectedClip.focusX,
+                    origFocusY: selectedClip.focusY,
+                    rectW: Math.max(100, box.width),
+                    rectH: Math.max(100, box.height),
+                    clipId: selectedClip.id,
+                  };
+                }}
+                onPointerMove={(e) => {
+                  const d = reframeDragRef.current;
+                  if (!d) return;
+                  const dx = (e.clientX - d.startX) / d.rectW;
+                  const dy = (e.clientY - d.startY) / d.rectH;
+                  onUpdateClip(d.clipId, {
+                    focusX: Number(Math.max(0, Math.min(1, d.origFocusX - dx * 1.4)).toFixed(2)),
+                    focusY: Number(Math.max(0, Math.min(1, d.origFocusY - dy * 1.4)).toFixed(2)),
+                  });
+                }}
+                onPointerUp={(e) => {
+                  reframeDragRef.current = null;
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  } catch {
+                    // Ignore
+                  }
+                }}
+                className="absolute inset-0 z-30 flex touch-none items-center justify-center bg-[#FF5A1F]/10"
+              >
+                <div className="pointer-events-none rounded-md border border-[#FF5A1F]/70 bg-black/75 px-2.5 py-1 text-[10.5px] font-medium text-[#FFD7C7]">
+                  Geser untuk fokus wajah · {Math.round(selectedClip.focusX * 100)}%, {Math.round(selectedClip.focusY * 100)}%
+                </div>
+              </div>
+            )}
 
             {/* Radial vignette (skipped on mandatory ending bumper) */}
             {!isBumperClip && vignetteAlpha > 0.01 && (
@@ -1295,9 +1454,9 @@ export function PreviewStage({
                         fontFamily: hookFontMeta.cssFamily,
                         fontWeight: hookFontMeta.weight,
                         letterSpacing: hookFontMeta.letterSpacing,
-                        fontSize: project.aspectRatio === '16:9' ? '15px' : '17px',
+                        fontSize: `${wysiwygHookFontPx.toFixed(1)}px`,
                         textTransform: hookUpper ? 'uppercase' : 'none',
-                        WebkitTextStroke: '3px rgba(0,0,0,0.92)',
+                        WebkitTextStroke: `${Math.max(2, wysiwygHookFontPx * 0.16).toFixed(1)}px rgba(0,0,0,0.92)`,
                         paintOrder: 'stroke fill',
                         textShadow: '0 3px 8px rgba(0,0,0,0.95)',
                         textWrap: 'balance',
@@ -1315,7 +1474,7 @@ export function PreviewStage({
                         fontFamily: hookFontMeta.cssFamily,
                         fontWeight: hookFontMeta.weight,
                         letterSpacing: hookFontMeta.letterSpacing,
-                        fontSize: project.aspectRatio === '16:9' ? '12.5px' : '13.5px',
+                        fontSize: `${(wysiwygHookFontPx * 0.92).toFixed(1)}px`,
                         textTransform: hookUpper ? 'uppercase' : 'none',
                         boxDecorationBreak: 'clone',
                         WebkitBoxDecorationBreak: 'clone',
@@ -1332,12 +1491,7 @@ export function PreviewStage({
                         fontFamily: hookFontMeta.cssFamily,
                         fontWeight: hookFontMeta.weight,
                         letterSpacing: hookFontMeta.letterSpacing,
-                        fontSize:
-                          project.hookFont === 'bebas'
-                            ? '19px'
-                            : project.aspectRatio === '16:9'
-                              ? '13px'
-                              : '14.5px',
+                        fontSize: `${wysiwygHookFontPx.toFixed(1)}px`,
                         textTransform: hookUpper ? 'uppercase' : 'none',
                         textWrap: 'balance',
                       }}
@@ -1358,17 +1512,12 @@ export function PreviewStage({
                       fontFamily: hookFontMeta.cssFamily,
                       fontWeight: hookFontMeta.weight,
                       letterSpacing: hookFontMeta.letterSpacing,
-                      fontSize:
-                        project.hookFont === 'bebas'
-                          ? '18px'
-                          : project.aspectRatio === '16:9'
-                            ? '13px'
-                            : '14px',
+                      fontSize: `${wysiwygHookFontPx.toFixed(1)}px`,
                       textTransform: hookUpper ? 'uppercase' : 'none',
                       textWrap: 'balance',
                       ...(project.hookStyle === 'minimal'
                         ? {
-                            WebkitTextStroke: '2.5px rgba(0,0,0,0.88)',
+                            WebkitTextStroke: `${Math.max(1.8, wysiwygHookFontPx * 0.14).toFixed(1)}px rgba(0,0,0,0.88)`,
                             paintOrder: 'stroke fill',
                             textShadow: '0 2px 8px rgba(0,0,0,0.95)',
                           }
@@ -1393,7 +1542,7 @@ export function PreviewStage({
                       fontFamily: subFontMeta.cssFamily,
                       fontWeight: Math.min(800, subFontMeta.weight),
                       letterSpacing: subFontMeta.letterSpacing,
-                      fontSize: `${Math.round(13.5 * subScale)}px`,
+                      fontSize: `${(wysiwygSubFontPx * 0.84).toFixed(1)}px`,
                       textTransform: subUpper ? 'uppercase' : 'none',
                       textWrap: 'balance',
                     }}
@@ -1407,7 +1556,7 @@ export function PreviewStage({
                       fontFamily: subFontMeta.cssFamily,
                       fontWeight: Math.min(700, subFontMeta.weight),
                       letterSpacing: subFontMeta.letterSpacing,
-                      fontSize: `${Math.round(13.5 * subScale)}px`,
+                      fontSize: `${(wysiwygSubFontPx * 0.82).toFixed(1)}px`,
                       textTransform: subUpper ? 'uppercase' : 'none',
                       textShadow: '0 2px 7px rgba(0,0,0,0.95)',
                       textWrap: 'balance',
@@ -1422,11 +1571,9 @@ export function PreviewStage({
                       fontFamily: subFontMeta.cssFamily,
                       fontWeight: subFontMeta.weight,
                       letterSpacing: subFontMeta.letterSpacing,
-                      fontSize: `${Math.round(
-                        (project.subtitleFont === 'bebas' ? 21 : 16) * subScale
-                      )}px`,
+                      fontSize: `${wysiwygSubFontPx.toFixed(1)}px`,
                       textTransform: subUpper ? 'uppercase' : 'none',
-                      WebkitTextStroke: '3px rgba(0,0,0,0.94)',
+                      WebkitTextStroke: `${Math.max(2, wysiwygSubFontPx * 0.16).toFixed(1)}px rgba(0,0,0,0.94)`,
                       paintOrder: 'stroke fill',
                       textShadow: '0 2px 6px rgba(0,0,0,0.95)',
                       textWrap: 'balance',
@@ -1539,6 +1686,11 @@ export function PreviewStage({
         onMoveClip={onMoveClip}
         onRemoveClip={onRemoveClip}
         onUpdateProject={onUpdateProject}
+        bgmPeaks={bgmPeaks}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        onUndo={onUndo}
+        onRedo={onRedo}
       />
     </main>
   );

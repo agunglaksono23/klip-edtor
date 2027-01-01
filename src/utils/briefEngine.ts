@@ -3,6 +3,7 @@ import type {
   AssetCategory,
   CampaignBrief,
   ComplianceCheck,
+  CueSheetItem,
   HookStyle,
   MediaAsset,
   OverlayFontId,
@@ -31,7 +32,7 @@ export const ASSET_CATEGORY_LABELS: Record<AssetCategory, string> = {
 export function inferAssetCategory(fileName: string, kind: 'video' | 'audio'): AssetCategory {
   if (kind === 'audio') return 'music';
   const lower = fileName.toLowerCase();
-  if (lower.includes('bumper') || lower.includes('ending') || lower.includes('outro') || lower.includes('matcha') || lower.includes('tayang')) {
+  if (lower.includes('bumper') || lower.includes('ending') || lower.includes('outro') || lower.includes('endcard')) {
     return 'bumper';
   }
   if (lower.includes('reaksi') || lower.includes('reaction') || lower.includes('testi') || lower.includes('review') || lower.includes('ugc')) {
@@ -46,7 +47,7 @@ export function inferAssetCategory(fileName: string, kind: 'video' | 'audio'): A
   if (lower.includes('trailer') || lower.includes('teaser') || lower.includes('scene') || lower.includes('film') || lower.includes('demo') || lower.includes('game')) {
     return 'trailer';
   }
-  if (lower.includes('lagu') || lower.includes('song') || lower.includes('ost') || lower.includes('bgm') || lower.includes('mingse') || lower.includes('nuca')) {
+  if (lower.includes('lagu') || lower.includes('song') || lower.includes('ost') || lower.includes('bgm') || lower.includes('music')) {
     return 'music';
   }
   return 'trailer';
@@ -176,9 +177,208 @@ export function getActiveSubtitleAtTime(
 export function getActiveWordIndex(segment: SubtitleSegment, currentTime: number): number {
   const words = segment.text.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return -1;
+  if (words.length === 1) return 0;
   const dur = Math.max(0.05, segment.end - segment.start);
-  const ratio = Math.max(0, Math.min(0.999, (currentTime - segment.start) / dur));
-  return Math.floor(ratio * words.length);
+  const progress = Math.max(0, Math.min(0.9999, (currentTime - segment.start) / dur));
+  // Weight word duration by spoken length (min weight 2) + slight pause bonus on punctuation
+  const weights = words.map((w) => {
+    const cleanLen = w.replace(/[^a-zA-Z0-9]/g, '').length;
+    const pauseBonus = /[,.;!?]$/.test(w) ? 1.5 : 0;
+    return Math.max(2, cleanLen) + pauseBonus;
+  });
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || words.length;
+  let acc = 0;
+  for (let i = 0; i < words.length; i++) {
+    acc += weights[i] / totalWeight;
+    if (progress < acc) return i;
+  }
+  return words.length - 1;
+}
+
+export interface SourceSpanReplacement {
+  assetId: string;
+  oldStart: number;
+  oldEnd: number;
+  speed: number;
+  seqStart: number;
+  seqEnd: number;
+  keptIntervals: Array<{ start: number; end: number }>;
+}
+
+/**
+ * Remaps sequence-timeline subtitles after silence jump-cut trims clips so dialogue stays
+ * locked to the remaining speech segments and shifts left when dead air is removed.
+ */
+export function remapSubtitlesForSilenceCut(
+  subtitles: SubtitleSegment[],
+  replacements: SourceSpanReplacement[]
+): SubtitleSegment[] {
+  if (subtitles.length === 0 || replacements.length === 0) return subtitles;
+
+  // Build piecewise linear mapping from old sequence time -> new sequence time
+  interface TimePiece {
+    oldSeqStart: number;
+    oldSeqEnd: number;
+    newSeqStart: number;
+    newSeqEnd: number;
+    kept: boolean;
+  }
+
+  const pieces: TimePiece[] = [];
+  let newCursor = 0;
+
+  const sortedReps = [...replacements].sort((a, b) => a.seqStart - b.seqStart);
+  for (const rep of sortedReps) {
+    const speed = rep.speed > 0 ? rep.speed : 1;
+    const sortedKept = [...rep.keptIntervals]
+      .filter((iv) => iv.end > iv.start)
+      .sort((a, b) => a.start - b.start);
+
+    if (sortedKept.length === 0) {
+      const oldDur = Math.max(0, rep.seqEnd - rep.seqStart);
+      pieces.push({
+        oldSeqStart: rep.seqStart,
+        oldSeqEnd: rep.seqEnd,
+        newSeqStart: newCursor,
+        newSeqEnd: newCursor + oldDur,
+        kept: true,
+      });
+      newCursor += oldDur;
+      continue;
+    }
+
+    let srcCursor = rep.oldStart;
+    for (const iv of sortedKept) {
+      const clampedStart = Math.max(rep.oldStart, Math.min(rep.oldEnd, iv.start));
+      const clampedEnd = Math.max(clampedStart, Math.min(rep.oldEnd, iv.end));
+      if (clampedStart > srcCursor) {
+        const gapOldStart = rep.seqStart + (srcCursor - rep.oldStart) / speed;
+        const gapOldEnd = rep.seqStart + (clampedStart - rep.oldStart) / speed;
+        pieces.push({
+          oldSeqStart: gapOldStart,
+          oldSeqEnd: gapOldEnd,
+          newSeqStart: newCursor,
+          newSeqEnd: newCursor,
+          kept: false,
+        });
+      }
+      if (clampedEnd > clampedStart) {
+        const segOldStart = rep.seqStart + (clampedStart - rep.oldStart) / speed;
+        const segOldEnd = rep.seqStart + (clampedEnd - rep.oldStart) / speed;
+        const segDur = segOldEnd - segOldStart;
+        pieces.push({
+          oldSeqStart: segOldStart,
+          oldSeqEnd: segOldEnd,
+          newSeqStart: newCursor,
+          newSeqEnd: newCursor + segDur,
+          kept: true,
+        });
+        newCursor += segDur;
+      }
+      srcCursor = clampedEnd;
+    }
+
+    if (rep.oldEnd > srcCursor) {
+      const tailOldStart = rep.seqStart + (srcCursor - rep.oldStart) / speed;
+      pieces.push({
+        oldSeqStart: tailOldStart,
+        oldSeqEnd: rep.seqEnd,
+        newSeqStart: newCursor,
+        newSeqEnd: newCursor,
+        kept: false,
+      });
+    }
+  }
+
+  const mapTime = (oldT: number, preferSide: 'start' | 'end'): number => {
+    if (pieces.length === 0) return oldT;
+    if (oldT <= pieces[0].oldSeqStart) return pieces[0].newSeqStart;
+    for (const p of pieces) {
+      if (oldT >= p.oldSeqStart && oldT <= p.oldSeqEnd) {
+        if (!p.kept) {
+          return p.newSeqStart;
+        }
+        const span = Math.max(0.0001, p.oldSeqEnd - p.oldSeqStart);
+        const ratio = (oldT - p.oldSeqStart) / span;
+        return p.newSeqStart + ratio * (p.newSeqEnd - p.newSeqStart);
+      }
+    }
+    const last = pieces[pieces.length - 1];
+    return preferSide === 'start' ? last.newSeqEnd + (oldT - last.oldSeqEnd) : last.newSeqEnd + (oldT - last.oldSeqEnd);
+  };
+
+  const remapped: SubtitleSegment[] = [];
+  for (const seg of subtitles) {
+    // Check whether this subtitle overlaps at least 15% with kept speech (avoid dropping edge lines)
+    let keptOverlap = 0;
+    for (const p of pieces) {
+      if (!p.kept) continue;
+      const oStart = Math.max(seg.start, p.oldSeqStart);
+      const oEnd = Math.min(seg.end, p.oldSeqEnd);
+      if (oEnd > oStart) keptOverlap += oEnd - oStart;
+    }
+    const segDur = Math.max(0.05, seg.end - seg.start);
+    const insideReplaced = sortedReps.some(
+      (r) => seg.end > r.seqStart && seg.start < r.seqEnd
+    );
+    if (insideReplaced && keptOverlap < Math.min(0.12, segDur * 0.15)) {
+      continue;
+    }
+    const ns = Math.max(0, Number(mapTime(seg.start, 'start').toFixed(2)));
+    const ne = Math.max(ns + 0.25, Number(mapTime(seg.end, 'end').toFixed(2)));
+    remapped.push({ ...seg, start: ns, end: ne });
+  }
+
+  return remapped.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * Resolves the real seek timestamp on the active timeline for each Cue Sheet item,
+ * even after silence jump-cut splits or manual reordering changed clip boundaries.
+ */
+export function resolveCueSheetSeekTimes(
+  cueSheet: CueSheetItem[],
+  clips: TimelineClip[]
+): number[] {
+  const slots = buildSequenceSlots(clips);
+  let fallbackCursor = 0;
+
+  return cueSheet.map((cue) => {
+    const dur = Math.max(0.1, cue.endTime - cue.startTime);
+    const midpoint = cue.startTime + dur * 0.5;
+    // Prefer a slot of the same asset whose source span overlaps the cue
+    const exactMatch = slots.find(
+      (s) =>
+        s.clip.assetId === cue.assetId &&
+        s.clip.startTime <= cue.endTime &&
+        s.clip.endTime >= cue.startTime &&
+        s.clip.startTime <= midpoint &&
+        s.clip.endTime >= midpoint
+    );
+    if (exactMatch) {
+      fallbackCursor = exactMatch.seqEnd;
+      const offsetSrc = Math.max(0, cue.startTime - exactMatch.clip.startTime);
+      return Number(
+        Math.min(
+          exactMatch.seqEnd,
+          exactMatch.seqStart + offsetSrc / (exactMatch.clip.speed || 1)
+        ).toFixed(2)
+      );
+    }
+    const anyAssetOverlap = slots.find(
+      (s) =>
+        s.clip.assetId === cue.assetId &&
+        s.clip.endTime > cue.startTime &&
+        s.clip.startTime < cue.endTime
+    );
+    if (anyAssetOverlap) {
+      fallbackCursor = anyAssetOverlap.seqEnd;
+      return Number(anyAssetOverlap.seqStart.toFixed(2));
+    }
+    const result = Number(fallbackCursor.toFixed(2));
+    fallbackCursor += dur;
+    return result;
+  });
 }
 
 export function generateSrtContent(segments: SubtitleSegment[], totalDuration: number): string {

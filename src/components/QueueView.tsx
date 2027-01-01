@@ -8,7 +8,7 @@ import {
   FolderOpen,
   Trash2,
 } from 'lucide-react';
-import type { CampaignBrief, SequenceProject } from '../types/clip';
+import type { CampaignBrief, MediaAsset, SequenceProject } from '../types/clip';
 import {
   composeFullCaption,
   generateSrtContent,
@@ -19,6 +19,8 @@ import {
 interface QueueViewProps {
   queue: SequenceProject[];
   brief: CampaignBrief;
+  allBriefs?: CampaignBrief[];
+  assets?: MediaAsset[];
   onOpenInStudio: (project: SequenceProject) => void;
   onRemoveFromQueue: (projectId: string) => void;
   onGoToStudio: () => void;
@@ -27,11 +29,15 @@ interface QueueViewProps {
 export function QueueView({
   queue,
   brief,
+  allBriefs,
+  assets,
   onOpenInStudio,
   onRemoveFromQueue,
   onGoToStudio,
 }: QueueViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const loadedAssetIds = new Set((assets ?? []).map((a) => a.id));
+  const hasAssetCheck = Array.isArray(assets);
 
   const handleDownloadSrt = (proj: SequenceProject) => {
     const srt = generateSrtContent(proj.subtitles, getSequenceDuration(proj.clips));
@@ -64,8 +70,7 @@ export function QueueView({
             Antrean Proyek
           </h1>
           <p className="text-sm text-[#9CA3B0]">
-            Daftar draf sequence & variasi A/B yang tersimpan lokal terhadap brief aktif:{' '}
-            <span className="font-medium text-[#F4F5F7]">{brief.title}</span>.
+            Daftar draf sequence & variasi A/B yang tersimpan lokal. Setiap draf divalidasi sesuai brief asalnya.
           </p>
         </div>
         <button
@@ -97,8 +102,13 @@ export function QueueView({
             </thead>
             <tbody className="divide-y divide-[#232730]">
               {queue.map((proj) => {
-                const check = validateProjectAgainstBrief(proj, brief);
+                const projBrief =
+                  allBriefs?.find((b) => b.id === proj.briefId) ?? brief;
+                const check = validateProjectAgainstBrief(proj, projBrief);
                 const dur = getSequenceDuration(proj.clips);
+                const missingMediaCount = hasAssetCheck
+                  ? proj.clips.filter((c) => !loadedAssetIds.has(c.assetId)).length
+                  : 0;
                 return (
                   <tr key={proj.id} className="hover:bg-[#181B21]/70">
                     <td className="px-4 py-3.5">
@@ -106,6 +116,15 @@ export function QueueView({
                       <p className="mt-0.5 max-w-xs truncate text-xs text-[#9CA3B0]">
                         {proj.hookText || 'Tanpa hook'}
                       </p>
+                      <p className="mt-0.5 text-[10.5px] text-[#6E7685]">
+                        Brief: {projBrief.title}
+                      </p>
+                      {missingMediaCount > 0 && (
+                        <p className="mt-1 inline-flex items-center gap-1 text-[10.5px] text-[#F59E0B]">
+                          <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          {missingMediaCount} file video belum dimuat ulang di sesi ini
+                        </p>
+                      )}
                     </td>
                     <td className="px-4 py-3.5 font-mono text-xs text-[#9CA3B0] tabular-nums">
                       {proj.clips.length} klip · {dur.toFixed(1)} dtk · {proj.aspectRatio}

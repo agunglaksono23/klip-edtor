@@ -246,16 +246,18 @@ export interface StoryboardCapture {
 }
 
 function fmtShortStamp(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const m = Math.floor(safe / 60);
+  const s = safe - m * 60;
+  const whole = Math.floor(s);
+  const tenths = Math.floor((s - whole) * 10);
+  return `${String(m).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${tenths}`;
 }
 
 /**
- * Captures 6–8 evenly spaced frames across a video and stitches them into ONE
- * lightweight timestamped contact sheet JPEG so Gemini Vision sees the ENTIRE
- * video timeline (opening, peaks, reactions, ending) in a single image block!
+ * Captures 4–12 evenly spaced frames across a video and stitches them into ONE
+ * crisp timestamped contact sheet JPEG so Gemini Vision sees the ENTIRE
+ * video timeline (opening, peaks, reactions, ending) with sub-second accuracy.
  */
 export function captureTimestampedStoryboard(
   url: string,
@@ -265,23 +267,25 @@ export function captureTimestampedStoryboard(
   return new Promise((resolve) => {
     const safeDur = Number.isFinite(durationHint) && durationHint > 0.6 ? durationHint : 4;
     const count = maxFrames
-      ? Math.max(2, Math.min(8, maxFrames))
-      : safeDur >= 40
-        ? 8
-        : safeDur >= 15
-          ? 6
-          : 4;
-    const cols = count >= 8 ? 4 : count >= 6 ? 3 : 2;
+      ? Math.max(2, Math.min(12, maxFrames))
+      : safeDur >= 65
+        ? 12
+        : safeDur >= 35
+          ? 9
+          : safeDur >= 15
+            ? 6
+            : 4;
+    const cols = count >= 10 ? 4 : count >= 6 ? 3 : 2;
     const rows = Math.ceil(count / cols);
 
     const targets: number[] = [];
     for (let i = 0; i < count; i++) {
-      const ratio = count === 1 ? 0.5 : 0.06 + (0.88 * i) / (count - 1);
+      const ratio = count === 1 ? 0.5 : 0.04 + (0.92 * i) / (count - 1);
       targets.push(Number(Math.max(0.08, Math.min(safeDur - 0.12, safeDur * ratio)).toFixed(1)));
     }
 
-    const tileW = cols === 4 ? 220 : cols === 3 ? 256 : 300;
-    const tileH = 148;
+    const tileW = cols === 4 ? 280 : cols === 3 ? 304 : 340;
+    const tileH = 188;
     const sheet = document.createElement('canvas');
     sheet.width = cols * tileW;
     sheet.height = rows * tileH;
@@ -317,7 +321,7 @@ export function captureTimestampedStoryboard(
         return;
       }
       try {
-        const dataUrl = sheet.toDataURL('image/jpeg', 0.72);
+        const dataUrl = sheet.toDataURL('image/jpeg', 0.76);
         const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
         resolve(
           base64.length > 200
@@ -329,7 +333,7 @@ export function captureTimestampedStoryboard(
       }
     };
 
-    const timer = setTimeout(finish, 9500);
+    const timer = setTimeout(finish, 12000);
     video.onerror = finish;
 
     const drawTile = () => {
@@ -360,7 +364,7 @@ export function captureTimestampedStoryboard(
           sctx.fillRect(x, y, tileW, tileH);
           sctx.drawImage(video, dx, dy, dw, dh);
 
-          // Crisp border + timestamp pill badge so Gemini reads exact second of every scene!
+          // Crisp border + timestamp pill badge with tenths so Gemini reads exact timing
           sctx.strokeStyle = 'rgba(255,255,255,0.18)';
           sctx.lineWidth = 1;
           sctx.strokeRect(x + 0.5, y + 0.5, tileW - 1, tileH - 1);
@@ -368,7 +372,7 @@ export function captureTimestampedStoryboard(
           const stamp = fmtShortStamp(targets[idx]);
           sctx.font = 'bold 14px monospace';
           const tw = sctx.measureText(stamp).width;
-          sctx.fillStyle = 'rgba(0,0,0,0.82)';
+          sctx.fillStyle = 'rgba(0,0,0,0.84)';
           sctx.fillRect(x + 6, y + 6, tw + 12, 22);
           sctx.fillStyle = '#FFD93D';
           sctx.textAlign = 'left';
@@ -400,6 +404,52 @@ export function captureTimestampedStoryboard(
       }
     };
   });
+}
+
+/**
+ * Computes real normalized peak amplitudes (0.08..1) from an audio/video File
+ * for rendering an authentic timeline waveform instead of static CSS stripes.
+ */
+export async function computeAudioWaveformPeaks(
+  file: File,
+  barCount = 96
+): Promise<number[]> {
+  const safeBars = Math.max(16, Math.min(200, Math.round(barCount)));
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return [];
+
+  const ctx = new AudioCtx();
+  try {
+    const raw = await file.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(raw);
+    const ch = decoded.getChannelData(0);
+    if (!ch || ch.length === 0) return [];
+    const blockSize = Math.max(1, Math.floor(ch.length / safeBars));
+    const peaks: number[] = new Array(safeBars);
+    let maxPeak = 0.01;
+    for (let i = 0; i < safeBars; i++) {
+      const start = i * blockSize;
+      const end = Math.min(ch.length, start + blockSize);
+      const step = Math.max(1, Math.floor((end - start) / 64));
+      let sum = 0;
+      let count = 0;
+      for (let j = start; j < end; j += step) {
+        const v = Math.abs(ch[j]);
+        if (v > sum) sum = v;
+        count++;
+      }
+      const val = count > 0 ? sum : 0;
+      peaks[i] = val;
+      if (val > maxPeak) maxPeak = val;
+    }
+    return peaks.map((p) => Number(Math.max(0.08, Math.min(1, p / maxPeak)).toFixed(2)));
+  } catch {
+    return [];
+  } finally {
+    await ctx.close().catch(() => {});
+  }
 }
 
 export function isPlayheadInsideClip(

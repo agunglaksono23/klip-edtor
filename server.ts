@@ -481,6 +481,7 @@ app.post('/api/scan-assets', async (req: Request, res: Response) => {
   try {
     const body = (req.body ?? {}) as {
       brief?: Record<string, unknown>;
+      transcriptHint?: string;
       assets?: Array<{
         id: string;
         name: string;
@@ -494,6 +495,8 @@ app.post('/api/scan-assets', async (req: Request, res: Response) => {
     };
 
     const brief = body?.brief ?? {};
+    const transcriptHint =
+      typeof body?.transcriptHint === 'string' ? body.transcriptHint.trim().slice(0, 5000) : '';
     const assets = Array.isArray(body?.assets) ? body.assets.slice(0, 12) : [];
     if (assets.length === 0) {
       res.status(400).json({ error: 'Upload minimal 1 video untuk dianalisa AI.' });
@@ -528,7 +531,7 @@ app.post('/api/scan-assets', async (req: Request, res: Response) => {
     > = [];
 
     const briefHeader = `TUGAS: Kamu adalah Creative Director & Senior Video Editor pendek viral Indonesia (level Opus Clip / CapCut Pro / Trailer Editor Bioskop).
-Kamu diberi STORYBOARD CONTACT SHEET berisi potongan frame BER-TIMESTAMP KUNING (mis. 00:05, 00:14, 00:23) dari SELURUH durasi setiap video yang diupload.
+Kamu diberi STORYBOARD CONTACT SHEET berisi potongan frame BER-TIMESTAMP KUNING (mis. 00:05.2, 00:14.8, 00:23.4) dari SELURUH durasi setiap video yang diupload.
 JANGAN PERNAH menaruh semua video mentah utuh end-to-end! POTONG dan PILIH HANYA momen terbaik, terpanas, paling emosional, atau paling memancing penasaran!
 
 BRIEF CAMPAIGN:
@@ -542,6 +545,7 @@ Cast/Tokoh: ${castText || '-'}
 CTA wajib: ${String(brief.requiredCta || '-')}
 Hashtag wajib: ${Array.isArray(brief.requiredHashtags) ? brief.requiredHashtags.join(' ') : '-'}
 Kata terlarang: ${Array.isArray(brief.bannedWords) ? brief.bannedWords.join(', ') : '-'}
+${transcriptHint ? `\nTRANSKRIP / CATATAN DIALOG (gunakan agar potongan jatuh di batas kalimat utuh!):\n${transcriptHint}` : ''}
 
 PANDUAN KLASIFIKASI ASSET:
 - "bumper": logo akhir, judul film + tanggal tayang, sponsor end card (selalu taruh paling akhir, orderRank 99).

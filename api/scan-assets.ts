@@ -68,7 +68,13 @@ export async function POST(request: Request): Promise<Response> {
     const body = (await request.json().catch(() => ({}))) as {
       brief?: Record<string, unknown>;
       assets?: ScanInputAsset[];
+      transcriptHint?: string;
     };
+
+    const transcriptHint =
+      typeof body?.transcriptHint === 'string'
+        ? body.transcriptHint.trim().slice(0, 1800)
+        : '';
 
     const brief = body?.brief ?? {};
     const assets = Array.isArray(body?.assets) ? body.assets.slice(0, 12) : [];
@@ -87,7 +93,7 @@ export async function POST(request: Request): Promise<Response> {
     > = [];
 
     const briefHeader = `TUGAS: Kamu adalah Creative Director & Senior Video Editor pendek viral Indonesia (level Opus Clip / CapCut Pro / Trailer Editor Bioskop).
-Kamu diberi STORYBOARD CONTACT SHEET berisi potongan frame BER-TIMESTAMP KUNING (mis. 00:05, 00:14, 00:23) dari SELURUH durasi setiap video yang diupload.
+Kamu diberi STORYBOARD CONTACT SHEET berisi potongan frame BER-TIMESTAMP KUNING (mis. 00:05.2, 00:14.8, 00:23.4) dari SELURUH durasi setiap video yang diupload.
 JANGAN PERNAH menaruh semua video mentah utuh end-to-end! POTONG dan PILIH HANYA momen terbaik, terpanas, paling emosional, atau paling memancing penasaran!
 
 BRIEF CAMPAIGN:
@@ -118,6 +124,7 @@ Cast/Tokoh: ${
 CTA wajib: ${String(brief.requiredCta || '-')}
 Hashtag wajib: ${Array.isArray(brief.requiredHashtags) ? brief.requiredHashtags.join(' ') : '-'}
 Kata terlarang: ${Array.isArray(brief.bannedWords) ? brief.bannedWords.join(', ') : '-'}
+${transcriptHint ? `\nTRANSKRIP / CATATAN DIALOG (gunakan agar potongan jatuh di batas kalimat utuh!):\n${transcriptHint}` : ''}
 
 PANDUAN KLASIFIKASI ASSET:
 - "bumper": logo akhir, judul film + tanggal tayang, sponsor end card (selalu taruh paling akhir, orderRank 99).

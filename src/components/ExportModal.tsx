@@ -33,7 +33,7 @@ export function ExportModal({
   onClose,
 }: ExportModalProps) {
   const [resolution, setResolution] = useState<720 | 1080>(720);
-  const [format, setFormat] = useState<ExportFormatPreference>('webm');
+  const [format, setFormat] = useState<ExportFormatPreference>('auto');
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
@@ -227,38 +227,55 @@ export function ExportModal({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-[#9CA3B0]">Format File</span>
-              {!mp4Supported && (
-                <span className="text-[#6E7685]">Browser ini pakai WebM stabil</span>
-              )}
+              <span className="text-[#6E7685]">
+                {mp4Supported
+                  ? 'MP4 H.264 didukung browser ini'
+                  : 'Browser ini pakai fallback WebM otomatis'}
+              </span>
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 disabled={exporting}
-                onClick={() => setFormat('webm')}
-                className={`rounded-lg border px-3 py-1.5 text-left text-xs transition-colors ${
-                  format === 'webm'
+                onClick={() => setFormat('auto')}
+                className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                  format === 'auto'
                     ? 'border-[#FF5A1F] bg-[#181B21] text-[#F4F5F7]'
                     : 'border-[#232730] bg-[#0B0C0E] text-[#9CA3B0] hover:text-[#F4F5F7]'
                 }`}
               >
-                <span className="font-mono font-semibold">WebM (Stabil)</span>
-                <span className="ml-1.5 text-[10px] text-[#6E7685]">VP9/VP8</span>
+                <span className="block font-mono font-semibold">Auto</span>
+                <span className="text-[10px] text-[#6E7685]">
+                  {mp4Supported ? 'Prioritas MP4' : 'WebM'}
+                </span>
               </button>
               <button
                 type="button"
                 disabled={exporting}
                 onClick={() => setFormat('mp4')}
-                className={`rounded-lg border px-3 py-1.5 text-left text-xs transition-colors ${
+                className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors ${
                   format === 'mp4'
                     ? 'border-[#FF5A1F] bg-[#181B21] text-[#F4F5F7]'
                     : 'border-[#232730] bg-[#0B0C0E] text-[#9CA3B0] hover:text-[#F4F5F7]'
                 }`}
               >
-                <span className="font-mono font-semibold">MP4 (Beta)</span>
-                <span className="ml-1.5 text-[10px] text-[#6E7685]">
+                <span className="block font-mono font-semibold">MP4</span>
+                <span className="text-[10px] text-[#6E7685]">
                   {mp4Supported ? 'H.264' : 'Auto WebM'}
                 </span>
+              </button>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => setFormat('webm')}
+                className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                  format === 'webm'
+                    ? 'border-[#FF5A1F] bg-[#181B21] text-[#F4F5F7]'
+                    : 'border-[#232730] bg-[#0B0C0E] text-[#9CA3B0] hover:text-[#F4F5F7]'
+                }`}
+              >
+                <span className="block font-mono font-semibold">WebM</span>
+                <span className="text-[10px] text-[#6E7685]">VP9/VP8</span>
               </button>
             </div>
           </div>
