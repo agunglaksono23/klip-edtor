@@ -552,3 +552,23 @@ test('runPreExportQualityChecks flags missing subtitles, unsafe Y position, and 
   assert.equal(qc.find((i) => i.id === 'qc-cta')?.status, 'warn');
   assert.equal(qc.find((i) => i.id === 'qc-bumper-fit')?.status, 'ok');
 });
+
+test('analyzeMaterialReadiness matches numbered/duration clip slots even when uploaded as trailer category', () => {
+  const msbBrief: CampaignBrief = {
+    ...masaIndahBrief,
+    requireReactionFootage: false,
+    materialSlots: [
+      { category: 'hook', label: 'Klip 1: Bossman memanggil Kerani (25 detik)', required: true },
+      { category: 'reaksi', label: 'Klip 2: Makan malam masakan Mami (43 detik)', required: true },
+      { category: 'bumper', label: 'Official Bumper', required: true },
+    ],
+  };
+  const readiness = analyzeMaterialReadiness(msbBrief, [
+    makeAsset('k1', '1. KLIP MSB.mp4', 'trailer', 25),
+    makeAsset('k2', '2. KLIP MSB.mp4', 'trailer', 43),
+    makeAsset('ob', 'OFFICIAL BUMPER 2.mp4', 'bumper', 8),
+  ]);
+  assert.equal(readiness.canAutoEdit, true);
+  assert.equal(readiness.missingRequired.length, 0);
+  assert.equal(readiness.readyRequiredCount, 3);
+});

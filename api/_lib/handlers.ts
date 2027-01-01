@@ -603,147 +603,177 @@ PENTING LAINNYA:
   }
 
   const ai = getGeminiClient();
-  const interaction = await withTimeout(
-    ai.interactions.create({
-      model: PRO_MODEL,
-      system_instruction:
-        'Kamu senior editor video pendek viral Indonesia. Baca timestamp kuning pada storyboard contact sheet DAN dialog ber-timestamp (jika tersedia). Potong tepat pada batas kalimat & punchline komedi/emosi (jangan dump video mentah utuh dan jangan potong tengah kata!), tulis 3 hook tajam non-generik, dan tentukan paket edit bersih tanpa flash keras untuk konten komedi/promo. Kembalikan JSON ketat sesuai schema.',
-      input: inputBlocks,
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
+  const scanSystemInstruction =
+    'Kamu senior editor video pendek viral Indonesia. Baca timestamp kuning pada storyboard contact sheet DAN dialog ber-timestamp (jika tersedia). Potong tepat pada batas kalimat & punchline komedi/emosi (jangan dump video mentah utuh dan jangan potong tengah kata!), tulis 3 hook tajam non-generik, dan tentukan paket edit bersih tanpa flash keras untuk konten komedi/promo. Kembalikan JSON ketat sesuai schema.';
+  const scanResponseFormat = {
+    type: 'text' as const,
+    mime_type: 'application/json' as const,
+    schema: {
+      type: 'object',
+      properties: {
+        selectedConcept: { type: 'string' },
+        overallSummary: { type: 'string' },
+        suggestedHook: { type: 'string' },
+        hookOptions: { type: 'array', items: { type: 'string' } },
+        suggestedCaption: { type: 'string' },
+        cueSheet: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              assetId: { type: 'string' },
+              startTime: { type: 'number' },
+              endTime: { type: 'number' },
+              role: {
+                type: 'string',
+                enum: ['hook', 'setup', 'reaction', 'climax', 'cta', 'bumper'],
+              },
+              label: { type: 'string' },
+              reason: { type: 'string' },
+              energy: { type: 'integer' },
+              zoom: { type: 'number' },
+            },
+            required: ['assetId', 'startTime', 'endTime', 'role', 'label', 'reason', 'energy'],
+          },
+        },
+        editDirection: {
           type: 'object',
           properties: {
-            selectedConcept: { type: 'string' },
-            overallSummary: { type: 'string' },
-            suggestedHook: { type: 'string' },
-            hookOptions: { type: 'array', items: { type: 'string' } },
-            suggestedCaption: { type: 'string' },
-            cueSheet: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  assetId: { type: 'string' },
-                  startTime: { type: 'number' },
-                  endTime: { type: 'number' },
-                  role: {
-                    type: 'string',
-                    enum: ['hook', 'setup', 'reaction', 'climax', 'cta', 'bumper'],
-                  },
-                  label: { type: 'string' },
-                  reason: { type: 'string' },
-                  energy: { type: 'integer' },
-                  zoom: { type: 'number' },
-                },
-                required: ['assetId', 'startTime', 'endTime', 'role', 'label', 'reason', 'energy'],
-              },
+            viralStylePreset: {
+              type: 'string',
+              enum: ['hormozi', 'cinema-film', 'gaming-hype', 'ugc-affiliate', 'clean-editorial', 'drama-noir'],
             },
-            editDirection: {
-              type: 'object',
-              properties: {
-                viralStylePreset: {
-                  type: 'string',
-                  enum: ['hormozi', 'cinema-film', 'gaming-hype', 'ugc-affiliate', 'clean-editorial', 'drama-noir'],
-                },
-                colorGrade: {
-                  type: 'string',
-                  enum: ['none', 'cinema', 'punch', 'warm-ugc', 'noir-drama', 'cyber-gaming'],
-                },
-                transitionStyle: {
-                  type: 'string',
-                  enum: ['none', 'flash-white', 'flash-black', 'whip-zoom', 'crossfade', 'glitch-rgb'],
-                },
-                sfxPack: {
-                  type: 'string',
-                  enum: ['none', 'subtle', 'hype', 'cinema', 'gaming'],
-                },
-                sfxVolume: { type: 'number' },
-                bgmDucking: { type: 'boolean' },
-                showProgressBar: { type: 'boolean' },
-                progressBarColor: { type: 'string' },
-                vignetteIntensity: { type: 'number' },
-                letterboxBars: { type: 'boolean' },
-                cutShake: { type: 'boolean' },
-                hookStyle: {
-                  type: 'string',
-                  enum: ['glass', 'accent', 'minimal', 'impact-bar', 'pill-marker', 'cinema-stack'],
-                },
-                hookFont: {
-                  type: 'string',
-                  enum: ['jakarta', 'montserrat', 'poppins', 'anton', 'bebas'],
-                },
-                captionStyle: {
-                  type: 'string',
-                  enum: ['bold-pop', 'clean-editorial', 'box-highlight', 'karaoke-amber'],
-                },
-                subtitleFont: {
-                  type: 'string',
-                  enum: ['jakarta', 'montserrat', 'poppins', 'anton', 'bebas'],
-                },
-                subtitleUppercase: { type: 'boolean' },
-                punchZoom: { type: 'number' },
-                hookDurationSec: { type: 'number' },
-                directorNote: { type: 'string' },
-              },
-              required: [
-                'viralStylePreset',
-                'colorGrade',
-                'transitionStyle',
-                'sfxPack',
-                'hookStyle',
-                'hookFont',
-                'captionStyle',
-                'subtitleFont',
-                'directorNote',
-              ],
+            colorGrade: {
+              type: 'string',
+              enum: ['none', 'cinema', 'punch', 'warm-ugc', 'noir-drama', 'cyber-gaming'],
             },
-            assets: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  id: { type: 'string' },
-                  category: {
-                    type: 'string',
-                    enum: ['hook', 'reaksi', 'trailer', 'bloopers', 'bumper', 'other'],
-                  },
-                  hasBakedSubtitles: { type: 'boolean' },
-                  visualSummary: { type: 'string' },
-                  orderRank: { type: 'integer' },
-                  matchesBrief: { type: 'boolean' },
-                  briefNote: { type: 'string' },
-                },
-                required: [
-                  'id',
-                  'category',
-                  'hasBakedSubtitles',
-                  'visualSummary',
-                  'orderRank',
-                  'matchesBrief',
-                ],
-              },
+            transitionStyle: {
+              type: 'string',
+              enum: ['none', 'flash-white', 'flash-black', 'whip-zoom', 'crossfade', 'glitch-rgb'],
             },
+            sfxPack: {
+              type: 'string',
+              enum: ['none', 'subtle', 'hype', 'cinema', 'gaming'],
+            },
+            sfxVolume: { type: 'number' },
+            bgmDucking: { type: 'boolean' },
+            showProgressBar: { type: 'boolean' },
+            progressBarColor: { type: 'string' },
+            vignetteIntensity: { type: 'number' },
+            letterboxBars: { type: 'boolean' },
+            cutShake: { type: 'boolean' },
+            hookStyle: {
+              type: 'string',
+              enum: ['glass', 'accent', 'minimal', 'impact-bar', 'pill-marker', 'cinema-stack'],
+            },
+            hookFont: {
+              type: 'string',
+              enum: ['jakarta', 'montserrat', 'poppins', 'anton', 'bebas'],
+            },
+            captionStyle: {
+              type: 'string',
+              enum: ['bold-pop', 'clean-editorial', 'box-highlight', 'karaoke-amber'],
+            },
+            subtitleFont: {
+              type: 'string',
+              enum: ['jakarta', 'montserrat', 'poppins', 'anton', 'bebas'],
+            },
+            subtitleUppercase: { type: 'boolean' },
+            punchZoom: { type: 'number' },
+            hookDurationSec: { type: 'number' },
+            directorNote: { type: 'string' },
           },
           required: [
-            'overallSummary',
-            'suggestedHook',
-            'hookOptions',
-            'suggestedCaption',
-            'cueSheet',
-            'editDirection',
-            'assets',
+            'viralStylePreset',
+            'colorGrade',
+            'transitionStyle',
+            'sfxPack',
+            'hookStyle',
+            'hookFont',
+            'captionStyle',
+            'subtitleFont',
+            'directorNote',
           ],
         },
+        assets: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              category: {
+                type: 'string',
+                enum: ['hook', 'reaksi', 'trailer', 'bloopers', 'bumper', 'other'],
+              },
+              hasBakedSubtitles: { type: 'boolean' },
+              visualSummary: { type: 'string' },
+              orderRank: { type: 'integer' },
+              matchesBrief: { type: 'boolean' },
+              briefNote: { type: 'string' },
+            },
+            required: [
+              'id',
+              'category',
+              'hasBakedSubtitles',
+              'visualSummary',
+              'orderRank',
+              'matchesBrief',
+            ],
+          },
+        },
       },
-    }),
-    48_000
-  );
+      required: [
+        'overallSummary',
+        'suggestedHook',
+        'hookOptions',
+        'suggestedCaption',
+        'cueSheet',
+        'editDirection',
+        'assets',
+      ],
+    },
+  };
 
-  const rawText = interaction.output_text ?? '';
+  let rawText = '';
+  let modelUsed = PRO_MODEL;
+  try {
+    const proInteraction = await withTimeout(
+      ai.interactions.create({
+        model: PRO_MODEL,
+        system_instruction: scanSystemInstruction,
+        input: inputBlocks,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: scanResponseFormat,
+      }),
+      24_000
+    );
+    rawText = proInteraction.output_text ?? '';
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('API_KEY') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+      throw err;
+    }
+    // Retry immediately on FAST_MODEL when PRO_MODEL times out or hiccups inside Vercel 60s cap
+    rawText = '';
+  }
+
+  if (!rawText.trim()) {
+    modelUsed = FAST_MODEL;
+    const fastInteraction = await withTimeout(
+      ai.interactions.create({
+        model: FAST_MODEL,
+        system_instruction: scanSystemInstruction,
+        input: inputBlocks,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: scanResponseFormat,
+      }),
+      22_000
+    );
+    rawText = fastInteraction.output_text ?? '';
+  }
+
   if (!rawText.trim()) {
     return { status: 502, body: { error: 'Respons Gemini Vision kosong.' } };
   }
@@ -754,7 +784,7 @@ PENTING LAINNYA:
     status: 200,
     body: {
       ...sanitized,
-      modelUsed: PRO_MODEL,
+      modelUsed,
       latencyMs: Date.now() - t0,
     },
   };

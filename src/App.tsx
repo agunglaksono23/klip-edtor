@@ -852,11 +852,11 @@ export default function App() {
         frames?: string[];
       }> = [];
 
-      // Adaptive frame count & JPEG quality so even 12 videos fit comfortably under Vercel's 4.5 MB cap
+      // Compact storyboard density so Vision Director stays super fast inside Vercel 60s limit
       const videoCount = videos.length;
-      const adaptiveFrames = videoCount >= 9 ? 4 : videoCount >= 5 ? 6 : 8;
-      const adaptiveQuality = videoCount >= 9 ? 0.5 : videoCount >= 5 ? 0.6 : 0.72;
-      const MAX_STORYBOARD_BYTES = 3_400_000;
+      const adaptiveFrames = videoCount >= 6 ? 4 : videoCount >= 4 ? 5 : 6;
+      const adaptiveQuality = videoCount >= 6 ? 0.5 : 0.58;
+      const MAX_STORYBOARD_BYTES = 2_100_000;
       let totalB64Bytes = 0;
 
       for (const v of videos) {

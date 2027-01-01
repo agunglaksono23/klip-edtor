@@ -992,9 +992,31 @@ export function analyzeMaterialReadiness(
   }
 
   const slots: MaterialSlotStatus[] = effectiveSlots.map((slot) => {
+    const durMatch = slot.label.match(/(\d{1,3})\s*(?:detik|dtk|s)\b/i);
+    const expectedDur = durMatch ? Number(durMatch[1]) : null;
+    const isNumberedClipSlot = /\bklip\s*(\d+)\b/i.exec(slot.label);
+    const clipNum = isNumberedClipSlot ? isNumberedClipSlot[1] : null;
+    const isSpecificClipSlot =
+      slot.category !== 'bumper' &&
+      slot.category !== 'music' &&
+      (expectedDur !== null || clipNum !== null);
+
     const matchedAssets = assets.filter((a) => {
       if (slot.category === 'music') return a.kind === 'audio' || a.category === 'music';
-      return a.kind === 'video' && a.category === slot.category;
+      if (a.kind !== 'video') return false;
+
+      if (isSpecificClipSlot) {
+        if (a.category === 'bumper') return false;
+        const durOk =
+          expectedDur !== null && Math.abs(a.duration - expectedDur) <= 3.0;
+        const nameMatch =
+          clipNum !== null &&
+          new RegExp(`(?:^|[^0-9])${clipNum}(?:[^0-9]|$)`).test(a.name) &&
+          /klip|clip/i.test(a.name);
+        return durOk || nameMatch;
+      }
+
+      return a.category === slot.category;
     });
     return {
       ...slot,
