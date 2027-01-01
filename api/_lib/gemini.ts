@@ -259,6 +259,30 @@ export function normalizeBriefPayload(parsed: Record<string, unknown>): Record<s
         .slice(0, 15)
     : [];
 
+  const requiredPromoMessage = String(parsed.requiredPromoMessage ?? '').trim().slice(0, 400);
+  const requiredHookKeywords = extractStringList(parsed.requiredHookKeywords, 10);
+  const prohibitedRules = extractStringList(parsed.prohibitedRules, 15).map((r) => r.slice(0, 220));
+  const editingStandards = extractStringList(parsed.editingStandards, 12).map((s) => s.slice(0, 220));
+  const endingOrder = String(parsed.endingOrder ?? '').trim().slice(0, 200);
+  const editorialConcepts = Array.isArray(parsed.editorialConcepts)
+    ? parsed.editorialConcepts
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const obj = item as Record<string, unknown>;
+          const title = String(obj.title ?? '').trim();
+          const headline = scrubServerText(String(obj.headline ?? '').trim(), bannedWords);
+          if (!title && !headline) return null;
+          return {
+            title: title || 'Konsep',
+            theme: String(obj.theme ?? '').trim().slice(0, 140),
+            headline: headline.slice(0, 160),
+            flow: String(obj.flow ?? '').trim().slice(0, 320),
+          };
+        })
+        .filter((x): x is { title: string; theme: string; headline: string; flow: string } => Boolean(x))
+        .slice(0, 5)
+    : [];
+
   return {
     ...parsed,
     title: String(parsed.title ?? '').trim() || 'Campaign Baru',
@@ -272,7 +296,55 @@ export function normalizeBriefPayload(parsed: Record<string, unknown>): Record<s
     bannedWords,
     recommendedHooks: recommendedHooks.filter(Boolean),
     castList,
+    ...(requiredPromoMessage ? { requiredPromoMessage } : {}),
+    ...(requiredHookKeywords.length ? { requiredHookKeywords } : {}),
+    ...(editorialConcepts.length ? { editorialConcepts } : {}),
+    ...(prohibitedRules.length ? { prohibitedRules } : {}),
+    ...(editingStandards.length ? { editingStandards } : {}),
+    ...(endingOrder ? { endingOrder } : {}),
   };
+}
+
+export function formatMasterBriefDirectives(brief: Record<string, unknown>): string {
+  const lines: string[] = [];
+  const promo = String(brief.requiredPromoMessage ?? '').trim();
+  if (promo) lines.push(`Pesan Promosi Wajib: "${promo}"`);
+
+  const hookKeywords = extractStringList(brief.requiredHookKeywords, 10);
+  if (hookKeywords.length) {
+    lines.push(`Kata Kunci WAJIB di Hook/Headline awal: ${hookKeywords.join(' ATAU ')}`);
+  }
+
+  const endingOrder = String(brief.endingOrder ?? '').trim();
+  if (endingOrder) lines.push(`Urutan Ending Wajib: ${endingOrder}`);
+
+  if (Array.isArray(brief.editorialConcepts) && brief.editorialConcepts.length > 0) {
+    const concepts = brief.editorialConcepts
+      .slice(0, 5)
+      .map((c, idx) => {
+        if (!c || typeof c !== 'object') return '';
+        const o = c as Record<string, unknown>;
+        return `  ${idx + 1}) ${String(o.title ?? 'Konsep')} [Tema: ${String(o.theme ?? '-')}] — Headline: "${String(o.headline ?? '-')}" — Alur: ${String(o.flow ?? '-')}`;
+      })
+      .filter(Boolean);
+    if (concepts.length) {
+      lines.push(
+        `Konsep Kreatif Resmi (PILIH SATU yang paling cocok dengan materi, JANGAN digabung paksa!):\n${concepts.join('\n')}`
+      );
+    }
+  }
+
+  const prohibited = extractStringList(brief.prohibitedRules, 15);
+  if (prohibited.length) {
+    lines.push(`LARANGAN CAMPAIGN WAJIB DIPATUHI:\n${prohibited.map((r) => `  - ${r}`).join('\n')}`);
+  }
+
+  const standards = extractStringList(brief.editingStandards, 12);
+  if (standards.length) {
+    lines.push(`Standar Editing Brief:\n${standards.map((s) => `  - ${s}`).join('\n')}`);
+  }
+
+  return lines.join('\n');
 }
 
 export function normalizeSubtitleRows(
@@ -395,6 +467,10 @@ export function sanitizeScanResponse(
         }
       : parsed.editDirection;
 
+  const selectedConcept = parsed.selectedConcept
+    ? scrubServerText(String(parsed.selectedConcept).trim(), bannedWords).slice(0, 100)
+    : undefined;
+
   return {
     ...parsed,
     overallSummary,
@@ -404,6 +480,7 @@ export function sanitizeScanResponse(
     cueSheet,
     assets,
     editDirection,
+    ...(selectedConcept ? { selectedConcept } : {}),
   };
 }
 

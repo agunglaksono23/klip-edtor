@@ -564,6 +564,47 @@ export function validateProjectAgainstBrief(
     });
   }
 
+  // Show hook keyword check whenever brief mandates headline keywords (e.g. "Bossman" / "My Stupid Boss 3")
+  const reqHookKeywords = (brief.requiredHookKeywords ?? [])
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (reqHookKeywords.length > 0) {
+    const normHook = project.hookText.toLowerCase().replace(/\s+/g, '');
+    const matchedKw = reqHookKeywords.find((k) =>
+      normHook.includes(k.toLowerCase().replace(/\s+/g, ''))
+    );
+    checks.push({
+      id: 'hook-keyword',
+      label: 'Kata kunci wajib di Hook awal',
+      passed: Boolean(matchedKw),
+      detail: matchedKw
+        ? `Hook menyebut "${matchedKw}"`
+        : `Wajib sebut salah satu: ${reqHookKeywords.join(' / ')}`,
+      severity: 'wajib',
+    });
+  }
+
+  // Show promo message check whenever brief defines a mandatory promotional message separate from CTA
+  const promoTarget = (brief.requiredPromoMessage ?? '').trim().toLowerCase();
+  if (promoTarget) {
+    const promoHaystack = `${fullCaption} ${project.ctaBannerText.toLowerCase()} ${project.persistentLabel.toLowerCase()}`;
+    const promoTokens = promoTarget.split(/\s+/).filter((t) => t.length > 3);
+    const promoPassed =
+      promoHaystack.includes(promoTarget) ||
+      (promoTokens.length > 0 &&
+        promoTokens.filter((t) => promoHaystack.includes(t)).length >=
+          Math.max(2, Math.ceil(promoTokens.length * 0.6)));
+    checks.push({
+      id: 'promo-message',
+      label: 'Pesan promosi wajib',
+      passed: promoPassed,
+      detail: promoPassed
+        ? 'Pesan promosi brief sudah tercantum'
+        : `Cantumkan: "${brief.requiredPromoMessage}"`,
+      severity: 'wajib',
+    });
+  }
+
   // Show banned-word check whenever brief defines banned words
   if (brief.bannedWords.length > 0) {
     checks.push({

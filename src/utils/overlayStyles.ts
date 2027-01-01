@@ -437,6 +437,20 @@ function normalizeTagLocal(tag: string): string {
 export function enforceBriefCaption(caption: string, brief: CampaignBrief): string {
   let { clean } = scrubBannedWords(caption || '', brief.bannedWords || []);
 
+  const promo = (brief.requiredPromoMessage || '').trim();
+  if (promo) {
+    const promoLower = promo.toLowerCase();
+    const promoTokens = promoLower.split(/\s+/).filter((t) => t.length > 3);
+    const hasPromo =
+      clean.toLowerCase().includes(promoLower) ||
+      (promoTokens.length > 0 &&
+        promoTokens.filter((t) => clean.toLowerCase().includes(t)).length >=
+          Math.max(2, Math.ceil(promoTokens.length * 0.65)));
+    if (!hasPromo) {
+      clean = clean ? `${clean}\n\n${promo}` : promo;
+    }
+  }
+
   const cta = (brief.requiredCta || '').trim();
   if (cta) {
     const ctaLower = cta.toLowerCase();

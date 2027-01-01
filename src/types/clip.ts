@@ -239,6 +239,13 @@ export interface SequenceProject {
   createdAt: number;
 }
 
+export interface EditorialConcept {
+  title: string;
+  theme: string;
+  headline: string;
+  flow: string;
+}
+
 export interface CampaignBrief {
   id: string;
   title: string;
@@ -259,6 +266,13 @@ export interface CampaignBrief {
   bumperLabel: string;
   requiredHashtags: string[];
   requiredCta: string;
+  requiredPromoMessage?: string;
+  requiredHookKeywords?: string[];
+  editorialConcepts?: EditorialConcept[];
+  prohibitedRules?: string[];
+  editingStandards?: string[];
+  endingOrder?: string;
+  rawBriefParsedSignature?: string;
   optionalScreenLabel: string;
   bannedWords: string[];
   narratives: string[];

@@ -167,11 +167,25 @@ function loadSavedQueue(): SequenceProject[] {
   }
 }
 
+function computeRawBriefSig(rawBrief: string): string {
+  const t = rawBrief.trim();
+  if (!t) return '';
+  return `${t.length}:${t.slice(0, 240)}:${t.slice(-240)}`;
+}
+
 function computeBriefSignature(brief: CampaignBrief): string {
   const castSig = (brief.castList ?? [])
     .map((c) => `${c.name.trim()}:${c.role.trim()}`)
     .join(',');
-  return [brief.id, brief.mode, brief.title.trim(), brief.rawBrief.trim().slice(0, 600), castSig].join('|');
+  return [
+    brief.id,
+    brief.mode,
+    brief.title.trim(),
+    computeRawBriefSig(brief.rawBrief),
+    castSig,
+    (brief.requiredHookKeywords ?? []).join(','),
+    (brief.requiredHashtags ?? []).join(','),
+  ].join('|');
 }
 
 function clipsMatchSourceRanges(a: TimelineClip[], b: TimelineClip[]): boolean {
@@ -801,6 +815,7 @@ export default function App() {
       extraTrendContext?: string
     ): Promise<{
       updatedAssets: MediaAsset[];
+      selectedConcept?: string;
       overallSummary: string;
       suggestedHook: string;
       hookOptions: string[];
@@ -893,6 +908,12 @@ export default function App() {
               c.role ? `${c.name} (${c.role})` : c.name
             ),
             requiredCta: targetBrief.requiredCta,
+            requiredPromoMessage: targetBrief.requiredPromoMessage,
+            requiredHookKeywords: targetBrief.requiredHookKeywords,
+            editorialConcepts: targetBrief.editorialConcepts,
+            prohibitedRules: targetBrief.prohibitedRules,
+            editingStandards: targetBrief.editingStandards,
+            endingOrder: targetBrief.endingOrder,
             requiredHashtags: targetBrief.requiredHashtags,
             bannedWords: targetBrief.bannedWords,
           },
@@ -905,6 +926,7 @@ export default function App() {
       });
 
       const parsed = await readJsonSafe<{
+        selectedConcept?: string;
         overallSummary?: string;
         suggestedHook?: string;
         hookOptions?: unknown[];
@@ -981,6 +1003,9 @@ export default function App() {
 
       return {
         updatedAssets,
+        selectedConcept: parsed.data.selectedConcept
+          ? String(parsed.data.selectedConcept).trim()
+          : undefined,
         overallSummary: String(parsed.data.overallSummary || '').trim(),
         suggestedHook: cleanHook,
         hookOptions: mergedHookOptions,
@@ -1066,7 +1091,10 @@ export default function App() {
   const handleAiParseIntoActiveBrief = useCallback(
     async (rawBrief: string) => {
       const parsed = await callAiParseBrief(rawBrief);
-      handleUpdateBrief(parsed);
+      handleUpdateBrief({
+        ...parsed,
+        rawBriefParsedSignature: computeRawBriefSig(rawBrief),
+      });
       return { latencyMs: parsed.latencyMs };
     },
     [callAiParseBrief, handleUpdateBrief]
@@ -1204,6 +1232,12 @@ export default function App() {
         platform: activeBrief.allowedPlatforms.join(', '),
         requiredHashtags: activeBrief.requiredHashtags,
         requiredCta: activeBrief.requiredCta,
+        requiredPromoMessage: activeBrief.requiredPromoMessage,
+        requiredHookKeywords: activeBrief.requiredHookKeywords,
+        editorialConcepts: activeBrief.editorialConcepts,
+        prohibitedRules: activeBrief.prohibitedRules,
+        editingStandards: activeBrief.editingStandards,
+        endingOrder: activeBrief.endingOrder,
         bannedWords: activeBrief.bannedWords,
         narratives: activeBrief.narratives,
         recommendedHooks: activeBrief.recommendedHooks,
@@ -1587,15 +1621,17 @@ export default function App() {
     setIsFullAutoRunning(true);
     setIsCuttingSilence(true);
     try {
-      // 1) Auto-parse raw brief using Gemini AI first (fallback to local parser only if API fails)
+      // 1) Auto-parse raw brief using Gemini AI whenever rawBrief is new/edited (even if materialSlots existed!)
       let effectiveBrief = activeBrief;
-      if (
+      const currentRawSig = computeRawBriefSig(effectiveBrief.rawBrief);
+      const needsBriefParse =
         effectiveBrief.rawBrief.trim().length >= 20 &&
-        effectiveBrief.materialSlots.length === 0
-      ) {
+        (effectiveBrief.materialSlots.length === 0 ||
+          effectiveBrief.rawBriefParsedSignature !== currentRawSig);
+      if (needsBriefParse) {
         let parsed: Partial<CampaignBrief> = {};
         if (aiConfigured === true) {
-          setFullAutoStageText('1/4 Gemini AI membaca aturan brief & daftar tokoh...');
+          setFullAutoStageText('1/4 Gemini AI membaca Master Brief, konsep & larangan...');
           try {
             parsed = await callAiParseBrief(effectiveBrief.rawBrief);
           } catch (err) {
@@ -1614,6 +1650,7 @@ export default function App() {
           effectiveBrief = {
             ...effectiveBrief,
             ...parsed,
+            rawBriefParsedSignature: currentRawSig,
             requireReactionFootage: Boolean(
               parsed.requireReactionFootage ?? effectiveBrief.requireReactionFootage
             ),
@@ -1663,18 +1700,21 @@ export default function App() {
       let scanCaption = '';
       let scanBaked = false;
       let scanCueSheet: CueSheetItem[] = [];
+      let selectedConcept = '';
       let aiDirection: AiEditDirection | null = null;
       const needsScan =
         videoAssets.some((v) => !v.aiScanned) ||
         !project.cueSheet?.length ||
+        needsBriefParse ||
         trendRefreshed ||
         !cachedTrendMatches;
 
       if (needsScan && aiConfigured !== false) {
-        setFullAutoStageText('2/4 Gemini Vision Director membaca storyboard & menyusun Cue Sheet...');
+        setFullAutoStageText('2/4 Gemini Vision Director membaca storyboard sesuai Master Brief...');
         try {
           const scan = await runAiAssetScan(effectiveBrief, assets, trendContextForScan);
           workingAssets = scan.updatedAssets;
+          selectedConcept = scan.selectedConcept || '';
           scanHook = scan.suggestedHook;
           scanHookOptions = scan.hookOptions.length > 0 ? scan.hookOptions : scanHookOptions;
           scanCaption = scan.suggestedCaption;
@@ -1818,25 +1858,34 @@ export default function App() {
         }
       }
 
-      // Guarantee bumper stays strictly last while preserving AI per-cut zoom (e.g. hook 1.12x)
+      // Guarantee bumper stays strictly last AND 100% uncut, preserving AI per-cut zoom
       const ordered = [...cutClips].sort((a, b) => {
         if (a.category === 'bumper' && b.category !== 'bumper') return 1;
         if (a.category !== 'bumper' && b.category === 'bumper') return -1;
         return 0;
       });
-      const zoomed = ordered.map((c, idx) => ({
-        ...c,
-        zoom:
-          c.category === 'bumper'
-            ? 1
-            : c.zoom > 1.01
+      const zoomed = ordered.map((c, idx) => {
+        if (c.category === 'bumper') {
+          const bumperAsset = workingAssets.find((a) => a.id === c.assetId);
+          return {
+            ...c,
+            startTime: 0,
+            endTime: bumperAsset ? Math.max(c.endTime, bumperAsset.duration) : c.endTime,
+            zoom: 1,
+            kenBurnsZoom: 0,
+          };
+        }
+        return {
+          ...c,
+          zoom:
+            c.zoom > 1.01
               ? c.zoom
               : idx % 2 === 1
                 ? finalDirection.punchZoom
                 : 1,
-        kenBurnsZoom:
-          c.category === 'bumper' ? 0 : idx % 3 === 0 ? 0.06 : c.kenBurnsZoom ?? 0,
-      }));
+          kenBurnsZoom: idx % 3 === 0 ? 0.06 : c.kenBurnsZoom ?? 0,
+        };
+      });
 
       // 5) Final hook, caption, subtitle sync & anti double-subtitle guard
       setFullAutoStageText('4/4 Memasang warna, transisi, SFX, subtitle & hook viral...');
@@ -1983,6 +2032,7 @@ export default function App() {
         ? ` · Tren "${liveTrend.detectedFigures[0]?.name || liveTrend.trendingTopics[0] || 'live'}"`
         : '';
       const bakedMsg = suppressBaked ? ' · anti subtitle ganda' : '';
+      const conceptMsg = selectedConcept ? ` · Konsep: "${selectedConcept}"` : '';
       const subMsg = nextSubs.length > 0
         ? ` · ${nextSubs.length} subtitle AI`
         : subtitleAiErrorMsg
@@ -1994,7 +2044,7 @@ export default function App() {
       const warnSuffix = !updatedReadiness.canAutoEdit
         ? ` · Peringatan: ${updatedReadiness.warningMessage}`
         : '';
-      const finalMsg = `Selesai! ${finalCueSheet.length} cut (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${trendMsg}${bakedMsg}${subMsg}${fallbackMsg}.${warnSuffix}`;
+      const finalMsg = `Selesai! ${finalCueSheet.length} cut (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${conceptMsg}${trendMsg}${bakedMsg}${subMsg}${fallbackMsg}.${warnSuffix}`;
       setPacingNotice(finalMsg);
       setAutoEditNotice(finalMsg);
     } finally {
