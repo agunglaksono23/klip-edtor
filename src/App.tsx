@@ -1018,6 +1018,8 @@ export default function App() {
     ): Promise<{
       updatedAssets: MediaAsset[];
       selectedConcept?: string;
+      storyArc?: string;
+      briefCompliance?: Array<{ rule: string; status: 'met' | 'warning'; note: string }>;
       overallSummary: string;
       suggestedHook: string;
       hookOptions: string[];
@@ -1145,6 +1147,8 @@ export default function App() {
 
       const parsed = await readJsonSafe<{
         selectedConcept?: string;
+        storyArc?: string;
+        briefCompliance?: Array<{ rule?: string; status?: string; note?: string }>;
         overallSummary?: string;
         suggestedHook?: string;
         hookOptions?: unknown[];
@@ -1247,11 +1251,26 @@ export default function App() {
             }
           : undefined;
 
+      const cleanCompliance = Array.isArray(parsed.data.briefCompliance)
+        ? parsed.data.briefCompliance
+            .map((item) => {
+              const rule = String(item?.rule || '').trim();
+              if (!rule) return null;
+              const status: 'met' | 'warning' =
+                String(item?.status || '').toLowerCase() === 'warning' ? 'warning' : 'met';
+              return { rule, status, note: String(item?.note || '').trim() };
+            })
+            .filter((x): x is { rule: string; status: 'met' | 'warning'; note: string } => Boolean(x))
+            .slice(0, 10)
+        : undefined;
+
       return {
         updatedAssets,
         selectedConcept: parsed.data.selectedConcept
           ? String(parsed.data.selectedConcept).trim()
           : undefined,
+        storyArc: parsed.data.storyArc ? String(parsed.data.storyArc).trim() : undefined,
+        briefCompliance: cleanCompliance && cleanCompliance.length > 0 ? cleanCompliance : undefined,
         overallSummary: String(parsed.data.overallSummary || '').trim(),
         suggestedHook: cleanHook,
         hookOptions: mergedHookOptions,
@@ -2163,6 +2182,8 @@ export default function App() {
       let scanViralityScore: number | undefined;
       let scanScoreBreakdown: ViralityScoreBreakdown | undefined;
       let selectedConcept = '';
+      let scanStoryArc = '';
+      let scanBriefCompliance: Array<{ rule: string; status: 'met' | 'warning'; note: string }> | undefined;
       let aiDirection: AiEditDirection | null = null;
       let scanErrorMessage = '';
       const needsScan =
@@ -2172,7 +2193,7 @@ export default function App() {
         trendRefreshed ||
         !cachedTrendMatches;
 
-      // 2a) Audio-First pass: pre-transcribe up to 3 primary dialogue clips (prioritizing hook & reaksi!)
+      // 2a) Audio-First pass: pre-transcribe up to 6 non-bumper video assets with full context
       let audioTranscriptHint = '';
       if (needsScan && aiConfigured === true && !transcript.trim()) {
         const categoryPriority = (cat: AssetCategory) =>
@@ -2189,7 +2210,7 @@ export default function App() {
             const pDiff = categoryPriority(a.category) - categoryPriority(b.category);
             return pDiff !== 0 ? pDiff : b.duration - a.duration;
           })
-          .slice(0, 3);
+          .slice(0, 6);
         const hintEntries: Array<{ assetName: string; rows: RawTimedSubtitle[] }> = [];
         for (let i = 0; i < preCandidates.length; i++) {
           const cand = preCandidates[i];
@@ -2248,6 +2269,8 @@ export default function App() {
           const scan = await runAiAssetScan(effectiveBrief, assets, combinedScanContext);
           workingAssets = scan.updatedAssets;
           selectedConcept = scan.selectedConcept || '';
+          scanStoryArc = scan.storyArc || '';
+          scanBriefCompliance = scan.briefCompliance;
           scanHook = scan.suggestedHook;
           scanHookOptions = scan.hookOptions.length > 0 ? scan.hookOptions : scanHookOptions;
           scanScoredHooks = scan.scoredHooks;
@@ -2258,14 +2281,17 @@ export default function App() {
           scanCueSheet = scan.cueSheet;
           aiDirection = scan.editDirection;
           setAssets(workingAssets);
-          if (scan.overallSummary) {
+          if (scan.overallSummary || scan.storyArc) {
             const bakedCount = workingAssets.filter(
               (a) => a.kind === 'video' && a.category !== 'bumper' && Boolean(a.hasBakedSubtitles)
             ).length;
+            const summaryBase = scan.storyArc
+              ? `${scan.overallSummary ? `${scan.overallSummary} · ` : ''}Alur: ${scan.storyArc}`
+              : scan.overallSummary;
             setAiScanSummary(
               bakedCount > 0
-                ? `${scan.overallSummary} (Subtitle bawaan terdeteksi di ${bakedCount} klip — teks ganda disembunyikan khusus klip itu).`
-                : scan.overallSummary
+                ? `${summaryBase} (Subtitle bawaan terdeteksi di ${bakedCount} klip — teks ganda disembunyikan khusus klip itu).`
+                : summaryBase
             );
           }
         } catch (err) {
@@ -2607,11 +2633,13 @@ export default function App() {
               `5/5 Subtitle per klip (${pos + 1}/${missingIndices.length}): ${slot.clip.title}...`
             );
             let clipRows: RawTimedSubtitle[] = [];
+            const padStart = Math.max(0, slot.clip.startTime - 2.0);
+            const padEnd = Math.min(asset.duration, slot.clip.endTime + 2.0);
             try {
               const clipWav = await extractSingleClipAudioWavBase64(
                 asset.file,
-                slot.clip.startTime,
-                slot.clip.endTime,
+                padStart,
+                padEnd,
                 45
               );
               for (let attempt = 0; attempt < 2 && clipRows.length === 0; attempt++) {
@@ -2651,9 +2679,17 @@ export default function App() {
                 err instanceof Error ? err.message : 'Sebagian audio klip gagal dibaca.';
             }
             if (clipRows.length > 0) {
-              rawCollected.push(
-                ...offsetSubtitleSegments(clipRows, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
+              const slicedRows = sliceAndOffsetSubtitles(
+                clipRows,
+                slot.clip.startTime - padStart,
+                slot.clip.endTime - padStart,
+                slot.seqStart,
+                slot.seqEnd,
+                slot.clip.speed || 1
               );
+              if (slicedRows.length > 0) {
+                rawCollected.push(...slicedRows);
+              }
             } else {
               failedSubClips++;
             }
@@ -2736,6 +2772,8 @@ export default function App() {
           hookOptions:
             scanHookOptions.length > 0 ? scanHookOptions : finalHook ? [finalHook] : prev.hookOptions,
           scoredHooks: scanScoredHooks.length > 0 ? scanScoredHooks : prev.scoredHooks,
+          storyArc: scanStoryArc || prev.storyArc,
+          briefCompliance: scanBriefCompliance ?? prev.briefCompliance,
           viralityScore: scanViralityScore ?? prev.viralityScore,
           scoreBreakdown: scanScoreBreakdown ?? prev.scoreBreakdown,
           bgmAssetId: builtMeta.bgmAssetId ?? prev.bgmAssetId,

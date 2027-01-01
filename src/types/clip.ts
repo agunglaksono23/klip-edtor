@@ -266,6 +266,8 @@ export interface SequenceProject {
   letterboxBars?: boolean;
   cutShake?: boolean;
   aiDirectorNote?: string;
+  storyArc?: string;
+  briefCompliance?: Array<{ rule: string; status: 'met' | 'warning'; note: string }>;
   viralityScore?: number;      // 0..99
   scoreBreakdown?: ViralityScoreBreakdown;
   cueSheet?: CueSheetItem[];

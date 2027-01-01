@@ -22,6 +22,7 @@ import { computeLoudnessMakeupGain } from './audioTools';
 import {
   drawCover,
   drawOverlays,
+  sampleUniformEdgeColor,
   type ExportProgress,
   type ExportResult,
 } from './videoExporter';
@@ -419,6 +420,9 @@ export async function exportSequenceWebCodecsMp4({
   }
 
   const slots = buildSequenceSlots(project.clips);
+  const edgeCanvas = document.createElement('canvas');
+  edgeCanvas.width = 16;
+  edgeCanvas.height = 16;
   const assetMap = new Map(assets.map((a) => [a.id, a]));
   const activeFilterString = computeColorFilterString(
     project.colorGrade,
@@ -511,24 +515,43 @@ export async function exportSequenceWebCodecsMp4({
           clip.fitMode === 'fit-blur' ||
           (isBumperClip && Math.abs(srcAspect - dstAspect) > 0.06);
         if (useContain && blurCtx) {
-          blurCtx.save();
-          blurCtx.filter = 'blur(12px)';
-          blurCtx.drawImage(videoEl, -12, -12, blurCanvas.width + 24, blurCanvas.height + 24);
-          blurCtx.restore();
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-          const overscanW = dims.width * 1.14;
-          const overscanH = dims.height * 1.14;
-          ctx.drawImage(
-            blurCanvas,
-            (dims.width - overscanW) / 2,
-            (dims.height - overscanH) / 2,
-            overscanW,
-            overscanH
-          );
-          ctx.filter = 'none';
-          ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.10)';
-          ctx.fillRect(0, 0, dims.width, dims.height);
+          const uniformEdge = isBumperClip ? sampleUniformEdgeColor(videoEl, edgeCanvas) : null;
+          if (uniformEdge) {
+            ctx.filter = 'none';
+            ctx.fillStyle = uniformEdge;
+            ctx.fillRect(0, 0, dims.width, dims.height);
+          } else {
+            blurCtx.save();
+            blurCtx.filter = 'blur(12px)';
+            blurCtx.drawImage(videoEl, -12, -12, blurCanvas.width + 24, blurCanvas.height + 24);
+            blurCtx.restore();
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            const overscanW = dims.width * 1.14;
+            const overscanH = dims.height * 1.14;
+            ctx.drawImage(
+              blurCanvas,
+              (dims.width - overscanW) / 2,
+              (dims.height - overscanH) / 2,
+              overscanW,
+              overscanH
+            );
+            ctx.filter = 'none';
+            if (!isBumperClip) {
+              ctx.fillStyle = 'rgba(0,0,0,0.32)';
+              ctx.fillRect(0, 0, dims.width, dims.height);
+              const barGrad = ctx.createLinearGradient(0, 0, 0, dims.height);
+              barGrad.addColorStop(0, 'rgba(0,0,0,0.34)');
+              barGrad.addColorStop(0.22, 'rgba(0,0,0,0)');
+              barGrad.addColorStop(0.78, 'rgba(0,0,0,0)');
+              barGrad.addColorStop(1, 'rgba(0,0,0,0.38)');
+              ctx.fillStyle = barGrad;
+              ctx.fillRect(0, 0, dims.width, dims.height);
+            } else {
+              ctx.fillStyle = 'rgba(0,0,0,0.06)';
+              ctx.fillRect(0, 0, dims.width, dims.height);
+            }
+          }
           if (!isBumperClip && activeFilterString !== 'none') ctx.filter = activeFilterString;
           const maxHFactor = isBumperClip ? 1 : 0.94;
           const zoomFactor = isBumperClip ? 1 : Math.min(1.6, effZoom);

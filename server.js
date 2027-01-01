@@ -310,6 +310,9 @@ ${standards.map((s) => `  - ${s}`).join("\n")}`);
   }
   return lines.join("\n");
 }
+function stripStageDirections(text) {
+  return text.replace(/\[(?:tawa|tertawa|ketawa|musik|music|lagu|audio|sfx|sound|applause|tepuk\s*tangan|hening|silence|inaudible|tidak\s*terdengar|menghela\s*napas|napas|sigh|groan|laugh|laughter|giggle|chuckle|snicker|crying|menangis|noise|suara|bisik|terbatuk|batuk)[^\]]*\]/gi, " ").replace(/\((?:tawa|tertawa|ketawa|musik|music|lagu|audio|sfx|sound|applause|tepuk\s*tangan|hening|silence|inaudible|tidak\s*terdengar|menghela\s*napas|napas|sigh|groan|laugh|laughter|giggle|chuckle|snicker|crying|menangis|noise|suara|bisik|terbatuk|batuk)[^)]*\)/gi, " ").replace(/[ \t]{2,}/g, " ").trim();
+}
 function normalizeSubtitleRows(rawSubs, maxDuration, bannedWords = []) {
   if (!Array.isArray(rawSubs)) return [];
   const cap = Number.isFinite(maxDuration) && maxDuration > 0 ? maxDuration : 120;
@@ -317,7 +320,10 @@ function normalizeSubtitleRows(rawSubs, maxDuration, bannedWords = []) {
   for (const item of rawSubs) {
     if (!item || typeof item !== "object") continue;
     const obj = item;
-    const cleanText = scrubServerText(String(obj.text ?? "").trim(), bannedWords).replace(/^[\s.,!?;:\-–—]+|[\s\-–—]+$/g, "").trim();
+    const cleanText = scrubServerText(
+      stripStageDirections(String(obj.text ?? "").trim()),
+      bannedWords
+    ).replace(/^[\s.,!?;:\-–—]+|[\s\-–—]+$/g, "").trim();
     if (!cleanText || !/[\p{L}\p{N}]/u.test(cleanText)) continue;
     const rawStart = Number(obj.start);
     const rawEnd = Number(obj.end);
@@ -327,7 +333,7 @@ function normalizeSubtitleRows(rawSubs, maxDuration, bannedWords = []) {
     const fallbackEnd = Math.min(cap, start + 1.4);
     const end = Number.isFinite(rawEnd) ? Math.min(cap, rawEnd) : fallbackEnd;
     if (end <= start + 0.12) continue;
-    const highlightRaw = obj.highlightWord ? scrubServerText(String(obj.highlightWord).trim(), bannedWords) : "";
+    const highlightRaw = obj.highlightWord ? scrubServerText(stripStageDirections(String(obj.highlightWord).trim()), bannedWords) : "";
     rows.push({
       start: Number(start.toFixed(2)),
       end: Number(end.toFixed(2)),
@@ -478,7 +484,7 @@ function correctCastNamesInText(text, castNames) {
   }).join("");
 }
 function ensureSubtitlePhraseQuality(aligned, verbatimTranscript, maxDuration, bannedWords = []) {
-  const cleanWords = verbatimTranscript.replace(/\[(musik|music|tertawa|applause|sfx|hening|silence)\]/gi, " ").replace(/\((musik|music|tertawa|applause|sfx)\)/gi, " ").split(/\s+/).map((w) => w.trim()).filter(Boolean);
+  const cleanWords = stripStageDirections(verbatimTranscript).split(/\s+/).map((w) => w.trim()).filter(Boolean);
   if (cleanWords.length === 0) {
     return { rows: aligned, usedFallback: false };
   }
@@ -486,6 +492,9 @@ function ensureSubtitlePhraseQuality(aligned, verbatimTranscript, maxDuration, b
     (sum, r) => sum + r.text.trim().split(/\s+/).filter(Boolean).length,
     0
   );
+  if (aligned.length > 0 && (cleanWords.length < 4 || alignedWordsCount >= cleanWords.length)) {
+    return { rows: aligned, usedFallback: false };
+  }
   const singleWordRows = aligned.filter(
     (r) => r.text.trim().split(/\s+/).filter(Boolean).length === 1
   ).length;
@@ -604,6 +613,16 @@ function sanitizeScanResponse(parsed, inputAssets, bannedWords) {
     };
   }).filter((x) => Boolean(x)).slice(0, 4) : void 0;
   const selectedConcept = parsed.selectedConcept ? scrubServerText(String(parsed.selectedConcept).trim(), bannedWords).slice(0, 100) : void 0;
+  const storyArc = parsed.storyArc ? scrubServerText(String(parsed.storyArc).trim(), bannedWords).slice(0, 240) : void 0;
+  const briefCompliance = Array.isArray(parsed.briefCompliance) ? parsed.briefCompliance.map((item) => {
+    if (!item || typeof item !== "object") return null;
+    const o = item;
+    const rule = scrubServerText(String(o.rule ?? "").trim(), bannedWords).slice(0, 120);
+    if (!rule) return null;
+    const status = String(o.status ?? "").toLowerCase() === "warning" ? "warning" : "met";
+    const note = scrubServerText(String(o.note ?? "").trim(), bannedWords).slice(0, 180);
+    return { rule, status, note };
+  }).filter((x) => Boolean(x)).slice(0, 10) : void 0;
   return {
     ...parsed,
     overallSummary,
@@ -616,7 +635,9 @@ function sanitizeScanResponse(parsed, inputAssets, bannedWords) {
     ...viralityScore !== void 0 ? { viralityScore } : {},
     ...scoreBreakdown ? { scoreBreakdown } : {},
     ...rawScoredHooks && rawScoredHooks.length > 0 ? { scoredHooks: rawScoredHooks } : {},
-    ...selectedConcept ? { selectedConcept } : {}
+    ...selectedConcept ? { selectedConcept } : {},
+    ...storyArc ? { storyArc } : {},
+    ...briefCompliance && briefCompliance.length > 0 ? { briefCompliance } : {}
   };
 }
 function extractCitationSources(interaction) {
@@ -1000,17 +1021,18 @@ async function handleAnalyzeBrief(rawBody) {
   };
   if (isSubtitleOnly && audioBlock) {
     const castBareNames = extractCastBareNames(briefObj.castList, 15);
-    const subSysInstruction = `Kamu transkriber & time-aligner subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate).
+    const subSysInstruction = `Kamu transkriber & time-aligner subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate, edukasi).
 Tugas: transkripsikan SELURUH dialog/ucapan Bahasa Indonesia nyata dari audio menjadi frasa subtitle pendek gaya viral.
-Aturan ketat:
-- Pecah 2\u20134 kata per baris (JANGAN pecah 1 kata terus-menerus kecuali memang teriakan/panggilan berdiri sendiri seperti "Kerani!" atau "Halo!").
+Aturan ketat ANTI-HALUSINASI:
+- Pecah 2\u20134 kata per baris (JANGAN pecah 1 kata terus-menerus kecuali memang teriakan/panggilan berdiri sendiri seperti "Hati-hati!" atau "Halo!").
 - Timestamp detik presisi (start, end) dalam rentang 0 sampai ${maxDuration.toFixed(1)} detik.
-- DENGARKAN dengan teliti panggilan nama/teriakan tokoh di balik musik latar. Gunakan ejaan resmi dari daftar tokoh jika namanya terdengar cocok.
-- Jika tersedia TRANSKRIP VERBATIM acuan di prompt, jaga agar SELURUH kata terbaca utuh (jangan membuang sebagian besar kalimat!).
+- Gunakan ejaan Bahasa Indonesia alami & spasi normal antar kata (JANGAN menggabung kata!).
+- DENGARKAN dengan teliti panggilan nama/teriakan tokoh di balik musik latar. Gunakan ejaan resmi dari daftar tokoh HANYA jika benar-benar terdengar cocok.
+- JANGAN menulis keterangan non-ucapan seperti [tawa], [musik], [sfx], (tertawa), atau suku kata terpotong yang tidak jelas! Lewati suara tawa/desahan/musik saja.
+- MUTLAK JANGAN mengarang kalimat pengisi (contoh salah: menebak "Halo. Kamu di..." atau "Ibu..." dari nada telepon/musik padahal tidak diucapkan!). Lebih baik sedikit tapi 100% akurat daripada mengarang!
 - Pastikan setiap baris berurutan secara kronologis tanpa tumpang tindih (prev.end <= next.start).
 - Isi highlightWord dengan 1 kata paling berdampak di baris tersebut (bukan kata sambung seperti "yang", "dan", "di").
-- Kembalikan [] HANYA jika audio benar-benar musik instrumental murni atau hening tanpa ucapan manusia.
-- JANGAN mengarang kata "tes", "satu", atau menebak kata dari judul/konteks bila audio hening!`;
+- Kembalikan [] HANYA jika audio benar-benar musik instrumental murni, tawa saja, atau hening tanpa ucapan manusia.`;
     const subFormat = {
       type: "text",
       mime_type: "application/json",
@@ -1107,7 +1129,7 @@ Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata
           store: false,
           response_format: subFormat
         }),
-        48e3
+        52e3
       );
       const proText = proRes.output_text ?? "";
       if (proText.trim()) {
@@ -1386,20 +1408,23 @@ PANDUAN KLASIFIKASI ASSET:
 - "trailer": potongan adegan film/aksi/utama.
 - "other": klip tidak relevan dengan brief.
 
-ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK):
+ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK \u2014 BERLAKU UNTUK SEMUA NICHE!):
 1. Baca timestamp kuning pada setiap tile contact sheet${transcriptHint ? " DAN timestamp dialog asli di atas" : ""}! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
-2. Buat 3\u20137 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep & SATU cerita utuh (isi field "selectedConcept"):
-   - Cut #1 WAJIB role="hook" durasi 2.5\u20134.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / panggilan ikonik / konflik. Pastikan kalimat pembuka utuh!
-   - PRIORITAS CERITA & KONTINUITAS (SANGAT PENTING!):
-     \u2022 Patuhi PRIORITAS 1 dari brief (misal jika brief memprioritaskan Klip 1, JADIKAN Klip 1 tulang punggung utama cerita!).
-     \u2022 JANGAN PERNAH melompat-lompat zig-zag antar adegan yang tidak nyambung (contoh SALAH: Klip 1 kantor -> Klip 2 makan malam -> balik lagi ke Klip 1 kantor!).
-     \u2022 JANGAN mengulang momen yang sama dari TEASER lalu dari KLIP utama secara berurutan! Pilih versi paling utuh, tajam, dan sesuai rasio.
-     \u2022 Susun adegan kronologis natural: Hook -> Pembangun Situasi (setup) -> Komedi/Konflik -> Reaksi/Punchline (climax). Jaga jeda komedi dan jangan memotong tengah kalimat!
+2. Buat 2\u20137 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep & SATU cerita utuh (isi field "selectedConcept" dan "storyArc"):
+   - Cut #1 WAJIB role="hook" durasi 2.5\u20134.5 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / pertanyaan atau konflik utama. Pastikan kalimat pembuka UTUH!
+   - KOHERENSI VISUAL, RASIO & CERITA (WAJIB!):
+     \u2022 KONSISTENSI ORIENTASI & TULANG PUNGGUNG: Jika satu asset utama sudah memuat alur cerita/dialog utuh >= 10\u201312 detik, JADIKAN SATU asset itu sebagai tulang punggung utama! JANGAN menyelipkan potongan 2 detik dari video berbeda orientasi (mis. 9:16 vertical teaser disambung mendadak ke 16:9 widescreen dialog) kecuali brief secara eksplisit meminta montage/reaksi terpisah!
+     \u2022 JANGAN PERNAH melompat-lompat zig-zag antar adegan yang tidak nyambung (contoh SALAH: Lokasi A -> Lokasi B -> balik lagi ke Lokasi A!).
+     \u2022 NOL DUPLIKAT BEAT/GAG: Jangan mengambil lelucon, kalimat, atau panggilan yang sama dari TEASER lalu dari KLIP utama secara berurutan! Pilih versi paling utuh, tajam, dan nyambung.
+     \u2022 BATAS KALIMAT UTUH: Setiap potongan WAJIB mulai & selesai di batas kalimat atau jeda natural sesuai dialog (MUTLAK JANGAN memotong tengah kata atau memutus jawaban/punchline!).
+     \u2022 SUBSTANSI CUT MINIMUM: Hindari potongan serpihan super pendek (< 2.5 detik) kecuali memang reaksi punchline yang tajam dan berkesinambungan.
+     \u2022 Susun adegan kronologis natural: Hook -> Setup Situasi -> Konflik/Komedi -> Punchline/Climax.
    - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh (MUTLAK JANGAN DIPOTONG!).
 3. Total durasi semua cut cueSheet WAJIB padat (~${idealTotal} dtk bila bahan cukup) dan MUTLAK <= ${maxDur} dtk!
 4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual/dialog timestamp) kenapa momen detik itu dipilih, dan "energy" 1\u20135 (5 paling panas/viral).
-5. Zoom: 1.0\u20131.14 (hook/reaksi/puncak bisa 1.06\u20131.12, bumper WAJIB 1.0).
-6. ANTI DUPLIKAT VARIAN: Jika terdapat dua file materi yang isinya sama beda rasio (misal "TEASER VERTICAL" 21 dtk dan "TEASER SOSMED/LANDSCAPE" 21 dtk), PILIH SATU saja (utamakan versi vertikal/portrait untuk format 9:16) agar potongan tidak mengulang adegan identik!
+5. Isi "storyArc" (1 kalimat ringkas alur awal -> tengah -> punchline -> ending) dan "briefCompliance" (daftar audit tiap aturan penting brief dengan status "met" atau "warning" + alasan singkat!).
+6. Zoom: 1.0\u20131.14 (hook/reaksi/puncak bisa 1.06\u20131.12, bumper WAJIB 1.0).
+7. ANTI DUPLIKAT VARIAN: Jika terdapat dua file materi yang isinya sama beda rasio (misal "VERTICAL" vs "SOSMED/LANDSCAPE"), PILIH SATU saja (utamakan versi vertikal/portrait untuk format 9:16) agar potongan tidak mengulang adegan identik!
 
 ATURAN WAJIB HOOK (anti bias & patuh brief!):
 - Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 9 KATA, merujuk ke adegan Cut #1 (role="hook") + konsep yang dipilih${hookKeywords.length ? ` \u2014 DAN WAJIB MENYEBUT SALAH SATU: ${hookKeywords.join(" / ")}!` : "!"}
@@ -1425,6 +1450,9 @@ PENTING LAINNYA:
     const a = assets[i];
     const stampsText = Array.isArray(a.frameTimestamps) && a.frameTimestamps.length > 0 ? a.frameTimestamps.map((t) => `${Number(t).toFixed(1)}s`).join(", ") : "terlihat di label kuning pada setiap tile";
     const peaksText = Array.isArray(a.audioPeaks) && a.audioPeaks.length > 0 ? a.audioPeaks.slice(0, 5).map((p) => `${Number(p.start).toFixed(1)}\u2013${Number(p.end).toFixed(1)}s (${Math.round(Number(p.score) * 100)}%)`).join(", ") : "tidak tersedia";
+    const wNum = Number(a.width) || 0;
+    const hNum = Number(a.height) || 0;
+    const orientasi = wNum > 0 && hNum > 0 ? hNum > wNum ? "portrait" : wNum > hNum ? "landscape" : "square" : "unknown";
     inputBlocks.push({
       type: "text",
       text: `
@@ -1432,7 +1460,7 @@ PENTING LAINNYA:
 id: ${a.id}
 nama_file: ${a.name}
 durasi_dtk: ${Number(a.duration).toFixed(1)}
-resolusi: ${a.width || "?"}x${a.height || "?"}
+resolusi: ${wNum || "?"}x${hNum || "?"} (${orientasi})
 timestamp_storyboard: ${stampsText}
 puncak_energi_audio: ${peaksText}`
     });
@@ -1464,6 +1492,19 @@ puncak_energi_audio: ${peaksText}`
       type: "object",
       properties: {
         selectedConcept: { type: "string" },
+        storyArc: { type: "string" },
+        briefCompliance: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              rule: { type: "string" },
+              status: { type: "string", enum: ["met", "warning"] },
+              note: { type: "string" }
+            },
+            required: ["rule", "status", "note"]
+          }
+        },
         overallSummary: { type: "string" },
         suggestedHook: { type: "string" },
         hookOptions: { type: "array", items: { type: "string" } },

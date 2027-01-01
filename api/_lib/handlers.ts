@@ -443,17 +443,18 @@ export async function handleAnalyzeBrief(rawBody: unknown): Promise<HandlerResul
   //         Tier 1's verbatim transcript + word-retention/phrase-chunking guard + castList correction.
   if (isSubtitleOnly && audioBlock) {
     const castBareNames = extractCastBareNames(briefObj.castList, 15);
-    const subSysInstruction = `Kamu transkriber & time-aligner subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate).
+    const subSysInstruction = `Kamu transkriber & time-aligner subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate, edukasi).
 Tugas: transkripsikan SELURUH dialog/ucapan Bahasa Indonesia nyata dari audio menjadi frasa subtitle pendek gaya viral.
-Aturan ketat:
-- Pecah 2–4 kata per baris (JANGAN pecah 1 kata terus-menerus kecuali memang teriakan/panggilan berdiri sendiri seperti "Kerani!" atau "Halo!").
+Aturan ketat ANTI-HALUSINASI:
+- Pecah 2–4 kata per baris (JANGAN pecah 1 kata terus-menerus kecuali memang teriakan/panggilan berdiri sendiri seperti "Hati-hati!" atau "Halo!").
 - Timestamp detik presisi (start, end) dalam rentang 0 sampai ${maxDuration.toFixed(1)} detik.
-- DENGARKAN dengan teliti panggilan nama/teriakan tokoh di balik musik latar. Gunakan ejaan resmi dari daftar tokoh jika namanya terdengar cocok.
-- Jika tersedia TRANSKRIP VERBATIM acuan di prompt, jaga agar SELURUH kata terbaca utuh (jangan membuang sebagian besar kalimat!).
+- Gunakan ejaan Bahasa Indonesia alami & spasi normal antar kata (JANGAN menggabung kata!).
+- DENGARKAN dengan teliti panggilan nama/teriakan tokoh di balik musik latar. Gunakan ejaan resmi dari daftar tokoh HANYA jika benar-benar terdengar cocok.
+- JANGAN menulis keterangan non-ucapan seperti [tawa], [musik], [sfx], (tertawa), atau suku kata terpotong yang tidak jelas! Lewati suara tawa/desahan/musik saja.
+- MUTLAK JANGAN mengarang kalimat pengisi (contoh salah: menebak "Halo. Kamu di..." atau "Ibu..." dari nada telepon/musik padahal tidak diucapkan!). Lebih baik sedikit tapi 100% akurat daripada mengarang!
 - Pastikan setiap baris berurutan secara kronologis tanpa tumpang tindih (prev.end <= next.start).
 - Isi highlightWord dengan 1 kata paling berdampak di baris tersebut (bukan kata sambung seperti "yang", "dan", "di").
-- Kembalikan [] HANYA jika audio benar-benar musik instrumental murni atau hening tanpa ucapan manusia.
-- JANGAN mengarang kata "tes", "satu", atau menebak kata dari judul/konteks bila audio hening!`;
+- Kembalikan [] HANYA jika audio benar-benar musik instrumental murni, tawa saja, atau hening tanpa ucapan manusia.`;
 
     const subFormat = {
       type: 'text' as const,
@@ -578,7 +579,7 @@ Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata
           store: false,
           response_format: subFormat,
         }),
-        48_000
+        52_000
       );
       const proText = proRes.output_text ?? '';
       if (proText.trim()) {
@@ -903,20 +904,23 @@ PANDUAN KLASIFIKASI ASSET:
 - "trailer": potongan adegan film/aksi/utama.
 - "other": klip tidak relevan dengan brief.
 
-ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK):
+ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK — BERLAKU UNTUK SEMUA NICHE!):
 1. Baca timestamp kuning pada setiap tile contact sheet${transcriptHint ? ' DAN timestamp dialog asli di atas' : ''}! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
-2. Buat 3–7 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep & SATU cerita utuh (isi field "selectedConcept"):
-   - Cut #1 WAJIB role="hook" durasi 2.5–4.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / panggilan ikonik / konflik. Pastikan kalimat pembuka utuh!
-   - PRIORITAS CERITA & KONTINUITAS (SANGAT PENTING!):
-     • Patuhi PRIORITAS 1 dari brief (misal jika brief memprioritaskan Klip 1, JADIKAN Klip 1 tulang punggung utama cerita!).
-     • JANGAN PERNAH melompat-lompat zig-zag antar adegan yang tidak nyambung (contoh SALAH: Klip 1 kantor -> Klip 2 makan malam -> balik lagi ke Klip 1 kantor!).
-     • JANGAN mengulang momen yang sama dari TEASER lalu dari KLIP utama secara berurutan! Pilih versi paling utuh, tajam, dan sesuai rasio.
-     • Susun adegan kronologis natural: Hook -> Pembangun Situasi (setup) -> Komedi/Konflik -> Reaksi/Punchline (climax). Jaga jeda komedi dan jangan memotong tengah kalimat!
+2. Buat 2–7 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep & SATU cerita utuh (isi field "selectedConcept" dan "storyArc"):
+   - Cut #1 WAJIB role="hook" durasi 2.5–4.5 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / pertanyaan atau konflik utama. Pastikan kalimat pembuka UTUH!
+   - KOHERENSI VISUAL, RASIO & CERITA (WAJIB!):
+     • KONSISTENSI ORIENTASI & TULANG PUNGGUNG: Jika satu asset utama sudah memuat alur cerita/dialog utuh >= 10–12 detik, JADIKAN SATU asset itu sebagai tulang punggung utama! JANGAN menyelipkan potongan 2 detik dari video berbeda orientasi (mis. 9:16 vertical teaser disambung mendadak ke 16:9 widescreen dialog) kecuali brief secara eksplisit meminta montage/reaksi terpisah!
+     • JANGAN PERNAH melompat-lompat zig-zag antar adegan yang tidak nyambung (contoh SALAH: Lokasi A -> Lokasi B -> balik lagi ke Lokasi A!).
+     • NOL DUPLIKAT BEAT/GAG: Jangan mengambil lelucon, kalimat, atau panggilan yang sama dari TEASER lalu dari KLIP utama secara berurutan! Pilih versi paling utuh, tajam, dan nyambung.
+     • BATAS KALIMAT UTUH: Setiap potongan WAJIB mulai & selesai di batas kalimat atau jeda natural sesuai dialog (MUTLAK JANGAN memotong tengah kata atau memutus jawaban/punchline!).
+     • SUBSTANSI CUT MINIMUM: Hindari potongan serpihan super pendek (< 2.5 detik) kecuali memang reaksi punchline yang tajam dan berkesinambungan.
+     • Susun adegan kronologis natural: Hook -> Setup Situasi -> Konflik/Komedi -> Punchline/Climax.
    - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh (MUTLAK JANGAN DIPOTONG!).
 3. Total durasi semua cut cueSheet WAJIB padat (~${idealTotal} dtk bila bahan cukup) dan MUTLAK <= ${maxDur} dtk!
 4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual/dialog timestamp) kenapa momen detik itu dipilih, dan "energy" 1–5 (5 paling panas/viral).
-5. Zoom: 1.0–1.14 (hook/reaksi/puncak bisa 1.06–1.12, bumper WAJIB 1.0).
-6. ANTI DUPLIKAT VARIAN: Jika terdapat dua file materi yang isinya sama beda rasio (misal "TEASER VERTICAL" 21 dtk dan "TEASER SOSMED/LANDSCAPE" 21 dtk), PILIH SATU saja (utamakan versi vertikal/portrait untuk format 9:16) agar potongan tidak mengulang adegan identik!
+5. Isi "storyArc" (1 kalimat ringkas alur awal -> tengah -> punchline -> ending) dan "briefCompliance" (daftar audit tiap aturan penting brief dengan status "met" atau "warning" + alasan singkat!).
+6. Zoom: 1.0–1.14 (hook/reaksi/puncak bisa 1.06–1.12, bumper WAJIB 1.0).
+7. ANTI DUPLIKAT VARIAN: Jika terdapat dua file materi yang isinya sama beda rasio (misal "VERTICAL" vs "SOSMED/LANDSCAPE"), PILIH SATU saja (utamakan versi vertikal/portrait untuk format 9:16) agar potongan tidak mengulang adegan identik!
 
 ATURAN WAJIB HOOK (anti bias & patuh brief!):
 - Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 9 KATA, merujuk ke adegan Cut #1 (role="hook") + konsep yang dipilih${hookKeywords.length ? ` — DAN WAJIB MENYEBUT SALAH SATU: ${hookKeywords.join(' / ')}!` : '!'}
@@ -953,9 +957,19 @@ PENTING LAINNYA:
             .map((p) => `${Number(p.start).toFixed(1)}–${Number(p.end).toFixed(1)}s (${Math.round(Number(p.score) * 100)}%)`)
             .join(', ')
         : 'tidak tersedia';
+    const wNum = Number(a.width) || 0;
+    const hNum = Number(a.height) || 0;
+    const orientasi =
+      wNum > 0 && hNum > 0
+        ? hNum > wNum
+          ? 'portrait'
+          : wNum > hNum
+            ? 'landscape'
+            : 'square'
+        : 'unknown';
     inputBlocks.push({
       type: 'text',
-      text: `\n=== ASSET #${i + 1} ===\nid: ${a.id}\nnama_file: ${a.name}\ndurasi_dtk: ${Number(a.duration).toFixed(1)}\nresolusi: ${a.width || '?'}x${a.height || '?'}\ntimestamp_storyboard: ${stampsText}\npuncak_energi_audio: ${peaksText}`,
+      text: `\n=== ASSET #${i + 1} ===\nid: ${a.id}\nnama_file: ${a.name}\ndurasi_dtk: ${Number(a.duration).toFixed(1)}\nresolusi: ${wNum || '?'}x${hNum || '?'} (${orientasi})\ntimestamp_storyboard: ${stampsText}\npuncak_energi_audio: ${peaksText}`,
     });
 
     if (typeof a.storyboard === 'string' && a.storyboard.length > 100) {
@@ -988,6 +1002,19 @@ PENTING LAINNYA:
       type: 'object',
       properties: {
         selectedConcept: { type: 'string' },
+        storyArc: { type: 'string' },
+        briefCompliance: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              rule: { type: 'string' },
+              status: { type: 'string', enum: ['met', 'warning'] },
+              note: { type: 'string' },
+            },
+            required: ['rule', 'status', 'note'],
+          },
+        },
         overallSummary: { type: 'string' },
         suggestedHook: { type: 'string' },
         hookOptions: { type: 'array', items: { type: 'string' } },

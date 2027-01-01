@@ -8,6 +8,7 @@ import {
   normalizeSubtitleRows,
   sanitizeJsonText,
   sanitizeScanResponse,
+  stripStageDirections,
 } from '../../api/_lib/gemini';
 
 test('normalizeHashtags adds leading #, dedupes, and drops banned words', () => {
@@ -176,3 +177,55 @@ test('ensureSubtitlePhraseQuality rebuilds balanced phrases when alignment drops
   assert.deepEqual(kept.rows, healthy);
 });
 
+test('stripStageDirections and normalizeSubtitleRows remove non-speech tags like [tawa] and [musik]', () => {
+  assert.equal(stripStageDirections('Halo [tawa] semua (musik) ok'), 'Halo semua ok');
+  const subs = normalizeSubtitleRows(
+    [
+      { start: 0, end: 1.5, text: 'Kerani! [tawa]' },
+      { start: 1.8, end: 3.0, text: '[tawa]' },
+      { start: 3.2, end: 4.5, text: '(tertawa)' },
+      { start: 4.8, end: 6.0, text: '[musik]' },
+    ],
+    10,
+    []
+  );
+  assert.deepEqual(subs, [{ start: 0, end: 1.5, text: 'Kerani!' }]);
+});
+
+test('ensureSubtitlePhraseQuality never overwrites valid PRO subtitles with a short garbled Tier 1 snippet', () => {
+  const proRows = [
+    { start: 0.5, end: 1.8, text: 'Kerani!' },
+    { start: 2.2, end: 3.4, text: 'Kera!' },
+  ];
+  const checked = ensureSubtitlePhraseQuality(proRows, 'Kare.', 6, []);
+  assert.equal(checked.usedFallback, false);
+  assert.deepEqual(checked.rows, proRows);
+});
+
+test('sanitizeScanResponse preserves scrubbed storyArc and briefCompliance entries', () => {
+  const cleaned = sanitizeScanResponse(
+    {
+      overallSummary: 'Oke',
+      suggestedHook: 'Momen paling lucu tanpa spoiler',
+      hookOptions: ['Momen paling lucu'],
+      storyArc: 'Setup kantor -> makan malam -> punchline tanpa spoiler',
+      briefCompliance: [
+        { rule: 'Durasi <= 60s', status: 'met', note: 'Total 24 detik' },
+        { rule: 'Hindari spoiler', status: 'warning', note: 'Cek ulang kalimat spoiler akhir' },
+        { rule: 'Invalid', status: 'bogus', note: 'Dipetakan ke met' },
+        { rule: '', status: 'met', note: 'Dibuang' },
+      ],
+      cueSheet: [],
+      assets: [],
+    },
+    [{ id: 'v1', duration: 20 }],
+    ['spoiler']
+  );
+  assert.equal(cleaned.storyArc, 'Setup kantor -> makan malam -> punchline tanpa');
+  const comp = cleaned.briefCompliance as Array<{ rule: string; status: string; note: string }>;
+  assert.equal(comp.length, 3);
+  assert.equal(comp[0].status, 'met');
+  assert.equal(comp[1].status, 'warning');
+  assert.equal(comp[1].note, 'Cek ulang kalimat akhir');
+  assert.equal(comp[2].status, 'met');
+});

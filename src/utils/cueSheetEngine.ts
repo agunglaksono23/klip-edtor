@@ -385,8 +385,21 @@ export function sanitizeAiCueSheet(
   // Group non-bumper cuts from the same source video together chronologically (anti-zigzag continuity!)
   const continuous = enforceSceneContinuity(deduped);
 
+  // Drop tiny orphan body slivers (< 1.8s) when we already have a rich multi-cut story (>= 12s body)
+  const bodyAll = continuous.filter((c) => c.role !== 'bumper');
+  const bumpersAll = continuous.filter((c) => c.role === 'bumper');
+  const totalBodyDur = bodyAll.reduce((acc, c) => acc + Math.max(0, c.endTime - c.startTime), 0);
+  const pruned =
+    bodyAll.length >= 3 && totalBodyDur >= 12
+      ? [
+          ...bodyAll.filter((c) => c.endTime - c.startTime >= 1.8),
+          ...bumpersAll,
+        ]
+      : continuous;
+  const finalContinuous = pruned.some((c) => c.role !== 'bumper') ? pruned : continuous;
+
   // Strictly obey brief.maxDuration + keep bumper last
-  return enforceCueSheetBudget(continuous, brief);
+  return enforceCueSheetBudget(finalContinuous, brief);
 }
 
 /**
@@ -471,18 +484,27 @@ export function snapCueSheetToTranscriptBoundaries(
       nextStart = Math.max(0, bestStart - 0.2);
     }
 
-    // Snap endTime to nearest sentence end (keep punchlines & trailing words intact!)
-    let bestEnd = item.endTime;
-    let bestEndDist = maxSnapSec + 0.001;
-    for (const r of rows) {
-      const d = Math.abs(r.end - item.endTime);
-      if (d < bestEndDist && r.end > nextStart + 1.2) {
-        bestEndDist = d;
-        bestEnd = r.end;
+    // Snap endTime to complete the spoken sentence instead of chopping mid-word/mid-line!
+    const containingEndRow = rows.find((r) => r.start < item.endTime && r.end > item.endTime);
+    if (
+      containingEndRow &&
+      containingEndRow.end - item.endTime <= maxSnapSec &&
+      containingEndRow.end - nextStart <= 14.2
+    ) {
+      nextEnd = Math.min(asset.duration, containingEndRow.end + 0.28);
+    } else {
+      let bestEnd = item.endTime;
+      let bestEndDist = maxSnapSec + 0.001;
+      for (const r of rows) {
+        const d = Math.abs(r.end - item.endTime);
+        if (d < bestEndDist && r.end > nextStart + 1.2) {
+          bestEndDist = d;
+          bestEnd = r.end;
+        }
       }
-    }
-    if (bestEnd !== item.endTime) {
-      nextEnd = Math.min(asset.duration, bestEnd + 0.28);
+      if (bestEnd !== item.endTime) {
+        nextEnd = Math.min(asset.duration, bestEnd + 0.28);
+      }
     }
 
     // Also keep contiguous cuts from the same asset gap-free so hook->body flows naturally

@@ -60,6 +60,7 @@ import {
   resolveCutSfx,
   unlockSfxAudio,
 } from '../utils/sfxEngine';
+import { sampleUniformEdgeColor } from '../utils/videoExporter';
 import { TimelineDock } from './TimelineDock';
 
 interface PreviewStageProps {
@@ -173,6 +174,7 @@ export function PreviewStage({
   const deckClipRef = useRef<[TimelineClip | null, TimelineClip | null]>([null, null]);
 
   const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const edgeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
   const timeTextRef = useRef<HTMLSpanElement | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
@@ -191,6 +193,7 @@ export function PreviewStage({
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [bumperEdgeBg, setBumperEdgeBg] = useState<string | null>(null);
   const bufferingTimerRef = useRef<number | null>(null);
 
   const scheduleBuffering = useCallback((next: boolean, delayMs = 120) => {
@@ -383,8 +386,21 @@ export function PreviewStage({
   );
 
   // Draw one tiny ambient background frame only when Fit mode is active
+  // (and detect flat-color official bumpers so edges blend with ZERO horizontal seam!)
   const drawAmbientOnce = useCallback(() => {
     const vid = deckRefs.current[activeDeckRef.current];
+    const clip = deckClipRef.current[activeDeckRef.current];
+    const isBumper = clip?.category === 'bumper';
+    if (vid && isBumper && clip?.fitMode === 'fit-blur' && vid.readyState >= 2 && vid.videoWidth) {
+      if (!edgeCanvasRef.current && typeof document !== 'undefined') {
+        edgeCanvasRef.current = document.createElement('canvas');
+      }
+      const edge = sampleUniformEdgeColor(vid, edgeCanvasRef.current);
+      setBumperEdgeBg(edge);
+      if (edge) return;
+    } else if (!isBumper) {
+      setBumperEdgeBg((prev) => (prev === null ? prev : null));
+    }
     const ac = ambientCanvasRef.current;
     if (!vid || !ac || vid.readyState < 2 || !vid.videoWidth) return;
     const ctx = ac.getContext('2d');
@@ -476,8 +492,10 @@ export function PreviewStage({
 
     if (activeClip.fitMode === 'fit-blur') {
       drawAmbientOnce();
+    } else {
+      setBumperEdgeBg(null);
     }
-  }, [activeSrcUrl, activeClip?.id, loadDeck, drawAmbientOnce]);
+  }, [activeSrcUrl, activeClip?.id, activeClip?.fitMode, loadDeck, drawAmbientOnce]);
 
   // Preload NEXT clip silently on the standby deck (instant zero-lag cut!)
   const nextSrcUrl = nextAsset?.objectUrl ?? '';
@@ -1291,32 +1309,42 @@ export function PreviewStage({
               isReframeMode ? 'cursor-grab border-[#FF5A1F] active:cursor-grabbing' : 'cursor-pointer border-[#2A2F3A]'
             }`}
           >
-            {activeClip?.fitMode === 'fit-blur' && (
-              <>
-                <canvas
-                  ref={ambientCanvasRef}
-                  width={48}
-                  height={84}
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 h-full w-full scale-115 opacity-90 blur-[16px]"
-                  style={{ imageRendering: 'auto' }}
-                />
+            {activeClip?.fitMode === 'fit-blur' &&
+              (isBumperClip && bumperEdgeBg ? (
                 <div
                   aria-hidden="true"
-                  className={`pointer-events-none absolute inset-0 ${
-                    isBumperClip ? 'bg-black/14' : 'bg-black/32'
-                  }`}
-                />
-                <div
-                  aria-hidden="true"
+                  data-testid="bumper-edge-fill"
                   className="pointer-events-none absolute inset-0"
-                  style={{
-                    background:
-                      'linear-gradient(180deg, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0) 22%, rgba(0,0,0,0) 78%, rgba(0,0,0,0.38) 100%)',
-                  }}
+                  style={{ backgroundColor: bumperEdgeBg }}
                 />
-              </>
-            )}
+              ) : (
+                <>
+                  <canvas
+                    ref={ambientCanvasRef}
+                    width={48}
+                    height={84}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 h-full w-full scale-115 opacity-90 blur-[16px]"
+                    style={{ imageRendering: 'auto' }}
+                  />
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-0 ${
+                      isBumperClip ? 'bg-black/6' : 'bg-black/32'
+                    }`}
+                  />
+                  {!isBumperClip && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0"
+                      style={{
+                        background:
+                          'linear-gradient(180deg, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0) 22%, rgba(0,0,0,0) 78%, rgba(0,0,0,0.38) 100%)',
+                      }}
+                    />
+                  )}
+                </>
+              ))}
 
             {/* GPU-accelerated cut shake / whip-zoom wrapper */}
             <div ref={stageMotionRef} className="absolute inset-0 h-full w-full will-change-transform">

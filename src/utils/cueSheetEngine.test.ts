@@ -247,3 +247,63 @@ test('enforceSceneContinuity removes zigzag A->B->A jumps while keeping bumper s
   assert.equal(ordered[0].role, 'hook');
   assert.equal(ordered[3].role, 'bumper');
 });
+
+test('sanitizeAiCueSheet prunes tiny <1.8s orphan body slivers only when story is already rich (>=3 cuts, >=12s)', () => {
+  const assets = [
+    makeAsset({ id: 'a1', name: 'Teaser.mp4', duration: 20 }),
+    makeAsset({ id: 'a2', name: 'MainScene.mp4', duration: 30 }),
+    makeAsset({ id: 'b1', name: 'Bumper.mp4', duration: 6, category: 'bumper' }),
+  ];
+  const pruned = sanitizeAiCueSheet(
+    [
+      { assetId: 'a1', startTime: 0, endTime: 1.4, role: 'hook', label: 'Orphan', reason: 'Tiny', energy: 4 },
+      { assetId: 'a2', startTime: 1, endTime: 7, role: 'setup', label: 'Setup', reason: 'Utuh', energy: 4 },
+      { assetId: 'a2', startTime: 8, endTime: 16, role: 'climax', label: 'Climax', reason: 'Puncak', energy: 5 },
+      { assetId: 'b1', startTime: 0, endTime: 6, role: 'bumper', label: 'Ending', reason: 'Wajib', energy: 2 },
+    ],
+    assets,
+    BASE_BRIEF
+  );
+  assert.deepEqual(
+    pruned.map((c) => c.label),
+    ['Setup', 'Climax', 'Ending']
+  );
+
+  // When total body < 12s or fewer than 3 cuts, short cuts are preserved safely (plus auto-appended bumper)
+  const shortKept = sanitizeAiCueSheet(
+    [
+      { assetId: 'a1', startTime: 0, endTime: 1.4, role: 'hook', label: 'ShortHook', reason: '', energy: 4 },
+      { assetId: 'a2', startTime: 1, endTime: 6, role: 'setup', label: 'Main', reason: '', energy: 3 },
+    ],
+    assets,
+    BASE_BRIEF
+  );
+  assert.deepEqual(
+    shortKept.map((c) => c.label),
+    ['ShortHook', 'Main', 'Ending / Bumper']
+  );
+});
+
+test('snapCueSheetToTranscriptBoundaries extends mid-sentence end cuts to finish the active spoken line', () => {
+  const assets = [makeAsset({ id: 'k1', name: 'Scene.mp4', duration: 30 })];
+  const transcriptMap = new Map([
+    [
+      'k1',
+      [
+        { start: 0.5, end: 3.2, text: 'Kalau ada satu hal yang penting' },
+        { start: 3.5, end: 7.4, text: 'ya rasanya benar benar bikin kaget banget!' },
+      ],
+    ],
+  ]);
+  const snapped = snapCueSheetToTranscriptBoundaries(
+    [
+      { id: 'c1', assetId: 'k1', assetName: 'Scene.mp4', startTime: 0.5, endTime: 6.1, role: 'hook', label: 'H', reason: '', energy: 5, zoom: 1 },
+    ],
+    transcriptMap,
+    assets,
+    BASE_BRIEF
+  );
+  // Must extend past 6.1 -> 7.4 + 0.28 pad = 7.68 -> 7.7 (rounded to 0.1) instead of chopping back to 3.2!
+  assert.equal(snapped[0].endTime, 7.7);
+});
+

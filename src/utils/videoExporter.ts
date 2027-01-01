@@ -138,6 +138,48 @@ export function drawCover(
   ctx.drawImage(source, sx, sy, drawW, drawH, 0, 0, dstW, dstH);
 }
 
+/**
+ * Samples the top & bottom edge rows of a video frame on a tiny 16x16 scratch canvas.
+ * If the borders are nearly uniform (common on official solid-color film/brand bumpers),
+ * returns that exact CSS rgb() color so vertical letterbox bars blend with ZERO visible seam.
+ */
+export function sampleUniformEdgeColor(
+  source: HTMLVideoElement,
+  scratchCanvas?: HTMLCanvasElement | null
+): string | null {
+  if (!source.videoWidth || !source.videoHeight || source.readyState < 2) return null;
+  const cvs = scratchCanvas ?? (typeof document !== 'undefined' ? document.createElement('canvas') : null);
+  if (!cvs) return null;
+  cvs.width = 16;
+  cvs.height = 16;
+  const sctx = cvs.getContext('2d', { willReadFrequently: true });
+  if (!sctx) return null;
+  try {
+    sctx.drawImage(source, 0, 0, 16, 16);
+    const top = sctx.getImageData(0, 0, 16, 1).data;
+    const bot = sctx.getImageData(0, 15, 16, 1).data;
+    const pixels: Array<[number, number, number]> = [];
+    for (let i = 0; i < top.length; i += 4) pixels.push([top[i], top[i + 1], top[i + 2]]);
+    for (let i = 0; i < bot.length; i += 4) pixels.push([bot[i], bot[i + 1], bot[i + 2]]);
+    if (pixels.length === 0) return null;
+    const meanR = pixels.reduce((a, p) => a + p[0], 0) / pixels.length;
+    const meanG = pixels.reduce((a, p) => a + p[1], 0) / pixels.length;
+    const meanB = pixels.reduce((a, p) => a + p[2], 0) / pixels.length;
+    const variance =
+      pixels.reduce(
+        (acc, p) => acc + (p[0] - meanR) ** 2 + (p[1] - meanG) ** 2 + (p[2] - meanB) ** 2,
+        0
+      ) / (pixels.length * 3);
+    // Low border variance => solid/flat-edge bumper/endcard (green, white, black, navy, etc.)
+    if (Math.sqrt(variance) <= 22) {
+      return `rgb(${Math.round(meanR)}, ${Math.round(meanG)}, ${Math.round(meanB)})`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function drawOverlays(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -361,58 +403,72 @@ export function drawOverlays(
     const maxLineW = width * 0.92;
 
     if (project.captionStyle === 'bold-pop' || project.captionStyle === 'karaoke-amber') {
-      const lines: Array<Array<{ word: string; idx: number }>> = [];
-      let currentLine: Array<{ word: string; idx: number }> = [];
-      let lineStr = '';
+      // Generous inter-word gap so thick outer strokes + 1.12x active word scale NEVER collide!
+      const spaceW = ctx.measureText(' ').width;
+      const baseWordGap = Math.max(spaceW * 1.45, fontSize * 0.28);
+      const activeExtraPad = project.captionStyle === 'bold-pop' ? fontSize * 0.08 : 0;
+      const strokeWidth = Math.max(3.5, Math.round(fontSize * 0.16));
+
+      const wordWidths = words.map((w) => ctx.measureText(w).width);
+      const lines: Array<Array<{ word: string; idx: number; w: number }>> = [];
+      let currentLine: Array<{ word: string; idx: number; w: number }> = [];
+      let currentW = 0;
+
       words.forEach((word, idx) => {
-        const nextStr = lineStr ? `${lineStr} ${word}` : word;
-        if (ctx.measureText(nextStr).width > maxLineW && currentLine.length > 0) {
+        const w = wordWidths[idx];
+        const needed = currentLine.length === 0 ? w : baseWordGap + w;
+        if (currentW + needed > maxLineW && currentLine.length > 0) {
           lines.push(currentLine);
-          currentLine = [{ word, idx }];
-          lineStr = word;
+          currentLine = [{ word, idx, w }];
+          currentW = w;
         } else {
-          currentLine.push({ word, idx });
-          lineStr = nextStr;
+          currentLine.push({ word, idx, w });
+          currentW += needed;
         }
       });
       if (currentLine.length > 0) lines.push(currentLine);
 
-      const lineH = fontSize * 1.18;
+      const lineH = fontSize * 1.24;
       const startY = baseY - ((lines.length - 1) * lineH) / 2;
-      const spaceW = ctx.measureText(' ').width;
 
       lines.forEach((line, lIdx) => {
-        const fullW = ctx.measureText(line.map((it) => it.word).join(' ')).width;
-        let cx = (width - fullW) / 2;
+        const lineContentW = line.reduce((sum, item, pos) => {
+          const isActive = item.idx === activeWordIdx;
+          const extra = isActive ? activeExtraPad * 2 : 0;
+          return sum + item.w + extra + (pos > 0 ? baseWordGap : 0);
+        }, 0);
+        let cx = (width - lineContentW) / 2;
         const y = startY + lIdx * lineH;
-        line.forEach((item) => {
+        line.forEach((item, pos) => {
+          if (pos > 0) cx += baseWordGap;
           const isKw =
             activeSub.highlightWord &&
             item.word.toLowerCase().replace(/[^a-z0-9]/g, '') ===
               activeSub.highlightWord.toLowerCase().replace(/[^a-z0-9]/g, '');
           const isActive = item.idx === activeWordIdx;
           const isPassed = item.idx <= activeWordIdx;
+          const sidePad = isActive ? activeExtraPad : 0;
+          const drawX = cx + sidePad;
 
-          const wordW = ctx.measureText(item.word).width;
           ctx.save();
           ctx.textAlign = 'left';
           if (isActive && project.captionStyle === 'bold-pop') {
-            const pivotX = cx + wordW / 2;
-            const popScale = 1.12;
-            ctx.translate(pivotX, y - fontSize * 0.04);
+            const pivotX = drawX + item.w / 2;
+            const popScale = 1.1;
+            ctx.translate(pivotX, y - fontSize * 0.035);
             ctx.scale(popScale, popScale);
             ctx.translate(-pivotX, -y);
           }
           ctx.lineJoin = 'round';
           ctx.miterLimit = 2;
-          ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.22));
+          ctx.lineWidth = strokeWidth;
           ctx.strokeStyle = 'rgba(0,0,0,0.95)';
           ctx.shadowColor = isActive && project.captionStyle === 'bold-pop'
             ? 'rgba(255,217,61,0.38)'
             : 'rgba(0,0,0,0.95)';
-          ctx.shadowBlur = Math.max(5, Math.round(width * (isActive ? 0.015 : 0.01)));
+          ctx.shadowBlur = Math.max(5, Math.round(width * (isActive ? 0.014 : 0.01)));
           ctx.shadowOffsetY = 2;
-          ctx.strokeText(item.word, cx, y);
+          ctx.strokeText(item.word, drawX, y);
           ctx.fillStyle =
             project.captionStyle === 'bold-pop'
               ? isActive
@@ -423,9 +479,9 @@ export function drawOverlays(
               : isPassed
                 ? '#FF5A1F'
                 : 'rgba(255,255,255,0.75)';
-          ctx.fillText(item.word, cx, y);
+          ctx.fillText(item.word, drawX, y);
           ctx.restore();
-          cx += wordW + spaceW;
+          cx += item.w + sidePad * 2;
         });
       });
     } else if (project.captionStyle === 'box-highlight') {
@@ -599,6 +655,9 @@ export async function exportSequenceToVideo({
   blurCanvas.width = 160;
   blurCanvas.height = Math.max(90, Math.round((160 * dims.height) / dims.width));
   const blurCtx = blurCanvas.getContext('2d');
+  const edgeCanvas = document.createElement('canvas');
+  edgeCanvas.width = 16;
+  edgeCanvas.height = 16;
 
   // Snapshot buffer of the last frame of previous clip for genuine optical crossfade dissolve
   const prevFrameCanvas = document.createElement('canvas');
@@ -996,31 +1055,43 @@ export async function exportSequenceToVideo({
               clip.fitMode === 'fit-blur' ||
               (isBumperClip && Math.abs(srcAspect - dstAspect) > 0.06);
             if (useContain && blurCtx) {
-              blurCtx.save();
-              blurCtx.filter = 'blur(12px)';
-              blurCtx.drawImage(videoEl, -12, -12, blurCanvas.width + 24, blurCanvas.height + 24);
-              blurCtx.restore();
-              ctx.imageSmoothingEnabled = true;
-              ctx.imageSmoothingQuality = 'high';
-              const overscanW = dims.width * 1.14;
-              const overscanH = dims.height * 1.14;
-              ctx.drawImage(
-                blurCanvas,
-                (dims.width - overscanW) / 2,
-                (dims.height - overscanH) / 2,
-                overscanW,
-                overscanH
-              );
-              ctx.filter = 'none';
-              ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.14)' : 'rgba(0,0,0,0.32)';
-              ctx.fillRect(0, 0, dims.width, dims.height);
-              const barGrad = ctx.createLinearGradient(0, 0, 0, dims.height);
-              barGrad.addColorStop(0, 'rgba(0,0,0,0.34)');
-              barGrad.addColorStop(0.22, 'rgba(0,0,0,0)');
-              barGrad.addColorStop(0.78, 'rgba(0,0,0,0)');
-              barGrad.addColorStop(1, 'rgba(0,0,0,0.38)');
-              ctx.fillStyle = barGrad;
-              ctx.fillRect(0, 0, dims.width, dims.height);
+              const uniformEdge = isBumperClip ? sampleUniformEdgeColor(videoEl, edgeCanvas) : null;
+              if (uniformEdge) {
+                ctx.filter = 'none';
+                ctx.fillStyle = uniformEdge;
+                ctx.fillRect(0, 0, dims.width, dims.height);
+              } else {
+                blurCtx.save();
+                blurCtx.filter = 'blur(12px)';
+                blurCtx.drawImage(videoEl, -12, -12, blurCanvas.width + 24, blurCanvas.height + 24);
+                blurCtx.restore();
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+                const overscanW = dims.width * 1.14;
+                const overscanH = dims.height * 1.14;
+                ctx.drawImage(
+                  blurCanvas,
+                  (dims.width - overscanW) / 2,
+                  (dims.height - overscanH) / 2,
+                  overscanW,
+                  overscanH
+                );
+                ctx.filter = 'none';
+                if (!isBumperClip) {
+                  ctx.fillStyle = 'rgba(0,0,0,0.32)';
+                  ctx.fillRect(0, 0, dims.width, dims.height);
+                  const barGrad = ctx.createLinearGradient(0, 0, 0, dims.height);
+                  barGrad.addColorStop(0, 'rgba(0,0,0,0.34)');
+                  barGrad.addColorStop(0.22, 'rgba(0,0,0,0)');
+                  barGrad.addColorStop(0.78, 'rgba(0,0,0,0)');
+                  barGrad.addColorStop(1, 'rgba(0,0,0,0.38)');
+                  ctx.fillStyle = barGrad;
+                  ctx.fillRect(0, 0, dims.width, dims.height);
+                } else {
+                  ctx.fillStyle = 'rgba(0,0,0,0.06)';
+                  ctx.fillRect(0, 0, dims.width, dims.height);
+                }
+              }
               if (!isBumperClip && activeFilterString !== 'none') {
                 ctx.filter = activeFilterString;
               }

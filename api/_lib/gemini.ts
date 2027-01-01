@@ -370,6 +370,18 @@ export function formatMasterBriefDirectives(brief: Record<string, unknown>): str
   return lines.join('\n');
 }
 
+/**
+ * Removes bracketed/parenthesized non-speech stage directions (e.g. [tawa], [musik],
+ * (tertawa), [sfx], [silence]) that STT models occasionally emit alongside dialogue.
+ */
+export function stripStageDirections(text: string): string {
+  return text
+    .replace(/\[(?:tawa|tertawa|ketawa|musik|music|lagu|audio|sfx|sound|applause|tepuk\s*tangan|hening|silence|inaudible|tidak\s*terdengar|menghela\s*napas|napas|sigh|groan|laugh|laughter|giggle|chuckle|snicker|crying|menangis|noise|suara|bisik|terbatuk|batuk)[^\]]*\]/gi, ' ')
+    .replace(/\((?:tawa|tertawa|ketawa|musik|music|lagu|audio|sfx|sound|applause|tepuk\s*tangan|hening|silence|inaudible|tidak\s*terdengar|menghela\s*napas|napas|sigh|groan|laugh|laughter|giggle|chuckle|snicker|crying|menangis|noise|suara|bisik|terbatuk|batuk)[^)]*\)/gi, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 export function normalizeSubtitleRows(
   rawSubs: unknown,
   maxDuration: number,
@@ -382,7 +394,10 @@ export function normalizeSubtitleRows(
   for (const item of rawSubs) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as { start?: unknown; end?: unknown; text?: unknown; highlightWord?: unknown };
-    const cleanText = scrubServerText(String(obj.text ?? '').trim(), bannedWords)
+    const cleanText = scrubServerText(
+      stripStageDirections(String(obj.text ?? '').trim()),
+      bannedWords
+    )
       .replace(/^[\s.,!?;:\-–—]+|[\s\-–—]+$/g, '')
       .trim();
     if (!cleanText || !/[\p{L}\p{N}]/u.test(cleanText)) continue;
@@ -396,7 +411,9 @@ export function normalizeSubtitleRows(
     const end = Number.isFinite(rawEnd) ? Math.min(cap, rawEnd) : fallbackEnd;
     if (end <= start + 0.12) continue;
 
-    const highlightRaw = obj.highlightWord ? scrubServerText(String(obj.highlightWord).trim(), bannedWords) : '';
+    const highlightRaw = obj.highlightWord
+      ? scrubServerText(stripStageDirections(String(obj.highlightWord).trim()), bannedWords)
+      : '';
     rows.push({
       start: Number(start.toFixed(2)),
       end: Number(end.toFixed(2)),
@@ -608,9 +625,7 @@ export function ensureSubtitlePhraseQuality(
   maxDuration: number,
   bannedWords: string[] = []
 ): { rows: Array<{ start: number; end: number; text: string; highlightWord?: string }>; usedFallback: boolean } {
-  const cleanWords = verbatimTranscript
-    .replace(/\[(musik|music|tertawa|applause|sfx|hening|silence)\]/gi, ' ')
-    .replace(/\((musik|music|tertawa|applause|sfx)\)/gi, ' ')
+  const cleanWords = stripStageDirections(verbatimTranscript)
     .split(/\s+/)
     .map((w) => w.trim())
     .filter(Boolean);
@@ -623,6 +638,11 @@ export function ensureSubtitlePhraseQuality(
     (sum, r) => sum + r.text.trim().split(/\s+/).filter(Boolean).length,
     0
   );
+  // Never overwrite a valid multi-phrase PRO result when Tier 1 returned a short/garbled snippet
+  if (aligned.length > 0 && (cleanWords.length < 4 || alignedWordsCount >= cleanWords.length)) {
+    return { rows: aligned, usedFallback: false };
+  }
+
   const singleWordRows = aligned.filter(
     (r) => r.text.trim().split(/\s+/).filter(Boolean).length === 1
   ).length;
@@ -792,6 +812,24 @@ export function sanitizeScanResponse(
   const selectedConcept = parsed.selectedConcept
     ? scrubServerText(String(parsed.selectedConcept).trim(), bannedWords).slice(0, 100)
     : undefined;
+  const storyArc = parsed.storyArc
+    ? scrubServerText(String(parsed.storyArc).trim(), bannedWords).slice(0, 240)
+    : undefined;
+  const briefCompliance = Array.isArray(parsed.briefCompliance)
+    ? parsed.briefCompliance
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const o = item as Record<string, unknown>;
+          const rule = scrubServerText(String(o.rule ?? '').trim(), bannedWords).slice(0, 120);
+          if (!rule) return null;
+          const status: 'met' | 'warning' =
+            String(o.status ?? '').toLowerCase() === 'warning' ? 'warning' : 'met';
+          const note = scrubServerText(String(o.note ?? '').trim(), bannedWords).slice(0, 180);
+          return { rule, status, note };
+        })
+        .filter((x): x is { rule: string; status: 'met' | 'warning'; note: string } => Boolean(x))
+        .slice(0, 10)
+    : undefined;
 
   return {
     ...parsed,
@@ -806,6 +844,8 @@ export function sanitizeScanResponse(
     ...(scoreBreakdown ? { scoreBreakdown } : {}),
     ...(rawScoredHooks && rawScoredHooks.length > 0 ? { scoredHooks: rawScoredHooks } : {}),
     ...(selectedConcept ? { selectedConcept } : {}),
+    ...(storyArc ? { storyArc } : {}),
+    ...(briefCompliance && briefCompliance.length > 0 ? { briefCompliance } : {}),
   };
 }
 
