@@ -432,6 +432,65 @@ export function cleanSequentialDuplicateSubtitles(
   return out;
 }
 
+/**
+ * Returns indices of non-bumper body slots (>= minDurationSec) that have no
+ * subtitle overlapping them yet, preventing partial single-shot transcripts
+ * from leaving the rest of the timeline blank.
+ */
+export function findMissingSubtitleSlotIndices(
+  bodySlots: Array<{ seqStart: number; seqEnd: number }>,
+  existingSubs: Array<{ start: number; end: number; text: string }>,
+  minDurationSec = 1.8
+): number[] {
+  const validSubs = existingSubs.filter((s) => s.text.trim().length > 0 && s.end > s.start + 0.1);
+  const missing: number[] = [];
+  for (let i = 0; i < bodySlots.length; i++) {
+    const slot = bodySlots[i];
+    const dur = slot.seqEnd - slot.seqStart;
+    if (dur < minDurationSec) continue;
+    const covered = validSubs.some(
+      (s) => s.end > slot.seqStart + 0.15 && s.start < slot.seqEnd - 0.15
+    );
+    if (!covered) missing.push(i);
+  }
+  return missing;
+}
+
+/**
+ * Computes consistent subtitle vertical position (0..1) for both PreviewStage and Canvas export.
+ * When displaying a landscape video inside a vertical frame via fit-blur, gently anchors
+ * mid-lower subtitles cleanly beneath the sharp video frame so faces remain unobstructed.
+ */
+export function resolveSubtitleRenderY(
+  userPositionY: number,
+  opts: {
+    fitMode?: 'fill' | 'fit-blur';
+    isBumper?: boolean;
+    stageWidth: number;
+    stageHeight: number;
+    sourceWidth?: number;
+    sourceHeight?: number;
+  }
+): number {
+  const clamped = Math.max(0.18, Math.min(0.84, userPositionY));
+  if (opts.isBumper || opts.fitMode !== 'fit-blur') return clamped;
+  const stageW = Math.max(1, opts.stageWidth);
+  const stageH = Math.max(1, opts.stageHeight);
+  if (stageH <= stageW * 1.05) return clamped;
+  const srcW = opts.sourceWidth ?? 0;
+  const srcH = opts.sourceHeight ?? 0;
+  if (!srcW || !srcH || srcW <= srcH * 1.15) return clamped;
+  // Rendered video height fraction inside the vertical container
+  const videoHFrac = (stageW / stageH) / (srcW / srcH);
+  const bottomEdgeFrac = 0.5 + videoHFrac / 2;
+  const idealBelow = Math.min(0.79, bottomEdgeFrac + 0.065);
+  // Only shift down if the user's Y falls inside the lower half of the video frame
+  if (clamped >= 0.48 && clamped < idealBelow) {
+    return Number(idealBelow.toFixed(3));
+  }
+  return clamped;
+}
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

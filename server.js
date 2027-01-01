@@ -671,7 +671,8 @@ async function handleAnalyzeBrief(rawBody) {
     audioMimeType,
     durationSeconds,
     niche,
-    sourceTitle
+    sourceTitle,
+    subtitleOnly
   } = body ?? {};
   if (!brief || typeof brief !== "object") {
     return { status: 400, body: { error: "Data brief wajib diisi." } };
@@ -679,6 +680,7 @@ async function handleAnalyzeBrief(rawBody) {
   const briefObj = brief;
   const hasTranscript = typeof transcript === "string" && transcript.trim().length >= 10;
   const hasAudio = typeof audioBase64 === "string" && audioBase64.length > 100;
+  const isSubtitleOnly = Boolean(subtitleOnly) && hasAudio && !hasTranscript;
   if (!hasTranscript && !hasAudio) {
     return {
       status: 400,
@@ -704,11 +706,134 @@ async function handleAnalyzeBrief(rawBody) {
   const castList = formatCastList(briefObj.castList, 12);
   const maxHookPct = Number(briefObj.maxHookPercent) || 40;
   const masterDirectives = formatMasterBriefDirectives(briefObj);
+  const ai = getGeminiClient();
+  const audioBlock = hasAudio ? {
+    type: "audio",
+    mime_type: typeof audioMimeType === "string" && audioMimeType.startsWith("audio/") ? audioMimeType : "audio/wav",
+    data: audioBase64
+  } : null;
+  const isFatalAuthOrQuotaError = (err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    return msg.includes("GEMINI_API_KEY") || msg.includes("API_KEY") || msg.includes("PERMISSION_DENIED") || msg.includes("403");
+  };
+  if (isSubtitleOnly && audioBlock) {
+    const subSysInstruction = `Kamu transkriber subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate).
+Tugas: transkripsikan SEMUA dialog, panggilan nama, seru, dan ucapan nyata dari audio ke subtitle pendek gaya viral.
+Aturan ketat:
+- Pecah 2\u20134 kata per baris dengan timestamp detik presisi (start, end) dalam rentang 0 sampai ${maxDuration.toFixed(1)} detik.
+- Tetap transkripsikan dialog singkat atau ucapan yang terdengar di balik musik latar / speaker / gema ruangan (mis. panggilan "Kerani!", "Woi!", tawa berucap, kalimat pendek).
+- Isi highlightWord dengan 1 kata paling berdampak di baris tersebut (opsional).
+- Kembalikan [] HANYA jika audio benar-benar musik instrumental murni atau hening tanpa satu kata pun.
+- Jangan mengulang kata beruntun tanpa alasan dan jangan menyalin instruksi brief ke subtitle.`;
+    const subPrompt = `Klip: ${String(sourceTitle || "Video")} (${maxDuration.toFixed(1)} detik)
+Mode: ${String(briefObj.mode || niche || "universal")}
+${castList.length ? `Nama tokoh / istilah acuan (ejaan benar): ${castList.join(", ")}` : ""}
+Transkripsikan seluruh ucapan nyata dalam audio terlampir beserta timestamp start/end yang akurat.`;
+    const subFormat = {
+      type: "text",
+      mime_type: "application/json",
+      schema: {
+        type: "object",
+        properties: {
+          subtitles: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                start: { type: "number" },
+                end: { type: "number" },
+                text: { type: "string" },
+                highlightWord: { type: "string" }
+              },
+              required: ["start", "end", "text"]
+            }
+          }
+        },
+        required: ["subtitles"]
+      }
+    };
+    const subInputs = [audioBlock, { type: "text", text: subPrompt }];
+    let rawSubText = "";
+    let modelUsed = FAST_MODEL;
+    let firstErr = null;
+    try {
+      const fastRes = await withTimeout(
+        ai.interactions.create({
+          model: FAST_MODEL,
+          system_instruction: subSysInstruction,
+          input: subInputs,
+          generation_config: { thinking_level: "minimal" },
+          store: false,
+          response_format: subFormat
+        }),
+        18e3
+      );
+      rawSubText = fastRes.output_text ?? "";
+    } catch (err) {
+      if (isFatalAuthOrQuotaError(err)) throw err;
+      firstErr = err;
+      rawSubText = "";
+    }
+    let normalizedSubs = [];
+    if (rawSubText.trim()) {
+      try {
+        const parsedFast = JSON.parse(sanitizeJsonText(rawSubText));
+        normalizedSubs = normalizeSubtitleRows(parsedFast.subtitles, maxDuration, bannedWords);
+      } catch {
+        normalizedSubs = [];
+      }
+    }
+    if (normalizedSubs.length === 0) {
+      modelUsed = PRO_MODEL;
+      try {
+        const proRes = await withTimeout(
+          ai.interactions.create({
+            model: PRO_MODEL,
+            system_instruction: subSysInstruction,
+            input: subInputs,
+            generation_config: { thinking_level: "minimal" },
+            store: false,
+            response_format: subFormat
+          }),
+          22e3
+        );
+        const proText = proRes.output_text ?? "";
+        if (proText.trim()) {
+          const parsedPro = JSON.parse(sanitizeJsonText(proText));
+          normalizedSubs = normalizeSubtitleRows(parsedPro.subtitles, maxDuration, bannedWords);
+        }
+      } catch (err) {
+        if (isFatalAuthOrQuotaError(err)) throw err;
+        if (firstErr) throw firstErr;
+        throw err;
+      }
+    }
+    return {
+      status: 200,
+      body: {
+        summary: normalizedSubs.length > 0 ? `${normalizedSubs.length} baris subtitle diekstrak.` : "",
+        subtitles: normalizedSubs,
+        clips: [
+          {
+            title: String(sourceTitle || "Klip"),
+            startTime: 0,
+            endTime: Number(maxDuration.toFixed(2)),
+            hookText: "",
+            caption: "",
+            hashtags: [],
+            subtitles: normalizedSubs
+          }
+        ],
+        modelUsed,
+        latencyMs: Date.now() - t0
+      }
+    };
+  }
   const systemInstruction = `Kamu editor video vertikal profesional untuk semua niche clipping Indonesia (podcast, reaksi, film, gaming, affiliate, edukasi).
 Aturan ketat:
 - Durasi target ${minClip}-${maxClip} detik (maks total sumber ${Math.round(maxDuration)} detik, hook luar maks ${maxHookPct}%).
 - Hook pembuka maksimal 9 kata, tajam, dan WAJIB memuat kata kunci wajib di brief bila ditentukan.
-- Field subtitles: HANYA isi jika ada transkrip dialog/audio nyata. Pecah per 2\u20134 kata per baris agar ritme cepat gaya TikTok/Reels dengan timestamp detik (start/end) yang presisi sesuai audio nyata dan tidak melewati ${maxDuration.toFixed(1)} detik. Isi highlightWord dengan 1 kata paling berdampak di baris itu. Jika tidak ada dialog jelas, kembalikan array kosong []. JANGAN mengarang subtitle dan JANGAN menaruh instruksi brief ke subtitle!
+- Field subtitles: transkripsikan dialog/ucapan nyata (termasuk panggilan singkat atau dialog di balik musik latar). Pecah per 2\u20134 kata per baris agar ritme cepat gaya TikTok/Reels dengan timestamp detik (start/end) presisi dan tidak melewati ${maxDuration.toFixed(1)} detik. Isi highlightWord dengan 1 kata paling berdampak. Kembalikan [] hanya jika benar-benar tidak ada ucapan sama sekali.
 - Masukkan pesan promosi wajib (bila ada), hashtag wajib (${requiredHashtags.join(", ") || "bebas"}) & CTA wajib (${String(briefObj.requiredCta || "bebas")}) di caption.
 - Hindari kata/tag terlarang: ${bannedWords.join(", ") || "tidak ada"}.`;
   const promptText = `Campaign: ${String(briefObj.title || "-")}
@@ -724,67 +849,81 @@ ${hasTranscript ? `
 Transkrip / Catatan:
 ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio terlampir ke subtitle pendek 2\u20134 kata dengan timestamp detik presisi."}`;
   const inputBlocks = [];
-  if (hasAudio) {
-    inputBlocks.push({
-      type: "audio",
-      mime_type: typeof audioMimeType === "string" && audioMimeType.startsWith("audio/") ? audioMimeType : "audio/wav",
-      data: audioBase64
-    });
-  }
+  if (audioBlock) inputBlocks.push(audioBlock);
   inputBlocks.push({ type: "text", text: promptText });
-  const analyzeModel = hasAudio ? PRO_MODEL : FAST_MODEL;
-  const ai = getGeminiClient();
-  const interaction = await withTimeout(
-    ai.interactions.create({
-      model: analyzeModel,
-      system_instruction: systemInstruction,
-      input: inputBlocks,
-      // Use 'low' thinking on audio for sharper timestamps; 'minimal' on text for sub-second speed
-      generation_config: { thinking_level: hasAudio ? "low" : "minimal" },
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            summary: { type: "string" },
-            clips: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  title: { type: "string" },
-                  startTime: { type: "number" },
-                  endTime: { type: "number" },
-                  hookText: { type: "string" },
-                  caption: { type: "string" },
-                  hashtags: { type: "array", items: { type: "string" } },
-                  subtitles: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      properties: {
-                        start: { type: "number" },
-                        end: { type: "number" },
-                        text: { type: "string" },
-                        highlightWord: { type: "string" }
-                      },
-                      required: ["start", "end", "text"]
-                    }
-                  }
-                },
-                required: ["title", "hookText", "caption", "hashtags", "subtitles"]
+  const analyzeFormat = {
+    type: "text",
+    mime_type: "application/json",
+    schema: {
+      type: "object",
+      properties: {
+        summary: { type: "string" },
+        clips: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              startTime: { type: "number" },
+              endTime: { type: "number" },
+              hookText: { type: "string" },
+              caption: { type: "string" },
+              hashtags: { type: "array", items: { type: "string" } },
+              subtitles: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    start: { type: "number" },
+                    end: { type: "number" },
+                    text: { type: "string" },
+                    highlightWord: { type: "string" }
+                  },
+                  required: ["start", "end", "text"]
+                }
               }
-            }
-          },
-          required: ["summary", "clips"]
+            },
+            required: ["title", "hookText", "caption", "hashtags", "subtitles"]
+          }
         }
-      }
-    }),
-    hasAudio ? 48e3 : 18e3
-  );
-  const rawText = interaction.output_text ?? "";
+      },
+      required: ["summary", "clips"]
+    }
+  };
+  let analyzeModel = hasAudio ? PRO_MODEL : FAST_MODEL;
+  let rawText = "";
+  try {
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: analyzeModel,
+        system_instruction: systemInstruction,
+        input: inputBlocks,
+        generation_config: { thinking_level: "minimal" },
+        store: false,
+        response_format: analyzeFormat
+      }),
+      hasAudio ? 22e3 : 18e3
+    );
+    rawText = interaction.output_text ?? "";
+  } catch (err) {
+    if (!hasAudio || isFatalAuthOrQuotaError(err)) throw err;
+    rawText = "";
+  }
+  if (!rawText.trim() && hasAudio) {
+    analyzeModel = FAST_MODEL;
+    const fastInteraction = await withTimeout(
+      ai.interactions.create({
+        model: FAST_MODEL,
+        system_instruction: systemInstruction,
+        input: inputBlocks,
+        generation_config: { thinking_level: "minimal" },
+        store: false,
+        response_format: analyzeFormat
+      }),
+      18e3
+    );
+    rawText = fastInteraction.output_text ?? "";
+  }
   if (!rawText.trim()) {
     return { status: 502, body: { error: "Respons Gemini kosong. Silakan coba ulangi." } };
   }

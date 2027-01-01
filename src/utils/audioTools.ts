@@ -180,21 +180,32 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+const decodedAudioCache = new WeakMap<File, Promise<AudioBuffer>>();
+
 async function decodeFileAudioBuffer(file: File): Promise<AudioBuffer> {
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const ctx = new AudioCtx();
-  try {
-    const raw = await file.arrayBuffer();
-    return await ctx.decodeAudioData(raw);
-  } catch {
-    throw new Error(
-      'File ini tidak memiliki trek suara yang bisa dibaca browser (atau format audio tidak didukung).'
-    );
-  } finally {
-    await ctx.close().catch(() => {});
-  }
+  const cached = decodedAudioCache.get(file);
+  if (cached) return cached;
+
+  const promise = (async () => {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    try {
+      const raw = await file.arrayBuffer();
+      return await ctx.decodeAudioData(raw);
+    } catch {
+      decodedAudioCache.delete(file);
+      throw new Error(
+        'File ini tidak memiliki trek suara yang bisa dibaca browser (atau format audio tidak didukung).'
+      );
+    } finally {
+      await ctx.close().catch(() => {});
+    }
+  })();
+
+  decodedAudioCache.set(file, promise);
+  return promise;
 }
 
 /**

@@ -502,7 +502,7 @@ export async function exportSequenceWebCodecsMp4({
             overscanH
           );
           ctx.filter = 'none';
-          ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.08)' : 'rgba(0,0,0,0.16)';
+          ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.10)';
           ctx.fillRect(0, 0, dims.width, dims.height);
           if (!isBumperClip && gradeMeta.cssFilter !== 'none') ctx.filter = gradeMeta.cssFilter;
           const maxHFactor = isBumperClip ? 1 : 0.94;
@@ -512,7 +512,27 @@ export async function exportSequenceWebCodecsMp4({
             zoomFactor;
           const fw = videoEl.videoWidth * scale;
           const fh = videoEl.videoHeight * scale;
-          ctx.drawImage(videoEl, (dims.width - fw) / 2, (dims.height - fh) / 2, fw, fh);
+          const fxPos = (dims.width - fw) / 2;
+          const fyPos = (dims.height - fh) / 2;
+          if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
+            ctx.save();
+            ctx.filter = 'none';
+            ctx.shadowColor = 'rgba(0,0,0,0.55)';
+            ctx.shadowBlur = Math.round(dims.width * 0.035);
+            ctx.shadowOffsetY = Math.round(dims.height * 0.008);
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(fxPos, fyPos, fw, fh);
+            ctx.restore();
+          }
+          ctx.drawImage(videoEl, fxPos, fyPos, fw, fh);
+          if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
+            ctx.save();
+            ctx.filter = 'none';
+            ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+            ctx.lineWidth = Math.max(1.5, Math.round(dims.width * 0.002));
+            ctx.strokeRect(fxPos, fyPos, fw, fh);
+            ctx.restore();
+          }
         } else {
           drawCover(
             ctx,
@@ -570,7 +590,10 @@ export async function exportSequenceWebCodecsMp4({
         hasPrevFrame = true;
       }
 
-      drawOverlays(ctx, dims.width, dims.height, project, clip, seqTime, totalDuration);
+      drawOverlays(ctx, dims.width, dims.height, project, clip, seqTime, totalDuration, {
+        width: videoEl.videoWidth || asset?.width,
+        height: videoEl.videoHeight || asset?.height,
+      });
 
       if (!isBumperClip && project.showProgressBar) {
         const pRatio = Math.max(0, Math.min(1, seqTime / Math.max(0.1, totalDuration)));

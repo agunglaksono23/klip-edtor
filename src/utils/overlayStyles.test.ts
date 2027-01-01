@@ -4,9 +4,11 @@ import {
   chunkSubtitlesForViral,
   cleanSequentialDuplicateSubtitles,
   enforceBriefCaption,
+  findMissingSubtitleSlotIndices,
   getDefaultFontsForMode,
   OVERLAY_FONTS,
   parseSrtContent,
+  resolveSubtitleRenderY,
   scrubBannedWords,
 } from './overlayStyles';
 import type { CampaignBrief, ClippingMode } from '../types/clip';
@@ -143,3 +145,40 @@ test('cleanSequentialDuplicateSubtitles collapses echo repetitions and chunkSubt
   );
   assert.equal(shortSplit.length, 1, 'Should keep 0.9s line whole instead of flashing 0.45s fragments');
 });
+
+test('findMissingSubtitleSlotIndices detects uncovered body clips after partial single-shot transcripts', () => {
+  const slots = [
+    { seqStart: 0, seqEnd: 6 },
+    { seqStart: 6, seqEnd: 7.2 }, // tiny <1.8s beat ignored
+    { seqStart: 7.2, seqEnd: 16 },
+    { seqStart: 16, seqEnd: 24 },
+  ];
+  const subs = [{ start: 0.4, end: 5.5, text: 'Kerani masuk sekarang' }];
+  const missing = findMissingSubtitleSlotIndices(slots, subs, 1.8);
+  assert.deepEqual(missing, [2, 3]);
+});
+
+test('resolveSubtitleRenderY keeps landscape fit-blur subtitles cleanly below video frame in 9:16', () => {
+  const yFitBlur = resolveSubtitleRenderY(0.62, {
+    fitMode: 'fit-blur',
+    isBumper: false,
+    stageWidth: 1080,
+    stageHeight: 1920,
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+  });
+  // Centered 16:9 in 9:16 ends at ~0.658; subtitle should sit cleanly below it (~0.723)
+  assert.ok(yFitBlur > 0.7 && yFitBlur <= 0.79, `Expected yFitBlur in (0.7, 0.79], got ${yFitBlur}`);
+
+  // Full-bleed vertical fill clip keeps exact user Y
+  const yFill = resolveSubtitleRenderY(0.62, {
+    fitMode: 'fill',
+    isBumper: false,
+    stageWidth: 1080,
+    stageHeight: 1920,
+    sourceWidth: 1080,
+    sourceHeight: 1920,
+  });
+  assert.equal(yFill, 0.62);
+});
+

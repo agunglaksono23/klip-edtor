@@ -1022,6 +1022,27 @@ export const InspectorPanel = memo(function InspectorPanel({
                 </div>
               </div>
 
+              {(project.suppressSubtitlesForBaked ||
+                project.clips.some((c) => c.category !== 'bumper' && Boolean(c.hasBakedSubtitles))) && (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[#FF5A1F]/40 bg-[#FF5A1F]/10 px-2 py-1.5 text-[10.5px] leading-snug text-[#FFD7C7]">
+                  <span>Sebagian subtitle disembunyikan (anti tumpang tindih).</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateProject({
+                        suppressSubtitlesForBaked: false,
+                        clips: project.clips.map((c) =>
+                          c.category === 'bumper' ? c : { ...c, hasBakedSubtitles: false }
+                        ),
+                      })
+                    }
+                    className="shrink-0 whitespace-nowrap rounded bg-[#FF5A1F] px-2 py-0.5 font-semibold text-[#0B0C0E] hover:bg-[#FF7340]"
+                  >
+                    Tampilkan
+                  </button>
+                </div>
+              )}
+
               {srtNotice && (
                 <p className="text-[10.5px] leading-snug text-[#4ADE80]" role="status">
                   {srtNotice}

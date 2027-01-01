@@ -12,6 +12,7 @@ import {
   computeHookFontPx,
   computeSubtitleFontPx,
   getOverlayFontCanvas,
+  resolveSubtitleRenderY,
 } from './overlayStyles';
 import {
   computeBgmDuckMultiplier,
@@ -137,7 +138,8 @@ export function drawOverlays(
   project: SequenceProject,
   clip: TimelineClip,
   seqTime: number,
-  totalDuration: number
+  totalDuration: number,
+  sourceDims?: { width?: number; height?: number }
 ) {
   // Keep mandatory bumper ending 100% clean & unobstructed
   if (clip.category === 'bumper' && project.suppressOverlaysOnBumper) {
@@ -332,7 +334,16 @@ export function drawOverlays(
       : activeSub.text.trim();
     const words = subTextRaw.split(/\s+/).filter(Boolean);
     const activeWordIdx = getActiveWordIndex(activeSub, seqTime);
-    const baseY = height * Math.max(0.18, Math.min(0.84, project.subtitlePositionY));
+    const baseY =
+      height *
+      resolveSubtitleRenderY(project.subtitlePositionY, {
+        fitMode: clip.fitMode,
+        isBumper: clip.category === 'bumper',
+        stageWidth: width,
+        stageHeight: height,
+        sourceWidth: sourceDims?.width,
+        sourceHeight: sourceDims?.height,
+      });
     const fontSize = Math.round(
       computeSubtitleFontPx(width, height, project.subtitleFont ?? 'poppins', project.subtitleSize)
     );
@@ -969,7 +980,7 @@ export async function exportSequenceToVideo({
                 overscanH
               );
               ctx.filter = 'none';
-              ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.08)' : 'rgba(0,0,0,0.16)';
+              ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.10)';
               ctx.fillRect(0, 0, dims.width, dims.height);
               if (!isBumperClip && gradeMeta.cssFilter !== 'none') {
                 ctx.filter = gradeMeta.cssFilter;
@@ -983,7 +994,27 @@ export async function exportSequenceToVideo({
                 ) * zoomFactor;
               const fw = videoEl.videoWidth * scale;
               const fh = videoEl.videoHeight * scale;
-              ctx.drawImage(videoEl, (dims.width - fw) / 2, (dims.height - fh) / 2, fw, fh);
+              const fxPos = (dims.width - fw) / 2;
+              const fyPos = (dims.height - fh) / 2;
+              if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
+                ctx.save();
+                ctx.filter = 'none';
+                ctx.shadowColor = 'rgba(0,0,0,0.55)';
+                ctx.shadowBlur = Math.round(dims.width * 0.035);
+                ctx.shadowOffsetY = Math.round(dims.height * 0.008);
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(fxPos, fyPos, fw, fh);
+                ctx.restore();
+              }
+              ctx.drawImage(videoEl, fxPos, fyPos, fw, fh);
+              if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
+                ctx.save();
+                ctx.filter = 'none';
+                ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+                ctx.lineWidth = Math.max(1.5, Math.round(dims.width * 0.002));
+                ctx.strokeRect(fxPos, fyPos, fw, fh);
+                ctx.restore();
+              }
             } else {
               drawCover(
                 ctx,
@@ -1041,7 +1072,10 @@ export async function exportSequenceToVideo({
             hasPrevFrame = true;
           }
 
-          drawOverlays(ctx, dims.width, dims.height, project, clip, seqTime, totalDuration);
+          drawOverlays(ctx, dims.width, dims.height, project, clip, seqTime, totalDuration, {
+            width: videoEl.videoWidth || asset?.width,
+            height: videoEl.videoHeight || asset?.height,
+          });
 
           // Animated retention progress bar
           if (!isBumperClip && project.showProgressBar) {

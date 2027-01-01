@@ -36,6 +36,7 @@ import {
   chunkSubtitlesForViral,
   cleanSequentialDuplicateSubtitles,
   enforceBriefCaption,
+  findMissingSubtitleSlotIndices,
   parseSrtContent,
   readJsonSafe,
   scrubBannedWords,
@@ -1342,11 +1343,12 @@ export default function App() {
         .reduce((sum, c) => sum + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)), 0);
 
       let collectedSubs: RawTimedSubtitle[] = [];
-      let hookCandidate = '';
-      let captionCandidate = '';
       let totalLatencyMs: number | undefined;
       let usedChunked = false;
+      let lastSubErr: string | null = null;
 
+      const slots = buildSequenceSlots(project.clips);
+      const bodySlots = slots.filter((s) => s.clip.category !== 'bumper');
       const preferSingleShot = totalUniqueBytes <= 85 * 1024 * 1024 && bodyDurSec <= 55;
       if (preferSingleShot) {
         try {
@@ -1364,50 +1366,58 @@ export default function App() {
               durationSeconds: extracted.durationSec,
               niche: activeBrief.mode,
               sourceTitle: project.title,
+              subtitleOnly: true,
             }),
           });
           const res = await readJsonSafe<{
+            subtitles?: Array<Record<string, unknown>>;
             clips?: Array<Record<string, unknown>>;
             latencyMs?: number;
           }>(response);
           if (res.ok && res.data) {
             totalLatencyMs = res.data.latencyMs;
             const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
-            hookCandidate = String(firstClip?.hookText || '');
-            captionCandidate = String(firstClip?.caption || '');
-            const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+            const aiSubs = Array.isArray(res.data.subtitles)
+              ? res.data.subtitles
+              : Array.isArray(firstClip?.subtitles)
+                ? firstClip.subtitles
+                : [];
             collectedSubs = aiSubs.map((s: Record<string, unknown>, i: number) => ({
               start: Math.max(0, Number(s.start) || i * 2.5),
               end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
               text: String(s.text || ''),
               highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
             }));
+          } else if (!res.ok) {
+            lastSubErr = res.error || 'Subtitle server gagal diproses.';
           }
-        } catch {
-          // Fall through cleanly to chunked per-clip extraction
+        } catch (err) {
+          lastSubErr = err instanceof Error ? err.message : 'Ekstraksi audio gabungan gagal.';
         }
       }
 
-      if (collectedSubs.length === 0) {
+      // Check per-slot coverage so partial single-shot transcripts never leave later clips blank
+      const missingIndices =
+        collectedSubs.length === 0
+          ? bodySlots.map((_, idx) => idx)
+          : findMissingSubtitleSlotIndices(bodySlots, collectedSubs, 1.8);
+
+      if (missingIndices.length > 0) {
         usedChunked = true;
-        const slots = buildSequenceSlots(project.clips);
-        const bodySlots = slots.filter(
-          (s) => s.clip.category !== 'bumper' && !s.clip.hasBakedSubtitles
-        );
         let failedClips = 0;
-        for (let idx = 0; idx < bodySlots.length; idx++) {
-          const slot = bodySlots[idx];
+        for (let pos = 0; pos < missingIndices.length; pos++) {
+          const slot = bodySlots[missingIndices[pos]];
           const asset = assets.find((a) => a.id === slot.clip.assetId);
           if (!asset) continue;
           setAnalyzeStatus(
-            `Mengekstrak subtitle per klip (${idx + 1}/${bodySlots.length}): ${slot.clip.title}...`
+            `Mengekstrak subtitle per klip (${pos + 1}/${missingIndices.length}): ${slot.clip.title}...`
           );
           try {
             const clipWav = await extractSingleClipAudioWavBase64(
               asset.file,
               slot.clip.startTime,
               slot.clip.endTime,
-              40
+              45
             );
             const response = await fetch('/api/analyze-brief', {
               method: 'POST',
@@ -1419,17 +1429,24 @@ export default function App() {
                 durationSeconds: clipWav.durationSec,
                 niche: activeBrief.mode,
                 sourceTitle: slot.clip.title,
+                subtitleOnly: true,
               }),
             });
-            const res = await readJsonSafe<{ clips?: Array<Record<string, unknown>> }>(response);
+            const res = await readJsonSafe<{
+              subtitles?: Array<Record<string, unknown>>;
+              clips?: Array<Record<string, unknown>>;
+            }>(response);
             if (!res.ok || !res.data) {
               failedClips++;
+              lastSubErr = res.error || lastSubErr;
               continue;
             }
             const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
-            if (!hookCandidate && firstClip?.hookText) hookCandidate = String(firstClip.hookText);
-            if (!captionCandidate && firstClip?.caption) captionCandidate = String(firstClip.caption);
-            const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+            const aiSubs = Array.isArray(res.data.subtitles)
+              ? res.data.subtitles
+              : Array.isArray(firstClip?.subtitles)
+                ? firstClip.subtitles
+                : [];
             const rawRows: RawTimedSubtitle[] = aiSubs.map((s: Record<string, unknown>, i: number) => ({
               start: Math.max(0, Number(s.start) || i * 2),
               end: Math.max(0.6, Number(s.end) || (i + 1) * 2),
@@ -1439,42 +1456,49 @@ export default function App() {
             collectedSubs.push(
               ...offsetSubtitleSegments(rawRows, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
             );
-          } catch {
+          } catch (err) {
             failedClips++;
+            lastSubErr = err instanceof Error ? err.message : lastSubErr;
           }
         }
         if (collectedSubs.length === 0 && failedClips > 0) {
           throw new Error(
-            'Gagal memproses audio di semua klip. Pastikan AI server aktif dan file memiliki trek suara.'
+            lastSubErr ||
+              'Gagal memproses audio di semua klip. Pastikan AI server aktif dan file memiliki trek suara.'
           );
         }
       }
 
       if (collectedSubs.length === 0) {
-        setAnalyzeStatus('Tidak terdeteksi dialog ucapan yang jelas pada audio timeline ini.');
+        setAnalyzeStatus(
+          lastSubErr
+            ? `Subtitle belum berhasil: ${lastSubErr}`
+            : 'Tidak terdeteksi dialog ucapan yang jelas pada audio timeline ini.'
+        );
         return;
       }
 
-      const mappedSubs = collectedSubs.map((s, i) => ({
-        id: `sub-wav-${Date.now()}-${i}`,
-        start: s.start,
-        end: s.end,
-        text: s.text,
-        highlightWord: s.highlightWord,
-      }));
-      const viralSubs = chunkSubtitlesForViral(mappedSubs, 3);
+      const cleanedSubs = cleanSequentialDuplicateSubtitles(
+        collectedSubs
+          .sort((a, b) => a.start - b.start)
+          .map((s, i) => ({
+            id: `sub-wav-${Date.now()}-${i}`,
+            start: s.start,
+            end: s.end,
+            text: s.text,
+            highlightWord: s.highlightWord,
+          }))
+      );
+      const viralSubs = chunkSubtitlesForViral(cleanedSubs, 3);
 
+      // User explicitly clicked "Buat Subtitle dari Audio": ALWAYS unhide subtitles immediately!
       setProject((prev) => {
         recordHistory(prev);
         return {
           ...prev,
-          hookText:
-            prev.hookText.trim() ||
-            scrubBannedWords(hookCandidate, activeBrief.bannedWords).clean,
-          showHookBanner: prev.showHookBanner || Boolean(hookCandidate),
-          caption: enforceBriefCaption(
-            prev.caption.trim() || captionCandidate,
-            activeBrief
+          suppressSubtitlesForBaked: false,
+          clips: prev.clips.map((c) =>
+            c.category === 'bumper' ? c : { ...c, hasBakedSubtitles: false }
           ),
           // Preserve user's chosen captionStyle & subtitleFont!
           subtitles: viralSubs,
@@ -1487,7 +1511,7 @@ export default function App() {
             ? ' (mode per-klip)'
             : '';
       setAnalyzeStatus(
-        `${viralSubs.length} baris subtitle pendek dibuat sinkron timeline${lat}.`
+        `${viralSubs.length} baris subtitle pendek dibuat & langsung ditampilkan${lat}.`
       );
     } catch (err) {
       setAnalyzeError(
@@ -1866,11 +1890,20 @@ export default function App() {
                 durationSeconds: clipWav.durationSec,
                 niche: effectiveBrief.mode,
                 sourceTitle: cand.name,
+                subtitleOnly: true,
               }),
             });
-            const preParsed = await readJsonSafe<{ clips?: Array<Record<string, unknown>> }>(preRes);
+            const preParsed = await readJsonSafe<{
+              subtitles?: Array<Record<string, unknown>>;
+              clips?: Array<Record<string, unknown>>;
+            }>(preRes);
             const firstPre = preParsed.ok && Array.isArray(preParsed.data?.clips) ? preParsed.data.clips[0] : null;
-            const rawSubs = Array.isArray(firstPre?.subtitles) ? firstPre.subtitles : [];
+            const rawSubs =
+              preParsed.ok && Array.isArray(preParsed.data?.subtitles)
+                ? preParsed.data.subtitles
+                : Array.isArray(firstPre?.subtitles)
+                  ? firstPre.subtitles
+                  : [];
             const cleanedRows: RawTimedSubtitle[] = rawSubs
               .map((s: Record<string, unknown>) => ({
                 start: Math.max(0, Number(s.start) || 0),
@@ -2177,8 +2210,33 @@ export default function App() {
         );
         let rawCollected: RawTimedSubtitle[] = [];
 
-        // Fast single-shot extraction only when files are light & compact
-        if (uniqueBodyBytes <= 85 * 1024 * 1024 && bodyDuration <= 55) {
+        // Reuse Audio-First cache immediately for any body slot already transcribed!
+        for (const slot of bodySlots) {
+          const cached = perClipTranscriptRef.current.get(slot.clip.assetId);
+          const coverHit =
+            cached &&
+            cached.filter((r) => r.end > slot.clip.startTime && r.start < slot.clip.endTime - 0.1);
+          if (coverHit && coverHit.length > 0 && slot.clip.endTime <= 50) {
+            const shifted = coverHit.map((r) => ({
+              ...r,
+              start: r.start - slot.clip.startTime,
+              end: r.end - slot.clip.startTime,
+            }));
+            rawCollected.push(
+              ...offsetSubtitleSegments(shifted, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
+            );
+          }
+        }
+
+        const missingAfterCache = findMissingSubtitleSlotIndices(bodySlots, rawCollected, 1.8);
+
+        // Fast single-shot extraction only when cache didn't cover everything and files are light
+        if (
+          missingAfterCache.length > 0 &&
+          rawCollected.length === 0 &&
+          uniqueBodyBytes <= 85 * 1024 * 1024 &&
+          bodyDuration <= 55
+        ) {
           try {
             setFullAutoStageText('5/5 Gemini Audio AI mengekstrak subtitle presisi...');
             const extracted = await extractClipSequenceAudioWavBase64(framedClips, workingAssets, 95);
@@ -2192,9 +2250,11 @@ export default function App() {
                 durationSeconds: extracted.durationSec,
                 niche: effectiveBrief.mode,
                 sourceTitle: framedClips[0]?.title || project.title,
+                subtitleOnly: true,
               }),
             });
             const subParsed = await readJsonSafe<{
+              subtitles?: Array<Record<string, unknown>>;
               clips?: Array<Record<string, unknown>>;
             }>(subRes);
             if (!subParsed.ok) {
@@ -2203,7 +2263,11 @@ export default function App() {
               const firstClip = Array.isArray(subParsed.data?.clips)
                 ? subParsed.data.clips[0]
                 : null;
-              const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+              const aiSubs = Array.isArray(subParsed.data?.subtitles)
+                ? subParsed.data.subtitles
+                : Array.isArray(firstClip?.subtitles)
+                  ? firstClip.subtitles
+                  : [];
               rawCollected = aiSubs.map((s: Record<string, unknown>, i: number) => ({
                 start: Math.max(0, Number(s.start) || i * 2.5),
                 end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
@@ -2217,32 +2281,16 @@ export default function App() {
           }
         }
 
-        // Reliable per-clip fallback (handles 220+ MB projects, reuses Audio-First cache & retries once!)
-        if (rawCollected.length === 0 && bodySlots.length > 0) {
-          subtitleAiErrorMsg = null;
+        // Fill EVERY remaining uncovered body slot directly (never leave partial clips blank!)
+        const missingIndices = findMissingSubtitleSlotIndices(bodySlots, rawCollected, 1.8);
+        if (missingIndices.length > 0) {
           let failedSubClips = 0;
-          for (let i = 0; i < bodySlots.length; i++) {
-            const slot = bodySlots[i];
+          for (let pos = 0; pos < missingIndices.length; pos++) {
+            const slot = bodySlots[missingIndices[pos]];
             const asset = workingAssets.find((a) => a.id === slot.clip.assetId);
             if (!asset) continue;
-            // Reuse Audio-First pre-transcript rows when they cover this cut (up to 50s)
-            const cached = perClipTranscriptRef.current.get(asset.id);
-            const coverHit =
-              cached &&
-              cached.filter((r) => r.end > slot.clip.startTime && r.start < slot.clip.endTime - 0.1);
-            if (coverHit && coverHit.length > 0 && slot.clip.endTime <= 50) {
-              const shifted = coverHit.map((r) => ({
-                ...r,
-                start: r.start - slot.clip.startTime,
-                end: r.end - slot.clip.startTime,
-              }));
-              rawCollected.push(
-                ...offsetSubtitleSegments(shifted, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
-              );
-              continue;
-            }
             setFullAutoStageText(
-              `5/5 Subtitle per klip (${i + 1}/${bodySlots.length}): ${slot.clip.title}...`
+              `5/5 Subtitle per klip (${pos + 1}/${missingIndices.length}): ${slot.clip.title}...`
             );
             let clipRows: RawTimedSubtitle[] = [];
             try {
@@ -2263,14 +2311,22 @@ export default function App() {
                     durationSeconds: clipWav.durationSec,
                     niche: effectiveBrief.mode,
                     sourceTitle: slot.clip.title,
+                    subtitleOnly: true,
                   }),
                 });
                 const subParsed = await readJsonSafe<{
+                  subtitles?: Array<Record<string, unknown>>;
                   clips?: Array<Record<string, unknown>>;
                 }>(subRes);
-                if (subParsed.ok && Array.isArray(subParsed.data?.clips)) {
-                  const firstClip = subParsed.data.clips[0];
-                  const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+                if (subParsed.ok && subParsed.data) {
+                  const firstClip = Array.isArray(subParsed.data.clips)
+                    ? subParsed.data.clips[0]
+                    : null;
+                  const aiSubs = Array.isArray(subParsed.data.subtitles)
+                    ? subParsed.data.subtitles
+                    : Array.isArray(firstClip?.subtitles)
+                      ? firstClip.subtitles
+                      : [];
                   clipRows = aiSubs.map((s: Record<string, unknown>, j: number) => ({
                     start: Math.max(0, Number(s.start) || j * 2),
                     end: Math.max(0.6, Number(s.end) || (j + 1) * 2),
@@ -2300,13 +2356,15 @@ export default function App() {
 
         if (rawCollected.length > 0) {
           const cleaned = cleanSequentialDuplicateSubtitles(
-            rawCollected.map((s, i) => ({
-              id: `sub-auto-${Date.now()}-${i}`,
-              start: s.start,
-              end: s.end,
-              text: s.text,
-              highlightWord: s.highlightWord,
-            }))
+            rawCollected
+              .sort((a, b) => a.start - b.start)
+              .map((s, i) => ({
+                id: `sub-auto-${Date.now()}-${i}`,
+                start: s.start,
+                end: s.end,
+                text: s.text,
+                highlightWord: s.highlightWord,
+              }))
           );
           nextSubs = chunkSubtitlesForViral(cleaned, 3);
         } else if (subtitleAiErrorMsg) {

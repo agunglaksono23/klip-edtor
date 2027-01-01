@@ -41,6 +41,7 @@ import {
   computeHookFontPx,
   computeSubtitleFontPx,
   getOverlayFontCanvas,
+  resolveSubtitleRenderY,
 } from '../utils/overlayStyles';
 import {
   computeBgmDuckMultiplier,
@@ -1188,7 +1189,8 @@ export function PreviewStage({
       )}
 
       {/* Guard strip when AI Vision detected baked-in subtitles in source footage */}
-      {project.suppressSubtitlesForBaked && project.subtitles.length > 0 && (
+      {(project.suppressSubtitlesForBaked || Boolean(activeClip?.hasBakedSubtitles)) &&
+        project.subtitles.length > 0 && (
         <div
           data-testid="baked-subtitle-guard"
           role="status"
@@ -1199,7 +1201,14 @@ export function PreviewStage({
           </span>
           <button
             type="button"
-            onClick={() => onUpdateProject({ suppressSubtitlesForBaked: false })}
+            onClick={() =>
+              onUpdateProject({
+                suppressSubtitlesForBaked: false,
+                clips: project.clips.map((c) =>
+                  c.category === 'bumper' ? c : { ...c, hasBakedSubtitles: false }
+                ),
+              })
+            }
             className="shrink-0 whitespace-nowrap rounded bg-[#2A303E] px-2 py-0.5 font-medium text-[#F4F5F7] hover:bg-[#384054]"
           >
             Tetap tampilkan
@@ -1251,13 +1260,13 @@ export function PreviewStage({
                   width={48}
                   height={84}
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 h-full w-full scale-115 opacity-80 blur-[14px]"
+                  className="pointer-events-none absolute inset-0 h-full w-full scale-115 opacity-90 blur-[16px]"
                   style={{ imageRendering: 'auto' }}
                 />
                 <div
                   aria-hidden="true"
                   className={`pointer-events-none absolute inset-0 ${
-                    isBumperClip ? 'bg-black/8' : 'bg-black/16'
+                    isBumperClip ? 'bg-black/6' : 'bg-black/10'
                   }`}
                 />
               </>
@@ -1590,7 +1599,18 @@ export function PreviewStage({
             {activeSub && activeSub.text.trim() && (
               <div
                 className="pointer-events-none absolute inset-x-3 z-20 flex -translate-y-1/2 justify-center text-center"
-                style={{ top: `${Math.round(project.subtitlePositionY * 100)}%` }}
+                style={{
+                  top: `${Math.round(
+                    resolveSubtitleRenderY(project.subtitlePositionY, {
+                      fitMode: activeClip?.fitMode,
+                      isBumper: isBumperClip,
+                      stageWidth: stageSize.width,
+                      stageHeight: stageSize.height,
+                      sourceWidth: activeAsset?.width,
+                      sourceHeight: activeAsset?.height,
+                    }) * 100
+                  )}%`,
+                }}
               >
                 {project.captionStyle === 'box-highlight' ? (
                   <p
