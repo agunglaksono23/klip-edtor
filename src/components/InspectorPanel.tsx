@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -7,32 +7,27 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  CopyPlus,
   ExternalLink,
-  FileUp,
   Flame,
   Focus,
   Layers,
   Loader2,
   Music,
-  Plus,
   Scissors,
   Search,
   Sparkles,
-  Trash2,
   Volume2,
   Wand2,
   ZoomIn,
 } from 'lucide-react';
 import type {
   CampaignBrief,
-  CaptionStyle,
   ColorGradeId,
   OverlayFontId,
   SequenceProject,
   SfxKind,
   SfxPackId,
-  SubtitleSegment,
-  SubtitleSize,
   TimelineClip,
   TransitionId,
   ViralStylePresetId,
@@ -55,8 +50,9 @@ import {
 import { playLiveSfx } from '../utils/sfxEngine';
 import { CUE_ROLE_META, formatCueStamp } from '../utils/cueSheetEngine';
 import { scoreHookText } from '../utils/localSmartAnalyzer';
+import { SubtitleEditorTab } from './SubtitleEditorTab';
 
-type InspectorTab = 'edit' | 'ai' | 'check';
+type InspectorTab = 'edit' | 'sub' | 'ai' | 'check';
 
 interface InspectorPanelProps {
   project: SequenceProject;
@@ -89,6 +85,10 @@ interface InspectorPanelProps {
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
   onApplyViralPreset: (presetId: ViralStylePresetId) => void;
   onSaveToQueue: () => void;
+  onSaveAsNewDraft?: () => void;
+  selectedSubtitleId?: string | null;
+  subtitleFocusNonce?: number;
+  onSelectSubtitle?: (subId: string | null) => void;
   onSeekToTime?: (seqTime: number) => void;
   selectedClip?: TimelineClip | null;
   onUpdateClip?: (clipId: string, patch: Partial<TimelineClip>) => void;
@@ -116,19 +116,6 @@ const SFX_PREVIEW_BUTTONS: Array<{ kind: SfxKind; label: string }> = [
   { kind: 'pop', label: 'Pop' },
   { kind: 'glitch', label: 'Glitch' },
   { kind: 'riser', label: 'Riser' },
-];
-
-const CAPTION_PRESETS: Array<{ id: CaptionStyle; label: string; sampleClass: string }> = [
-  { id: 'bold-pop', label: 'Hormozi', sampleClass: 'font-black text-[#FFD93D]' },
-  { id: 'karaoke-amber', label: 'Karaoke', sampleClass: 'font-bold text-[#FF5A1F]' },
-  { id: 'box-highlight', label: 'Kotak', sampleClass: 'rounded bg-black px-1.5 py-0.5 text-white' },
-  { id: 'clean-editorial', label: 'Bersih', sampleClass: 'font-semibold text-white' },
-];
-
-const SIZE_OPTIONS: Array<{ id: SubtitleSize; label: string }> = [
-  { id: 'sm', label: 'S' },
-  { id: 'md', label: 'M' },
-  { id: 'lg', label: 'L' },
 ];
 
 export const InspectorPanel = memo(function InspectorPanel({
@@ -162,6 +149,10 @@ export const InspectorPanel = memo(function InspectorPanel({
   onUpdateProject,
   onApplyViralPreset,
   onSaveToQueue,
+  onSaveAsNewDraft,
+  selectedSubtitleId,
+  subtitleFocusNonce,
+  onSelectSubtitle,
   onSeekToTime,
   selectedClip,
   onUpdateClip,
@@ -184,9 +175,14 @@ export const InspectorPanel = memo(function InspectorPanel({
   const [hookSuggestions, setHookSuggestions] = useState<string[]>([]);
   const [hookLatency, setHookLatency] = useState<number | null>(null);
   const [hookError, setHookError] = useState<string | null>(null);
-  const [srtNotice, setSrtNotice] = useState<string | null>(null);
   const [trendHint, setTrendHint] = useState<string>('');
-  const srtInputRef = useRef<HTMLInputElement>(null);
+
+  // Auto-open the dedicated Sub tab whenever user clicks a subtitle bar on the Timeline
+  useEffect(() => {
+    if (subtitleFocusNonce && subtitleFocusNonce > 0) {
+      setTab('sub');
+    }
+  }, [subtitleFocusNonce]);
 
   const compliance = useMemo(
     () => validateProjectAgainstBrief(project, brief),
@@ -206,31 +202,6 @@ export const InspectorPanel = memo(function InspectorPanel({
     } catch {
       // Ignore
     }
-  };
-
-  const handleAddSubtitle = () => {
-    const start = Number(Math.max(0, getCurrentPlayhead()).toFixed(1));
-    const seg: SubtitleSegment = {
-      id: `sub-${Date.now()}`,
-      start,
-      end: Number((start + 3).toFixed(1)),
-      text: 'Teks subtitle baru',
-    };
-    onUpdateProject({
-      subtitles: [...project.subtitles, seg].sort((a, b) => a.start - b.start),
-    });
-  };
-
-  const handleUpdateSubtitle = (id: string, patch: Partial<SubtitleSegment>) => {
-    onUpdateProject({
-      subtitles: project.subtitles.map((s) => (s.id === id ? { ...s, ...patch } : s)),
-    });
-  };
-
-  const handleDeleteSubtitle = (id: string) => {
-    onUpdateProject({
-      subtitles: project.subtitles.filter((s) => s.id !== id),
-    });
   };
 
   const handleGenerateHooks = async () => {
@@ -260,22 +231,37 @@ export const InspectorPanel = memo(function InspectorPanel({
     <aside className="flex flex-col border-t border-[#232730] bg-[#111317] lg:h-full lg:overflow-hidden lg:border-l lg:border-t-0">
       {/* Minimal Underline Tabs */}
       <div
-        className="flex h-10 shrink-0 items-center border-b border-[#232730] px-2"
+        className="flex h-10 shrink-0 items-center border-b border-[#232730] px-1.5"
         role="tablist"
-        aria-label="Inspektor edit dan AI"
+        aria-label="Inspektor edit, subtitle, dan AI"
       >
         <button
           type="button"
           role="tab"
           aria-selected={tab === 'edit'}
           onClick={() => setTab('edit')}
-          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-xs font-semibold transition-colors ${
+          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-[11.5px] font-semibold transition-colors ${
             tab === 'edit' ? 'text-[#F4F5F7]' : 'text-[#6E7685] hover:text-[#D4D8E0]'
           }`}
         >
           Edit
           {tab === 'edit' && (
-            <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
+            <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          data-testid="inspector-tab-sub"
+          aria-selected={tab === 'sub'}
+          onClick={() => setTab('sub')}
+          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-[11.5px] font-semibold transition-colors ${
+            tab === 'sub' ? 'text-[#F4F5F7]' : 'text-[#6E7685] hover:text-[#D4D8E0]'
+          }`}
+        >
+          Sub{project.subtitles.length > 0 ? ` (${project.subtitles.length})` : ''}
+          {tab === 'sub' && (
+            <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
           )}
         </button>
         <button
@@ -283,13 +269,13 @@ export const InspectorPanel = memo(function InspectorPanel({
           role="tab"
           aria-selected={tab === 'ai'}
           onClick={() => setTab('ai')}
-          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-xs font-semibold transition-colors ${
+          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-[11.5px] font-semibold transition-colors ${
             tab === 'ai' ? 'text-[#F4F5F7]' : 'text-[#6E7685] hover:text-[#D4D8E0]'
           }`}
         >
-          AI Cepat
+          AI
           {tab === 'ai' && (
-            <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
+            <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
           )}
         </button>
         <button
@@ -297,13 +283,13 @@ export const InspectorPanel = memo(function InspectorPanel({
           role="tab"
           aria-selected={tab === 'check'}
           onClick={() => setTab('check')}
-          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-xs font-semibold transition-colors ${
+          className={`relative flex h-full flex-1 items-center justify-center whitespace-nowrap text-[11.5px] font-semibold transition-colors ${
             tab === 'check' ? 'text-[#F4F5F7]' : 'text-[#6E7685] hover:text-[#D4D8E0]'
           }`}
         >
           Cek {compliance.passedCount}/{compliance.totalCount}
           {tab === 'check' && (
-            <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
+            <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-t bg-[#FF5A1F]" />
           )}
         </button>
       </div>
@@ -812,87 +798,16 @@ export const InspectorPanel = memo(function InspectorPanel({
               />
             </div>
 
-            {/* Subtitle Style, Font & Vertical Position */}
-            <div className="space-y-2 border-t border-[#232730] pt-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#F4F5F7]">Subtitle & Gaya</span>
-                <span className="font-mono text-[10px] text-[#9CA3B0] tabular-nums">
-                  Y {Math.round(project.subtitlePositionY * 100)}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0.22}
-                max={0.82}
-                step={0.02}
-                value={project.subtitlePositionY}
-                onChange={(e) => onUpdateProject({ subtitlePositionY: Number(e.target.value) })}
-                aria-label="Posisi vertikal subtitle"
-                className="studio-slider w-full"
-              />
-              <div className="grid grid-cols-2 gap-1.5">
-                {CAPTION_PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => onUpdateProject({ captionStyle: p.id })}
-                    className={`rounded-md border px-2 py-1.5 text-center transition-colors ${
-                      project.captionStyle === p.id
-                        ? 'border-[#FF5A1F] bg-[#1D1614]'
-                        : 'border-[#232730] bg-[#181B21] hover:border-[#3A4150]'
-                    }`}
-                  >
-                    <span className={`block text-[11px] ${p.sampleClass}`}>Aa</span>
-                    <span className="mt-0.5 block text-[10px] text-[#9CA3B0]">{p.label}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <select
-                  aria-label="Font Subtitle"
-                  value={project.subtitleFont ?? 'poppins'}
-                  onChange={(e) =>
-                    onUpdateProject({ subtitleFont: e.target.value as OverlayFontId })
-                  }
-                  className="min-w-0 flex-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1 text-[11px] text-[#F4F5F7] focus:border-[#FF5A1F] focus:outline-none"
-                >
-                  {OVERLAY_FONT_LIST.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-                <div className="flex shrink-0 items-center rounded-md bg-[#0B0C0E] p-0.5">
-                  {SIZE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => onUpdateProject({ subtitleSize: opt.id })}
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                        (project.subtitleSize ?? 'md') === opt.id
-                          ? 'bg-[#252A34] text-[#F4F5F7]'
-                          : 'text-[#6E7685] hover:text-[#D4D8E0]'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateProject({ subtitleUppercase: !project.subtitleUppercase })
-                  }
-                  className={`shrink-0 rounded-md border px-1.5 py-1 font-mono text-[10px] font-semibold ${
-                    project.subtitleUppercase
-                      ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
-                      : 'border-[#232730] bg-[#181B21] text-[#6E7685]'
-                  }`}
-                  title="Huruf besar semua (gaya Hormozi)"
-                >
-                  AA
-                </button>
-              </div>
+            {/* Quick Jump to dedicated Subtitle Editor Tab */}
+            <div className="border-t border-[#232730] pt-3">
+              <button
+                type="button"
+                onClick={() => setTab('sub')}
+                className="flex w-full items-center justify-between rounded-lg border border-[#2A2F3A] bg-[#181B21] px-3 py-2 text-left text-xs font-semibold text-[#F4F5F7] hover:border-[#FF5A1F]"
+              >
+                <span>Edit Subtitle & Gaya ({project.subtitles.length})</span>
+                <span className="font-mono text-[10px] text-[#FF8A5C]">Buka →</span>
+              </button>
             </div>
 
             {/* Label & CTA */}
@@ -947,174 +862,26 @@ export const InspectorPanel = memo(function InspectorPanel({
                 />
                 Sembunyikan teks di klip Ending / Bumper
               </label>
-              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[#9CA3B0]">
-                <input
-                  type="checkbox"
-                  checked={Boolean(project.suppressSubtitlesForBaked)}
-                  onChange={(e) =>
-                    onUpdateProject({ suppressSubtitlesForBaked: e.target.checked })
-                  }
-                  className="accent-[#FF5A1F]"
-                />
-                Anti tumpang tindih (sembunyikan subtitle tambahan)
-              </label>
-            </div>
-
-            {/* Subtitle List + .SRT Import + 3-Word Viral Chunker */}
-            <div className="space-y-2 border-t border-[#232730] pt-3">
-              <input
-                ref={srtInputRef}
-                type="file"
-                accept=".srt,.vtt,text/plain"
-                className="hidden"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (!file) return;
-                  try {
-                    const text = await file.text();
-                    const res = onImportSrt(text);
-                    setSrtNotice(
-                      res.count > 0
-                        ? `${res.count} baris subtitle .SRT diimpor & disesuaikan gayanya.`
-                        : 'File .SRT kosong atau format waktunya belum sesuai.'
-                    );
-                  } catch {
-                    setSrtNotice('Gagal membaca file .SRT.');
-                  }
-                }}
-              />
-              <div className="flex items-center justify-between gap-1">
-                <h2 className="text-xs font-semibold text-[#F4F5F7]">
-                  Subtitle ({project.subtitles.length})
-                </h2>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => srtInputRef.current?.click()}
-                    className="inline-flex items-center gap-1 rounded border border-[#2A2F3A] bg-[#181B21] px-1.5 py-0.5 text-[10px] font-medium text-[#D4D8E0] hover:border-[#FF5A1F]"
-                    title="Impor subtitle .SRT yang sudah diedit"
-                  >
-                    <FileUp className="h-3 w-3 text-[#FF5A1F]" aria-hidden="true" />
-                    .SRT
-                  </button>
-                  {project.subtitles.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = onChunkSubtitles();
-                        setSrtNotice(`Dipecah jadi ${next} potongan pendek (maks 3 kata).`);
-                      }}
-                      className="rounded border border-[#2A2F3A] bg-[#181B21] px-1.5 py-0.5 text-[10px] font-medium text-[#D4D8E0] hover:border-[#FF5A1F]"
-                      title="Pecah jadi 2–3 kata gaya viral Hormozi"
-                    >
-                      3 Kata
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleAddSubtitle}
-                    className="inline-flex items-center gap-0.5 rounded border border-[#2A2F3A] bg-[#181B21] px-1.5 py-0.5 text-[10px] font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
-                  >
-                    <Plus className="h-3 w-3" aria-hidden="true" />
-                    Baru
-                  </button>
-                </div>
-              </div>
-
-              {(project.suppressSubtitlesForBaked ||
-                project.clips.some((c) => c.category !== 'bumper' && Boolean(c.hasBakedSubtitles))) && (
-                <div className="flex items-center justify-between gap-2 rounded-md border border-[#FF5A1F]/40 bg-[#FF5A1F]/10 px-2 py-1.5 text-[10.5px] leading-snug text-[#FFD7C7]">
-                  <span>Sebagian subtitle disembunyikan (anti tumpang tindih).</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateProject({
-                        suppressSubtitlesForBaked: false,
-                        clips: project.clips.map((c) =>
-                          c.category === 'bumper' ? c : { ...c, hasBakedSubtitles: false }
-                        ),
-                      })
-                    }
-                    className="shrink-0 whitespace-nowrap rounded bg-[#FF5A1F] px-2 py-0.5 font-semibold text-[#0B0C0E] hover:bg-[#FF7340]"
-                  >
-                    Tampilkan
-                  </button>
-                </div>
-              )}
-
-              {srtNotice && (
-                <p className="text-[10.5px] leading-snug text-[#4ADE80]" role="status">
-                  {srtNotice}
-                </p>
-              )}
-
-              {project.subtitles.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onUpdateProject({ subtitles: [] });
-                    setSrtNotice(null);
-                  }}
-                  className="text-[10.5px] text-[#9CA3B0] hover:text-[#EF4444]"
-                >
-                  Hapus semua subtitle
-                </button>
-              )}
-
-              {project.subtitles.length === 0 ? (
-                <p className="text-[11px] leading-relaxed text-[#6E7685]">
-                  Kosongkan bila video asli sudah ada subtitle agar tidak bertumpuk, atau impor file .SRT.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {project.subtitles.map((seg) => (
-                    <div key={seg.id} className="space-y-1.5 rounded-md bg-[#181B21] p-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1 font-mono text-[11px] tabular-nums">
-                          <input
-                            type="number"
-                            step={0.5}
-                            min={0}
-                            value={seg.start}
-                            onChange={(e) =>
-                              handleUpdateSubtitle(seg.id, { start: Number(e.target.value) || 0 })
-                            }
-                            className="w-11 rounded bg-[#0B0C0E] px-1 py-0.5 text-[#F4F5F7]"
-                          />
-                          <span className="text-[#6E7685]">–</span>
-                          <input
-                            type="number"
-                            step={0.5}
-                            min={0}
-                            value={seg.end}
-                            onChange={(e) =>
-                              handleUpdateSubtitle(seg.id, { end: Number(e.target.value) || 0 })
-                            }
-                            className="w-11 rounded bg-[#0B0C0E] px-1 py-0.5 text-[#F4F5F7]"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSubtitle(seg.id)}
-                          aria-label={`Hapus subtitle ${seg.text}`}
-                          className="text-[#6E7685] hover:text-[#EF4444]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                      <textarea
-                        rows={2}
-                        value={seg.text}
-                        onChange={(e) => handleUpdateSubtitle(seg.id, { text: e.target.value })}
-                        className="w-full resize-none rounded bg-[#0B0C0E] px-2 py-1 text-xs text-[#F4F5F7] focus:outline-none focus:ring-1 focus:ring-[#FF5A1F]"
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
           </div>
+        )}
+
+        {tab === 'sub' && (
+          <SubtitleEditorTab
+            project={project}
+            isExtractingAudio={isExtractingAudio}
+            analyzeStatus={analyzeStatus}
+            analyzeError={analyzeError}
+            selectedSubtitleId={selectedSubtitleId}
+            subtitleFocusNonce={subtitleFocusNonce}
+            getCurrentPlayhead={getCurrentPlayhead}
+            onSelectSubtitle={onSelectSubtitle}
+            onSeekToTime={onSeekToTime}
+            onAutoSubtitleFromAudio={onAutoSubtitleFromAudio}
+            onImportSrt={onImportSrt}
+            onChunkSubtitles={onChunkSubtitles}
+            onUpdateProject={onUpdateProject}
+          />
         )}
 
         {tab === 'ai' && (
@@ -1657,6 +1424,19 @@ export const InspectorPanel = memo(function InspectorPanel({
 
         {tab === 'check' && (
           <div className="space-y-4">
+            <section className="space-y-1.5">
+              <label className="block text-[10.5px] font-semibold text-[#9CA3B0]">
+                Nama Proyek / Draft
+              </label>
+              <input
+                type="text"
+                value={project.title}
+                onChange={(e) => onUpdateProject({ title: e.target.value })}
+                placeholder="Mis. MSB3 POV Bossman v1"
+                className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs text-[#F4F5F7] placeholder:text-[#525866] focus:border-[#FF5A1F] focus:outline-none"
+              />
+            </section>
+
             <section className="space-y-2">
               <div className="flex items-baseline justify-between gap-2">
                 <h2 className="text-[11px] font-semibold text-[#9CA3B0]">
@@ -1723,18 +1503,34 @@ export const InspectorPanel = memo(function InspectorPanel({
               </section>
             )}
 
-            <button
-              type="button"
-              onClick={() => {
-                onSaveToQueue();
-                setSavedNotice(true);
-                setTimeout(() => setSavedNotice(false), 1800);
-              }}
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#2A2F3A] bg-[#181B21] px-3 py-2 text-xs font-semibold text-[#F4F5F7] hover:border-[#FF5A1F]"
-            >
-              <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
-              {savedNotice ? 'Tersimpan ke Antrean' : 'Simpan ke Antrean'}
-            </button>
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  onSaveToQueue();
+                  setSavedNotice(true);
+                  setTimeout(() => setSavedNotice(false), 1800);
+                }}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#FF5A1F]/60 bg-[#FF5A1F]/15 px-3 py-2 text-xs font-semibold text-[#FFB094] hover:bg-[#FF5A1F]/25"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                {savedNotice ? 'Tersimpan ke Draft' : 'Simpan Draft'}
+              </button>
+              {onSaveAsNewDraft && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSaveAsNewDraft();
+                    setSavedNotice(true);
+                    setTimeout(() => setSavedNotice(false), 1800);
+                  }}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#2A2F3A] bg-[#181B21] px-3 py-1.5 text-[11px] font-medium text-[#D4D8E0] hover:border-[#FF5A1F]"
+                >
+                  <CopyPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Duplikat Jadi Draft Baru
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

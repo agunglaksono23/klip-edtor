@@ -223,6 +223,10 @@ export default function App() {
     createInitialProject(INITIAL_BRIEFS[0])
   );
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [selectedSubtitleId, setSelectedSubtitleId] = useState<string | null>(null);
+  const [subtitleFocusNonce, setSubtitleFocusNonce] = useState<number>(0);
+  const [draftSavedPulse, setDraftSavedPulse] = useState<boolean>(false);
+  const [draftToast, setDraftToast] = useState<string | null>(null);
 
   const playheadRefValue = useRef(0);
   const playbackBusyRef = useRef(false);
@@ -1293,12 +1297,99 @@ export default function App() {
     };
   }, [assets, project.hookText, project.title, activeBrief]);
 
+  const showDraftToast = useCallback((msg: string) => {
+    setDraftToast(msg);
+    window.setTimeout(() => {
+      setDraftToast((prev) => (prev === msg ? null : prev));
+    }, 2400);
+  }, []);
+
   const handleSaveToQueue = useCallback(() => {
     setQueue((prev) => {
       const exists = prev.some((q) => q.id === project.id);
       return exists ? prev.map((q) => (q.id === project.id ? project : q)) : [project, ...prev];
     });
-  }, [project]);
+    setDraftSavedPulse(true);
+    window.setTimeout(() => setDraftSavedPulse(false), 1800);
+    showDraftToast(`Draft "${project.title}" tersimpan.`);
+  }, [project, showDraftToast]);
+
+  const handleSaveAsNewDraft = useCallback(() => {
+    const now = Date.now();
+    const baseName = project.title.replace(/\s*\(Salinan(?:\s+\d+)?\)$/i, '').trim() || 'Klip Baru';
+    const copy: SequenceProject = {
+      ...project,
+      id: `proj-${now}`,
+      title: `${baseName} (Salinan)`,
+      createdAt: now,
+    };
+    setQueue((prev) => [copy, ...prev]);
+    setProject(copy);
+    setDraftSavedPulse(true);
+    window.setTimeout(() => setDraftSavedPulse(false), 1800);
+    showDraftToast(`Salinan "${copy.title}" dibuat & dibuka.`);
+  }, [project, showDraftToast]);
+
+  const handleNewProject = useCallback(
+    (saveCurrentFirst: boolean) => {
+      if (saveCurrentFirst && project.clips.length > 0) {
+        setQueue((prev) => {
+          const exists = prev.some((q) => q.id === project.id);
+          return exists ? prev.map((q) => (q.id === project.id ? project : q)) : [project, ...prev];
+        });
+      }
+      const fresh = createInitialProject(activeBrief);
+      pastRef.current = [];
+      futureRef.current = [];
+      setHistoryMeta({ canUndo: false, canRedo: false });
+      setProject(fresh);
+      setSelectedClipId(null);
+      setSelectedSubtitleId(null);
+      setPacingNotice(null);
+      setAutoEditNotice(null);
+      setAnalyzeStatus(null);
+      setAnalyzeError(null);
+      setSeekCommand({ seqTime: 0, nonce: Date.now() });
+      setActiveView('studio');
+      showDraftToast(
+        saveCurrentFirst && project.clips.length > 0
+          ? 'Draft disimpan · proyek baru siap (bahan video tetap ada).'
+          : 'Proyek baru siap (bahan video tetap ada).'
+      );
+    },
+    [project, activeBrief, showDraftToast]
+  );
+
+  const handleDuplicateDraft = useCallback(
+    (source: SequenceProject) => {
+      const now = Date.now();
+      const baseName = source.title.replace(/\s*\(Salinan(?:\s+\d+)?\)$/i, '').trim() || 'Klip Baru';
+      const copy: SequenceProject = {
+        ...source,
+        id: `proj-${now}`,
+        title: `${baseName} (Salinan)`,
+        createdAt: now,
+      };
+      setQueue((prev) => [copy, ...prev]);
+      showDraftToast(`Draft "${copy.title}" diduplikasi.`);
+    },
+    [showDraftToast]
+  );
+
+  const handleRenameDraft = useCallback(
+    (projectId: string, newTitle: string) => {
+      const clean = newTitle.trim();
+      if (!clean) return;
+      setQueue((prev) => prev.map((q) => (q.id === projectId ? { ...q, title: clean } : q)));
+      setProject((prev) => (prev.id === projectId ? { ...prev, title: clean } : prev));
+    },
+    []
+  );
+
+  const handleFocusSubtitleFromTimeline = useCallback((subId: string) => {
+    setSelectedSubtitleId(subId);
+    setSubtitleFocusNonce(Date.now());
+  }, []);
 
   const handleSaveHookVariantsToQueue = useCallback(
     (hooks: string[]) => {
@@ -2697,9 +2788,23 @@ export default function App() {
         activeView={activeView}
         onSelectView={setActiveView}
         onOpenExport={() => setExportOpen(true)}
+        onSaveDraft={handleSaveToQueue}
+        onSaveAsNewDraft={handleSaveAsNewDraft}
+        onNewProject={handleNewProject}
+        draftSavedPulse={draftSavedPulse}
         queueCount={queue.length}
         hasActiveClip={project.clips.length > 0}
       />
+
+      {draftToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed right-4 bottom-4 z-50 rounded-lg border border-[#4ADE80]/50 bg-[#111317]/95 px-3 py-2 text-xs font-medium text-[#86EFAC] shadow-xl"
+        >
+          {draftToast}
+        </div>
+      )}
 
       {activeView === 'studio' && (
         <div className="grid flex-1 grid-cols-1 lg:min-h-0 lg:grid-cols-[276px_minmax(0,1fr)_288px] xl:grid-cols-[288px_minmax(0,1fr)_300px]">
@@ -2760,6 +2865,8 @@ export default function App() {
               onUndo={handleUndo}
               onRedo={handleRedo}
               onCommitHistory={handleCommitHistory}
+              selectedSubtitleId={selectedSubtitleId}
+              onSelectSubtitle={handleFocusSubtitleFromTimeline}
             />
           </div>
 
@@ -2795,6 +2902,10 @@ export default function App() {
               onUpdateProject={handleUpdateProject}
               onApplyViralPreset={handleApplyViralPreset}
               onSaveToQueue={handleSaveToQueue}
+              onSaveAsNewDraft={handleSaveAsNewDraft}
+              selectedSubtitleId={selectedSubtitleId}
+              subtitleFocusNonce={subtitleFocusNonce}
+              onSelectSubtitle={setSelectedSubtitleId}
               onSeekToTime={handleSeekToSeq}
               selectedClip={selectedClip}
               onUpdateClip={handleUpdateClip}
@@ -2842,16 +2953,23 @@ export default function App() {
             brief={activeBrief}
             allBriefs={briefs}
             assets={assets}
+            activeProjectId={project.id}
             hasActiveClips={project.clips.length > 0}
+            onNewProject={() => handleNewProject(true)}
+            onDuplicateDraft={handleDuplicateDraft}
+            onRenameDraft={handleRenameDraft}
             onGenerateBatch={(count) => {
               if (project.clips.length === 0) return;
               const variants = generateBatchVariations(project, assets, activeBrief, count);
               setQueue((prev) => [...variants, ...prev]);
+              showDraftToast(`${variants.length} variasi batch disimpan ke Draft.`);
             }}
             onOpenInStudio={(proj) => {
               const matchedBrief = briefs.find((b) => b.id === proj.briefId);
               if (matchedBrief) setActiveBrief(matchedBrief);
               setProject(normalizeLoadedProject(proj));
+              setSelectedSubtitleId(null);
+              setSeekCommand({ seqTime: 0, nonce: Date.now() });
               setActiveView('studio');
             }}
             onRemoveFromQueue={(id) => setQueue((prev) => prev.filter((q) => q.id !== id))}

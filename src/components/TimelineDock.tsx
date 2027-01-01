@@ -56,6 +56,8 @@ interface TimelineDockProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onCommitHistory?: () => void;
+  selectedSubtitleId?: string | null;
+  onSelectSubtitle?: (subId: string) => void;
 }
 
 const CLIP_ACCENTS: Record<string, { bar: string; bg: string; label: string }> = {
@@ -98,6 +100,8 @@ export const TimelineDock = memo(function TimelineDock({
   onUndo,
   onRedo,
   onCommitHistory,
+  selectedSubtitleId,
+  onSelectSubtitle,
 }: TimelineDockProps) {
   const lanesRef = useRef<HTMLDivElement | null>(null);
   const scrubbingRef = useRef(false);
@@ -118,6 +122,7 @@ export const TimelineDock = memo(function TimelineDock({
     origStart: number;
     origEnd: number;
     pxPerSec: number;
+    moved: boolean;
   } | null>(null);
   const [, setIsScrubbing] = useState(false);
 
@@ -268,6 +273,7 @@ export const TimelineDock = memo(function TimelineDock({
       origStart,
       origEnd,
       pxPerSec: Math.max(1, rect.width / totalDuration),
+      moved: false,
     };
   };
 
@@ -275,6 +281,10 @@ export const TimelineDock = memo(function TimelineDock({
     const drag = subDragRef.current;
     if (!drag) return;
     e.stopPropagation();
+    if (Math.abs(e.clientX - drag.startX) >= 4) {
+      drag.moved = true;
+    }
+    if (!drag.moved) return;
     const deltaSec = (e.clientX - drag.startX) / drag.pxPerSec;
     const minLen = 0.4;
     let nextStart = drag.origStart;
@@ -300,13 +310,18 @@ export const TimelineDock = memo(function TimelineDock({
   };
 
   const handleSubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!subDragRef.current) return;
+    const drag = subDragRef.current;
+    if (!drag) return;
     e.stopPropagation();
     subDragRef.current = null;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // Ignore
+    }
+    if (!drag.moved) {
+      onSeek(drag.origStart);
+      onSelectSubtitle?.(drag.subId);
     }
   };
 
@@ -609,16 +624,21 @@ export const TimelineDock = memo(function TimelineDock({
               project.subtitles.map((seg) => {
                 const l = (seg.start / totalDuration) * 100;
                 const w = Math.max(2.4, ((seg.end - seg.start) / totalDuration) * 100);
+                const isSubSelected = selectedSubtitleId === seg.id;
                 return (
                   <div
                     key={seg.id}
-                    title={`${seg.text} (${seg.start.toFixed(1)}s–${seg.end.toFixed(1)}s) · Geser untuk sinkron`}
+                    title={`${seg.text} (${seg.start.toFixed(1)}s–${seg.end.toFixed(1)}s) · Klik untuk edit, geser untuk sinkron`}
                     style={{ left: `${l}%`, width: `${Math.min(100 - l, w)}%` }}
                     onPointerDown={(e) => handleSubPointerDown(e, seg.id, seg.start, seg.end, 'move')}
                     onPointerMove={handleSubPointerMove}
                     onPointerUp={handleSubPointerUp}
                     onPointerCancel={handleSubPointerUp}
-                    className="group absolute inset-y-0.5 z-10 flex cursor-grab items-center overflow-hidden rounded-sm border border-transparent bg-[#2A2F3A] px-1.5 text-[9px] text-[#E2E8F0] hover:border-[#FF5A1F]/70 hover:bg-[#323947] active:cursor-grabbing"
+                    className={`group absolute inset-y-0.5 z-10 flex cursor-pointer items-center overflow-hidden rounded-sm border px-1.5 text-[9px] active:cursor-grabbing ${
+                      isSubSelected
+                        ? 'border-[#FF5A1F] bg-[#3A241A] text-[#FFD7C7] z-20'
+                        : 'border-transparent bg-[#2A2F3A] text-[#E2E8F0] hover:border-[#FF5A1F]/70 hover:bg-[#323947]'
+                    }`}
                   >
                     <div
                       onPointerDown={(e) => handleSubPointerDown(e, seg.id, seg.start, seg.end, 'left')}

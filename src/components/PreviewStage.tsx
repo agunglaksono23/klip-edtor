@@ -82,6 +82,8 @@ interface PreviewStageProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onCommitHistory?: () => void;
+  selectedSubtitleId?: string | null;
+  onSelectSubtitle?: (subId: string) => void;
 }
 
 const ASPECT_OPTIONS: AspectRatio[] = ['9:16', '4:5', '1:1', '16:9'];
@@ -130,6 +132,8 @@ export function PreviewStage({
   onUndo,
   onRedo,
   onCommitHistory,
+  selectedSubtitleId,
+  onSelectSubtitle,
 }: PreviewStageProps) {
   // Double-buffered dual video decks (zero reload flash & silky cuts!)
   const deckRefs = useRef<[VideoWithFastSeek | null, VideoWithFastSeek | null]>([null, null]);
@@ -1798,6 +1802,8 @@ export function PreviewStage({
         onUndo={onUndo}
         onRedo={onRedo}
         onCommitHistory={onCommitHistory}
+        selectedSubtitleId={selectedSubtitleId}
+        onSelectSubtitle={onSelectSubtitle}
       />
     </main>
   );
