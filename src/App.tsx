@@ -459,29 +459,33 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     fetch('/api/health')
-      .then((res) => readJsonSafe<{ ok?: boolean; aiConfigured?: boolean }>(res))
-      .then((parsed) => {
+      .then(async (res) => {
+        const parsed = await readJsonSafe<{ ok?: boolean; aiConfigured?: boolean; error?: string }>(res);
         if (cancelled) return;
         if (!parsed.ok || !parsed.data?.ok) {
           setAiConfigured(false);
+          const statusInfo = `HTTP ${res.status}`;
+          const detail =
+            parsed.data?.error || (res.status === 404 ? 'route /api/health tidak ditemukan' : '');
           setAiHealthError(
-            'Endpoint AI belum merespons. Pastikan perubahan terbaru sudah di-deploy ulang.'
+            `Endpoint AI gagal merespons (${statusInfo}${detail ? `: ${detail}` : ''}). Cek log deployment atau pastikan perubahan terbaru sudah di-deploy.`
           );
         } else if (!parsed.data.aiConfigured) {
           setAiConfigured(false);
           setAiHealthError(
-            'GEMINI_API_KEY belum terdeteksi di server yang sedang aktif ini. Pastikan sudah terpasang di environment deployment Anda.'
+            'GEMINI_API_KEY belum terdeteksi di server yang sedang aktif ini. Pastikan sudah terpasang di environment deployment Anda lalu Redeploy.'
           );
         } else {
           setAiConfigured(true);
           setAiHealthError(null);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
           setAiConfigured(false);
+          const msg = err instanceof Error ? err.message : '';
           setAiHealthError(
-            'Tidak bisa terhubung ke server AI. Periksa koneksi atau status deployment.'
+            `Tidak bisa terhubung ke endpoint /api/health${msg ? ` (${msg})` : ''}. Periksa koneksi atau status deployment.`
           );
         }
       });

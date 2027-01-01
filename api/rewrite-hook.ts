@@ -1,5 +1,5 @@
-import { jsonResponse, mapGeminiError } from './_lib/gemini';
-import { handleRewriteHook } from './_lib/handlers';
+import { jsonResponse, mapGeminiError } from './_lib/gemini.js';
+import { handleRewriteHook } from './_lib/handlers.js';
 
 export async function POST(request: Request): Promise<Response> {
   try {

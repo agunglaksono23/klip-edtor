@@ -15,7 +15,7 @@ import {
   sanitizeScanResponse,
   scrubServerText,
   withTimeout,
-} from './gemini';
+} from './gemini.js';
 
 export interface HandlerResult {
   status: number;
