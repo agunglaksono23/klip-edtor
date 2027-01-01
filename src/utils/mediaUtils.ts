@@ -263,7 +263,8 @@ export function captureTimestampedStoryboard(
   url: string,
   durationHint: number,
   maxFrames?: number,
-  jpegQuality = 0.72
+  jpegQuality = 0.72,
+  peakTimestamps?: number[]
 ): Promise<StoryboardCapture | null> {
   return new Promise((resolve) => {
     const safeDur = Number.isFinite(durationHint) && durationHint > 0.6 ? durationHint : 4;
@@ -279,11 +280,33 @@ export function captureTimestampedStoryboard(
     const cols = count >= 10 ? 4 : count >= 6 ? 3 : 2;
     const rows = Math.ceil(count / cols);
 
-    const targets: number[] = [];
-    for (let i = 0; i < count; i++) {
-      const ratio = count === 1 ? 0.5 : 0.04 + (0.92 * i) / (count - 1);
-      targets.push(Number(Math.max(0.08, Math.min(safeDur - 0.12, safeDur * ratio)).toFixed(1)));
+    // Blend evenly spaced coverage with high-energy audio peaks so Vision sees punchlines/reactions!
+    const validPeaks = Array.isArray(peakTimestamps)
+      ? peakTimestamps
+          .filter((t) => Number.isFinite(t) && t > 0.25 && t < safeDur - 0.25)
+          .slice(0, Math.max(1, Math.floor(count / 2)))
+      : [];
+    const baseTargets: number[] = [];
+    const baseCount = Math.max(2, count - validPeaks.length);
+    for (let i = 0; i < baseCount; i++) {
+      const ratio = baseCount === 1 ? 0.5 : 0.04 + (0.92 * i) / (baseCount - 1);
+      baseTargets.push(Number(Math.max(0.08, Math.min(safeDur - 0.12, safeDur * ratio)).toFixed(1)));
     }
+    const merged: number[] = [];
+    for (const t of [...baseTargets, ...validPeaks].sort((a, b) => a - b)) {
+      const rounded = Number(Math.max(0.08, Math.min(safeDur - 0.12, t)).toFixed(1));
+      if (merged.length === 0 || rounded - merged[merged.length - 1] >= Math.max(0.5, safeDur / (count * 3.5))) {
+        merged.push(rounded);
+      }
+    }
+    // Fill back up to `count` if dedupe dropped too many
+    for (let i = 0; merged.length < count && i < count * 2; i++) {
+      const cand = Number(Math.max(0.08, Math.min(safeDur - 0.12, (safeDur * (i + 0.5)) / (count * 2))).toFixed(1));
+      if (!merged.some((m) => Math.abs(m - cand) < Math.max(0.4, safeDur / (count * 3.2)))) {
+        merged.push(cand);
+      }
+    }
+    const targets = merged.sort((a, b) => a - b).slice(0, count);
 
     const tileW = cols === 4 ? 260 : cols === 3 ? 280 : 320;
     const tileH = 176;

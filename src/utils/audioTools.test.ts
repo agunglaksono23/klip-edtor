@@ -4,6 +4,7 @@ import {
   computeActiveSpeechIntervals,
   formatTranscriptHintFromSubtitles,
   offsetSubtitleSegments,
+  sliceAndOffsetSubtitles,
   splitClipBySpeechIntervals,
 } from './audioTools';
 import type { TimelineClip } from '../types/clip';
@@ -106,3 +107,18 @@ test('formatTranscriptHintFromSubtitles builds compact timestamped dialogue hint
   assert.match(hint, /\[1\. KLIP MSB 1\.2s-3\.0s\] Kerani! Sini kamu!/);
   assert.match(hint, /\[1\. KLIP MSB 3\.5s-5\.2s\] Iya Bos\?/);
 });
+
+test('sliceAndOffsetSubtitles drops pre-cut dialogue and maps surviving rows cleanly without piling at 0', () => {
+  const cached = [
+    { start: 0.5, end: 3.0, text: 'Sebelum potongan' }, // completely before clipStart 5
+    { start: 3.0, end: 5.5, text: 'Sebagian kecil saja' }, // only 0.5/2.5 = 20% inside (<35%) -> dropped
+    { start: 5.2, end: 7.0, text: 'Dialog pas' }, // fully inside [5, 11]
+    { start: 10.0, end: 12.0, text: 'Setengah keluar', highlightWord: 'keluar' }, // 1.0/2.0 = 50% inside -> trimmed cleanly
+    { start: 11.5, end: 13.0, text: 'Sesudah potongan' }, // completely after clipEnd 11
+  ];
+  const mapped = sliceAndOffsetSubtitles(cached, 5, 11, 20, 26, 1);
+  assert.equal(mapped.length, 2);
+  assert.deepEqual(mapped[0], { start: 20.2, end: 22, text: 'Dialog pas' });
+  assert.deepEqual(mapped[1], { start: 25, end: 26, text: 'Setengah keluar', highlightWord: 'keluar' });
+});
+

@@ -727,7 +727,7 @@ KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ")
         store: false,
         response_format: hookFormat
       }),
-      24e3
+      42e3
     );
     rawText = proRes.output_text ?? "";
   } catch (err) {
@@ -744,11 +744,11 @@ KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ")
         model: FAST_MODEL,
         system_instruction: hookSysInstruction,
         input: hookInput,
-        generation_config: { thinking_level: "minimal" },
+        generation_config: { thinking_level: "medium" },
         store: false,
         response_format: hookFormat
       }),
-      18e3
+      2e4
     );
     rawText = fastRes.output_text ?? "";
   }
@@ -838,15 +838,14 @@ async function handleAnalyzeBrief(rawBody) {
   };
   if (isSubtitleOnly && audioBlock) {
     const subSysInstruction = `Kamu transkriber & time-aligner subtitle profesional Indonesia untuk TikTok/Reels (film, podcast, komedi, reaksi, gaming, affiliate).
-Tugas: transkripsikan SEMUA dialog, panggilan nama, seru, dan ucapan nyata dari audio ke subtitle pendek gaya viral.
+Tugas: cocokkan dialog/ucapan nyata dari audio ke subtitle pendek gaya viral.
 Aturan ketat:
 - Pecah 2\u20134 kata per baris dengan timestamp detik presisi (start, end) dalam rentang 0 sampai ${maxDuration.toFixed(1)} detik.
-- Jika tersedia TRANSKRIP VERBATIM acuan di prompt, WAJIB ikuti kata-kata yang diucapkan secara setia (JANGAN mengarang kata baru, JANGAN ganti nama tokoh!).
+- Jika tersedia TRANSKRIP VERBATIM acuan di prompt, WAJIB ikuti kata-kata di transkrip itu 100% setia (JANGAN mengarang kata baru, JANGAN ganti nama tokoh, JANGAN tambah komentar!).
 - Pastikan setiap baris berurutan secara kronologis tanpa tumpang tindih (prev.end <= next.start).
-- Tetap transkripsikan dialog singkat di balik musik latar / speaker / gema ruangan (mis. panggilan nama, seruan, punchline).
 - Isi highlightWord dengan 1 kata paling berdampak di baris tersebut (bukan kata sambung seperti "yang", "dan", "di").
-- Kembalikan [] HANYA jika audio benar-benar musik instrumental murni atau hening tanpa satu kata pun.
-- Jangan mengulang kata beruntun tanpa alasan dan jangan menyalin instruksi brief ke subtitle.`;
+- Kembalikan [] HANYA jika audio benar-benar musik instrumental murni atau hening tanpa ucapan manusia.
+- JANGAN mengarang kata "tes", "satu", atau menebak kata dari judul/konteks bila audio hening!`;
     const subFormat = {
       type: "text",
       mime_type: "application/json",
@@ -872,20 +871,25 @@ Aturan ketat:
     };
     let verbatimTranscript = "";
     let usedTranscribeStage = false;
+    let transcribeSucceeded = false;
     let firstErr = null;
     try {
       const audioAi = getAudioGeminiClient();
-      const transcribeHint = castList.length ? `Transkripsikan seluruh dialog Bahasa Indonesia dalam audio ini secara verbatim dan akurat (termasuk ucapan singkat di balik musik latar). Daftar ejaan nama tokoh/istilah: ${castList.join(", ")}. Jangan tambahkan komentar.` : "Transkripsikan seluruh dialog Bahasa Indonesia dalam audio ini secara verbatim dan akurat (termasuk ucapan singkat atau seruan di balik musik latar). Jangan tambahkan komentar.";
+      const transcribeHint = castList.length ? `Transcribe all spoken Indonesian words verbatim (including short callouts over background music). Known names/terms: ${castList.join(", ")}. If there is NO human speech (only silence or music), return empty.` : "Transcribe all spoken Indonesian words verbatim (including short callouts over background music). If there is NO human speech (only silence or music), return empty.";
       const txRes = await withTimeout(
         audioAi.interactions.create({
           model: TRANSCRIBE_MODEL,
           input: [audioBlock, { type: "text", text: transcribeHint }],
           store: false
         }),
-        24e3
+        22e3
       );
+      transcribeSucceeded = true;
       const txText = (txRes.output_text ?? "").trim();
-      if (txText.length >= 2 && !/^(no speech|tidak ada ucapan|musik saja|silence|\[music\])/i.test(txText)) {
+      const isNoSpeechMarker = !txText || txText.length < 2 || /^(no speech|tidak ada ucapan|musik saja|silence|\[music\]|\(music\)|\[musik\]|instrumental|hening|\.+|\-+)$/i.test(
+        txText
+      );
+      if (!isNoSpeechMarker) {
         verbatimTranscript = txText.slice(0, 8e3);
         usedTranscribeStage = true;
       }
@@ -893,83 +897,87 @@ Aturan ketat:
       if (isFatalAuthOrQuotaError(err)) throw err;
       firstErr = err;
     }
-    const subPrompt = `Klip: ${String(sourceTitle || "Video")} (${maxDuration.toFixed(1)} detik)
+    if (transcribeSucceeded && !verbatimTranscript) {
+      return {
+        status: 200,
+        body: {
+          summary: "",
+          subtitles: [],
+          clips: [
+            {
+              title: String(sourceTitle || "Klip"),
+              startTime: 0,
+              endTime: Number(maxDuration.toFixed(2)),
+              hookText: "",
+              caption: "",
+              hashtags: [],
+              subtitles: []
+            }
+          ],
+          modelUsed: TRANSCRIBE_MODEL,
+          usedTranscribeStage: true,
+          latencyMs: Date.now() - t0
+        }
+      };
+    }
+    const subPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
 Mode: ${String(briefObj.mode || niche || "universal")}
-${castList.length ? `Nama tokoh / istilah acuan (ejaan benar): ${castList.join(", ")}` : ""}
-${verbatimTranscript ? `TRANSKRIP VERBATIM ACUAN (dari model transkripsi audio khusus \u2014 cocokkan timestampnya ke audio!):
+${castList.length ? `Ejaan nama tokoh/istilah acuan: ${castList.join(", ")}` : ""}
+${verbatimTranscript ? `TRANSKRIP VERBATIM (DARI STT KHUSUS \u2014 JANGAN UBAH KATA, HANYA PECAH & BERI TIMESTAMP):
 """
 ${verbatimTranscript}
 """
-Pecah transkrip verbatim di atas menjadi baris subtitle 2\u20134 kata dengan timestamp start/end akurat mengikuti suara pada audio terlampir.` : "Transkripsikan seluruh ucapan nyata dalam audio terlampir beserta timestamp start/end yang akurat."}`;
+Pecah transkrip di atas menjadi baris subtitle 2\u20134 kata dengan timestamp start/end (detik 0..${maxDuration.toFixed(1)}) akurat mengikuti suara di audio terlampir.` : `Transkripsikan HANYA ucapan manusia nyata dalam audio terlampir beserta timestamp start/end (detik 0..${maxDuration.toFixed(1)}). Jika hening/musik saja, kembalikan [].`}`;
     const subInputs = [audioBlock, { type: "text", text: subPrompt }];
     let normalizedSubs = [];
-    let modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${PRO_MODEL}` : PRO_MODEL;
+    let modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${FAST_MODEL}` : FAST_MODEL;
     try {
-      const proRes = await withTimeout(
+      const fastRes = await withTimeout(
         ai.interactions.create({
-          model: PRO_MODEL,
+          model: FAST_MODEL,
           system_instruction: subSysInstruction,
           input: subInputs,
-          generation_config: { thinking_level: "low" },
+          generation_config: { thinking_level: verbatimTranscript ? "low" : "medium" },
           store: false,
           response_format: subFormat
         }),
-        32e3
+        24e3
       );
-      const proText = proRes.output_text ?? "";
-      if (proText.trim()) {
-        const parsedPro = JSON.parse(sanitizeJsonText(proText));
-        normalizedSubs = normalizeSubtitleRows(parsedPro.subtitles, maxDuration, bannedWords);
+      const fastText = fastRes.output_text ?? "";
+      if (fastText.trim()) {
+        const parsedFast = JSON.parse(sanitizeJsonText(fastText));
+        normalizedSubs = normalizeSubtitleRows(parsedFast.subtitles, maxDuration, bannedWords);
       }
     } catch (err) {
       if (isFatalAuthOrQuotaError(err)) throw err;
       if (!firstErr) firstErr = err;
       normalizedSubs = [];
     }
-    if (normalizedSubs.length === 0) {
-      modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${FAST_MODEL}` : FAST_MODEL;
-      try {
-        const fastRes = await withTimeout(
-          ai.interactions.create({
-            model: FAST_MODEL,
-            system_instruction: subSysInstruction,
-            input: subInputs,
-            generation_config: { thinking_level: "minimal" },
-            store: false,
-            response_format: subFormat
-          }),
-          24e3
-        );
-        const fastText = fastRes.output_text ?? "";
-        if (fastText.trim()) {
-          const parsedFast = JSON.parse(sanitizeJsonText(fastText));
-          normalizedSubs = normalizeSubtitleRows(parsedFast.subtitles, maxDuration, bannedWords);
-        }
-      } catch (err) {
-        if (isFatalAuthOrQuotaError(err)) throw err;
-        if (verbatimTranscript) {
-          const words = verbatimTranscript.split(/\s+/).filter(Boolean);
-          const chunkSize = 3;
-          const chunks = [];
-          for (let i = 0; i < words.length; i += chunkSize) {
-            chunks.push(words.slice(i, i + chunkSize).join(" "));
-          }
-          const slot = Math.max(0.6, maxDuration / Math.max(1, chunks.length));
-          normalizedSubs = normalizeSubtitleRows(
-            chunks.map((text, idx) => ({
-              start: idx * slot,
-              end: Math.min(maxDuration, (idx + 1) * slot),
-              text
-            })),
-            maxDuration,
-            bannedWords
-          );
-          modelUsed = TRANSCRIBE_MODEL;
-        } else {
-          if (firstErr) throw firstErr;
-          throw err;
-        }
+    if (normalizedSubs.length === 0 && verbatimTranscript) {
+      const words = verbatimTranscript.replace(/\[(musik|music|tertawa|applause|sfx)\]/gi, "").split(/\s+/).filter(Boolean);
+      const chunkSize = 3;
+      const chunks = [];
+      for (let i = 0; i < words.length; i += chunkSize) {
+        chunks.push(words.slice(i, i + chunkSize).join(" "));
       }
+      if (chunks.length > 0) {
+        const totalWords = Math.max(1, words.length);
+        let cursor = 0;
+        normalizedSubs = normalizeSubtitleRows(
+          chunks.map((text) => {
+            const wc = text.split(/\s+/).length;
+            const dur = Math.max(0.55, wc / totalWords * maxDuration);
+            const row = { start: cursor, end: Math.min(maxDuration, cursor + dur), text };
+            cursor += dur;
+            return row;
+          }),
+          maxDuration,
+          bannedWords
+        );
+        modelUsed = TRANSCRIBE_MODEL;
+      }
+    } else if (normalizedSubs.length === 0 && !transcribeSucceeded && firstErr) {
+      throw firstErr;
     }
     return {
       status: 200,
@@ -1405,11 +1413,11 @@ puncak_energi_audio: ${peaksText}`
         model: PRO_MODEL,
         system_instruction: scanSystemInstruction,
         input: inputBlocks,
-        generation_config: { thinking_level: "medium" },
+        generation_config: { thinking_level: "low" },
         store: false,
         response_format: scanResponseFormat
       }),
-      38e3
+      55e3
     );
     rawText = proInteraction.output_text ?? "";
   } catch (err) {
@@ -1426,11 +1434,11 @@ puncak_energi_audio: ${peaksText}`
         model: FAST_MODEL,
         system_instruction: scanSystemInstruction,
         input: inputBlocks,
-        generation_config: { thinking_level: "low" },
+        generation_config: { thinking_level: "medium" },
         store: false,
         response_format: scanResponseFormat
       }),
-      26e3
+      3e4
     );
     rawText = fastInteraction.output_text ?? "";
   }
@@ -1444,6 +1452,7 @@ puncak_energi_audio: ${peaksText}`
     body: {
       ...sanitized,
       modelUsed,
+      usedProModel: modelUsed === PRO_MODEL,
       latencyMs: Date.now() - t0
     }
   };

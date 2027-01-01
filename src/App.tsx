@@ -56,6 +56,7 @@ import {
   extractSingleClipAudioWavBase64,
   formatTranscriptHintFromSubtitles,
   offsetSubtitleSegments,
+  sliceAndOffsetSubtitles,
   splitClipBySpeechIntervals,
   type RawTimedSubtitle,
 } from './utils/audioTools';
@@ -345,11 +346,48 @@ export default function App() {
         } else {
           handleUndo();
         }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        if (selectedSubtitleId) {
+          setProject((prev) => {
+            const idx = prev.subtitles.findIndex((s) => s.id === selectedSubtitleId);
+            if (idx < 0) return prev;
+            recordHistory(prev);
+            const orig = prev.subtitles[idx];
+            const len = Math.max(0.5, orig.end - orig.start);
+            const clone = {
+              ...orig,
+              id: `sub-dup-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              start: Number(orig.end.toFixed(2)),
+              end: Number((orig.end + len).toFixed(2)),
+            };
+            const copy = [...prev.subtitles];
+            copy.splice(idx + 1, 0, clone);
+            setSelectedSubtitleId(clone.id);
+            return { ...prev, subtitles: copy };
+          });
+        } else if (selectedClipId) {
+          setProject((prev) => {
+            const idx = prev.clips.findIndex((c) => c.id === selectedClipId);
+            if (idx < 0) return prev;
+            recordHistory(prev);
+            const orig = prev.clips[idx];
+            const clone: TimelineClip = {
+              ...orig,
+              id: `tclip-dup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              title: `${orig.title} (salin)`.slice(0, 42),
+            };
+            const copy = [...prev.clips];
+            copy.splice(idx + 1, 0, clone);
+            setSelectedClipId(clone.id);
+            return { ...prev, clips: copy };
+          });
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo]);
+  }, [handleUndo, handleRedo, selectedClipId, selectedSubtitleId, recordHistory]);
 
   // Decode real BGM audio waveform peaks & detect musical beats locally (100% free!)
   useEffect(() => {
@@ -774,6 +812,127 @@ export default function App() {
     [recordHistory]
   );
 
+  const handleDuplicateClip = useCallback(
+    (clipId: string) => {
+      setProject((prev) => {
+        const idx = prev.clips.findIndex((c) => c.id === clipId);
+        if (idx < 0) return prev;
+        recordHistory(prev);
+        const orig = prev.clips[idx];
+        const clone: TimelineClip = {
+          ...orig,
+          id: `tclip-dup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title: `${orig.title} (salin)`.slice(0, 42),
+        };
+        const copy = [...prev.clips];
+        copy.splice(idx + 1, 0, clone);
+        setSelectedClipId(clone.id);
+        return { ...prev, clips: copy };
+      });
+    },
+    [recordHistory]
+  );
+
+  const handleInsertAssetAt = useCallback(
+    (asset: MediaAsset, insertIndex?: number) => {
+      const clip: TimelineClip = {
+        id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        assetId: asset.id,
+        title: asset.name.replace(/\.[^/.]+$/, '').slice(0, 42),
+        category: asset.category,
+        startTime: 0,
+        endTime: Number(asset.duration.toFixed(1)),
+        fitMode: resolveSafeFitMode(asset, asset.category === 'bumper'),
+        focusX: 0.5,
+        focusY: asset.category === 'bumper' ? 0.5 : 0.4,
+        zoom: 1,
+        speed: 1,
+        volume: 1,
+      };
+      setProject((prev) => {
+        recordHistory(prev);
+        const next = [...prev.clips];
+        if (typeof insertIndex === 'number' && insertIndex >= 0 && insertIndex <= next.length) {
+          next.splice(insertIndex, 0, clip);
+        } else {
+          next.push(clip);
+          if (clip.category !== 'bumper') {
+            const lastIdx = next.findIndex((c) => c.category === 'bumper');
+            if (lastIdx >= 0 && lastIdx < next.length - 1) {
+              next.pop();
+              next.splice(lastIdx, 0, clip);
+            }
+          }
+        }
+        return { ...prev, clips: next };
+      });
+      setSelectedClipId(clip.id);
+    },
+    [recordHistory]
+  );
+
+  const handleAddSubtitleAtPlayhead = useCallback(
+    (seqTime: number) => {
+      const id = `sub-man-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      setProject((prev) => {
+        const total = prev.clips.reduce(
+          (acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)),
+          0
+        );
+        if (total <= 0.4) return prev;
+        recordHistory(prev);
+        const start = Number(Math.max(0, Math.min(total - 0.5, seqTime)).toFixed(2));
+        const end = Number(Math.min(total, start + 2.0).toFixed(2));
+        const nextSubs = [...prev.subtitles, { id, start, end, text: 'Teks baru' }].sort(
+          (a, b) => a.start - b.start
+        );
+        return { ...prev, subtitles: nextSubs };
+      });
+      setSelectedSubtitleId(id);
+    },
+    [recordHistory]
+  );
+
+  const handleDuplicateSubtitle = useCallback(
+    (subId: string) => {
+      setProject((prev) => {
+        const idx = prev.subtitles.findIndex((s) => s.id === subId);
+        if (idx < 0) return prev;
+        recordHistory(prev);
+        const orig = prev.subtitles[idx];
+        const len = Math.max(0.5, orig.end - orig.start);
+        const total = prev.clips.reduce(
+          (acc, c) => acc + Math.max(0.1, (c.endTime - c.startTime) / (c.speed || 1)),
+          0
+        );
+        const nextStart = Math.min(Math.max(0, total - 0.4), orig.end);
+        const nextEnd = Math.min(Math.max(nextStart + 0.4, total), nextStart + len);
+        const clone = {
+          ...orig,
+          id: `sub-dup-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          start: Number(nextStart.toFixed(2)),
+          end: Number(nextEnd.toFixed(2)),
+        };
+        const copy = [...prev.subtitles];
+        copy.splice(idx + 1, 0, clone);
+        setSelectedSubtitleId(clone.id);
+        return { ...prev, subtitles: copy };
+      });
+    },
+    [recordHistory]
+  );
+
+  const handleRemoveSubtitle = useCallback(
+    (subId: string) => {
+      setProject((prev) => {
+        recordHistory(prev);
+        return { ...prev, subtitles: prev.subtitles.filter((s) => s.id !== subId) };
+      });
+      setSelectedSubtitleId((cur) => (cur === subId ? null : cur));
+    },
+    [recordHistory]
+  );
+
   const handleUpdateProject = useCallback((patch: Partial<SequenceProject>) => {
     setProject((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -916,11 +1075,13 @@ export default function App() {
           continue;
         }
         const remainingBudget = MAX_STORYBOARD_BYTES - totalB64Bytes;
+        const peakMidpoints = audioPeaks.map((p) => Number(((p.start + p.end) / 2).toFixed(1)));
         const board = await captureTimestampedStoryboard(
           v.objectUrl,
           v.duration,
           remainingBudget < 320_000 ? 4 : adaptiveFrames,
-          remainingBudget < 320_000 ? 0.54 : adaptiveQuality
+          remainingBudget < 320_000 ? 0.54 : adaptiveQuality,
+          peakMidpoints
         );
         if (board && board.base64) {
           totalB64Bytes += board.base64.length;
@@ -2368,21 +2529,20 @@ export default function App() {
         );
         let rawCollected: RawTimedSubtitle[] = [];
 
-        // Reuse Audio-First cache immediately for any body slot already transcribed!
+        // Reuse Audio-First cache ONLY when cleanly sliced & covering the clip (no pre-cut drift!)
         for (const slot of bodySlots) {
           const cached = perClipTranscriptRef.current.get(slot.clip.assetId);
-          const coverHit =
-            cached &&
-            cached.filter((r) => r.end > slot.clip.startTime && r.start < slot.clip.endTime - 0.1);
-          if (coverHit && coverHit.length > 0 && slot.clip.endTime <= 50) {
-            const shifted = coverHit.map((r) => ({
-              ...r,
-              start: r.start - slot.clip.startTime,
-              end: r.end - slot.clip.startTime,
-            }));
-            rawCollected.push(
-              ...offsetSubtitleSegments(shifted, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
-            );
+          if (!cached || cached.length === 0 || slot.clip.endTime > 50) continue;
+          const sliced = sliceAndOffsetSubtitles(
+            cached,
+            slot.clip.startTime,
+            slot.clip.endTime,
+            slot.seqStart,
+            slot.seqEnd,
+            slot.clip.speed || 1
+          );
+          if (sliced.length > 0) {
+            rawCollected.push(...sliced);
           }
         }
 
@@ -2907,6 +3067,11 @@ export default function App() {
               onSelectClip={setSelectedClipId}
               onUpdateClip={handleUpdateClip}
               onSplitClipAtTime={handleSplitClipAtTime}
+              onDuplicateClip={handleDuplicateClip}
+              onInsertAssetAt={handleInsertAssetAt}
+              onAddSubtitleAtPlayhead={handleAddSubtitleAtPlayhead}
+              onDuplicateSubtitle={handleDuplicateSubtitle}
+              onRemoveSubtitle={handleRemoveSubtitle}
               onMoveClip={handleMoveClip}
               onRemoveClip={handleRemoveClip}
               onUpdateProject={handleUpdateProject}

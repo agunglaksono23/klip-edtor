@@ -333,6 +333,47 @@ export function offsetSubtitleSegments(
 }
 
 /**
+ * Pure helper: slices a full-asset transcript to [clipStart, clipEnd] FIRST (dropping rows
+ * completely outside the clip and trimming edge crossings cleanly without piling pre-cut words
+ * at offset 0), then maps surviving rows into sequence coordinates [seqStart, seqEnd].
+ */
+export function sliceAndOffsetSubtitles(
+  rows: RawTimedSubtitle[],
+  clipStart: number,
+  clipEnd: number,
+  seqStart: number,
+  seqEnd: number,
+  speed = 1
+): RawTimedSubtitle[] {
+  const safeSpeed = speed > 0 ? speed : 1;
+  const out: RawTimedSubtitle[] = [];
+  for (const row of rows) {
+    const text = String(row.text ?? '').trim();
+    if (!text) continue;
+    const rawStart = Number(row.start);
+    const rawEnd = Number(row.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+    // Drop lines whose midpoint or majority falls outside [clipStart, clipEnd]
+    const overlapStart = Math.max(clipStart, rawStart);
+    const overlapEnd = Math.min(clipEnd, rawEnd);
+    const rowDur = Math.max(0.01, rawEnd - rawStart);
+    const overlapDur = overlapEnd - overlapStart;
+    if (overlapDur <= 0.14 || overlapDur / rowDur < 0.35) continue;
+
+    const s = Math.max(seqStart, seqStart + (overlapStart - clipStart) / safeSpeed);
+    const e = Math.min(seqEnd, seqStart + (overlapEnd - clipStart) / safeSpeed);
+    if (e - s <= 0.14) continue;
+    out.push({
+      start: Number(s.toFixed(2)),
+      end: Number(e.toFixed(2)),
+      text,
+      ...(row.highlightWord ? { highlightWord: String(row.highlightWord).trim() } : {}),
+    });
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
+/**
  * Pure helper: formats pre-transcribed timestamped dialogue into a compact hint
  * for Gemini Vision Director so cuts align cleanly with sentence/punchline boundaries.
  */

@@ -72,6 +72,11 @@ interface PreviewStageProps {
   onSelectClip: (clipId: string) => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
   onSplitClipAtTime: (seqTime: number) => void;
+  onDuplicateClip?: (clipId: string) => void;
+  onInsertAssetAt?: (asset: MediaAsset, insertIndex?: number) => void;
+  onAddSubtitleAtPlayhead?: (seqTime: number) => void;
+  onDuplicateSubtitle?: (subId: string) => void;
+  onRemoveSubtitle?: (subId: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onRemoveClip: (clipId: string) => void;
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
@@ -122,6 +127,11 @@ export function PreviewStage({
   onSelectClip,
   onUpdateClip,
   onSplitClipAtTime,
+  onDuplicateClip,
+  onInsertAssetAt,
+  onAddSubtitleAtPlayhead,
+  onDuplicateSubtitle,
+  onRemoveSubtitle,
   onMoveClip,
   onRemoveClip,
   onUpdateProject,
@@ -1857,6 +1867,11 @@ export function PreviewStage({
         onSelectClip={onSelectClip}
         onUpdateClip={onUpdateClip}
         onSplitAtPlayhead={handleSplitAtPlayhead}
+        onDuplicateClip={onDuplicateClip}
+        onInsertAssetAt={onInsertAssetAt}
+        onAddSubtitleAtPlayhead={onAddSubtitleAtPlayhead}
+        onDuplicateSubtitle={onDuplicateSubtitle}
+        onRemoveSubtitle={onRemoveSubtitle}
         onMoveClip={onMoveClip}
         onRemoveClip={onRemoveClip}
         onUpdateProject={onUpdateProject}

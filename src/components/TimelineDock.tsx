@@ -2,14 +2,17 @@ import { memo, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Copy,
   Music,
   Pause,
   Play,
+  Plus,
   Redo2,
   Scissors,
   SkipBack,
   SkipForward,
   Trash2,
+  Type,
   Undo2,
   Volume2,
   VolumeX,
@@ -45,6 +48,11 @@ interface TimelineDockProps {
   onSelectClip: (clipId: string) => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
   onSplitAtPlayhead: () => void;
+  onDuplicateClip?: (clipId: string) => void;
+  onInsertAssetAt?: (asset: MediaAsset, insertIndex?: number) => void;
+  onAddSubtitleAtPlayhead?: (seqTime: number) => void;
+  onDuplicateSubtitle?: (subId: string) => void;
+  onRemoveSubtitle?: (subId: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onRemoveClip: (clipId: string) => void;
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
@@ -89,6 +97,11 @@ export const TimelineDock = memo(function TimelineDock({
   onSelectClip,
   onUpdateClip,
   onSplitAtPlayhead,
+  onDuplicateClip,
+  onInsertAssetAt,
+  onAddSubtitleAtPlayhead,
+  onDuplicateSubtitle,
+  onRemoveSubtitle,
   onMoveClip,
   onRemoveClip,
   onUpdateProject,
@@ -125,16 +138,35 @@ export const TimelineDock = memo(function TimelineDock({
     moved: boolean;
   } | null>(null);
   const [, setIsScrubbing] = useState(false);
+  const [showAddPicker, setShowAddPicker] = useState(false);
+  const [insertTargetMode, setInsertTargetMode] = useState<'after' | 'end'>('after');
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
+  const videoAssets = useMemo(() => assets.filter((a) => a.kind === 'video'), [assets]);
   const slots = useMemo(() => buildSequenceSlots(project.clips), [project.clips]);
   const totalDuration = useMemo(() => getSequenceDuration(project.clips), [project.clips]);
   const resolved = useMemo(() => resolveSlotFast(slots, seqTime), [slots, seqTime]);
 
   const selectedClip =
     project.clips.find((c) => c.id === selectedClipId) ?? resolved?.slot.clip ?? null;
+  const selectedClipIndex = selectedClip
+    ? project.clips.findIndex((c) => c.id === selectedClip.id)
+    : -1;
+  const selectedSubtitle = selectedSubtitleId
+    ? project.subtitles.find((s) => s.id === selectedSubtitleId) ?? null
+    : null;
   const selectedAsset = selectedClip ? assetMap.get(selectedClip.assetId) ?? null : null;
   const bgmAsset = project.bgmAssetId ? assetMap.get(project.bgmAssetId) ?? null : null;
+
+  const handlePickInsertAsset = (asset: MediaAsset) => {
+    if (!onInsertAssetAt) return;
+    if (insertTargetMode === 'after' && selectedClipIndex >= 0) {
+      onInsertAssetAt(asset, selectedClipIndex + 1);
+    } else {
+      onInsertAssetAt(asset);
+    }
+    setShowAddPicker(false);
+  };
 
   const canSplit = Boolean(
     resolved && isPlayheadInsideClip(seqTime, resolved.slot.seqStart, resolved.slot.seqEnd, 0.5)
@@ -423,20 +455,177 @@ export const TimelineDock = memo(function TimelineDock({
           )}
         </div>
 
-        {/* Selected Clip Quick Edit Controls */}
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Selected Clip Quick Edit Controls + Add/Duplicate Layer Actions */}
+        <div className="relative flex flex-wrap items-center gap-1.5">
+          {onInsertAssetAt && (
+            <div className="relative">
+              <button
+                type="button"
+                disabled={videoAssets.length === 0}
+                onClick={() => {
+                  setInsertTargetMode(selectedClipIndex >= 0 ? 'after' : 'end');
+                  setShowAddPicker((prev) => !prev);
+                }}
+                title="Tambah atau sisipkan klip video ke timeline"
+                className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#FF5A1F]/60 bg-[#FF5A1F]/15 px-2 text-[11px] font-semibold text-[#FFB094] transition-colors hover:bg-[#FF5A1F]/25 disabled:opacity-35"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                Klip
+              </button>
+
+              {showAddPicker && videoAssets.length > 0 && (
+                <div
+                  role="dialog"
+                  aria-label="Pilih klip untuk ditambahkan"
+                  className="absolute right-0 bottom-9 z-50 w-72 rounded-xl border border-[#2D323D] bg-[#14171D] p-2 shadow-2xl"
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[#232730] pb-1.5">
+                    <span className="text-[11px] font-semibold text-[#F4F5F7]">
+                      Tambah Klip ke Timeline
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddPicker(false)}
+                      className="rounded px-1.5 py-0.5 text-[10px] text-[#9CA3B0] hover:bg-[#232730] hover:text-white"
+                    >
+                      Tutup
+                    </button>
+                  </div>
+                  {selectedClipIndex >= 0 && (
+                    <div className="mb-2 grid grid-cols-2 gap-1 rounded-lg bg-[#0B0C0E] p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setInsertTargetMode('after')}
+                        className={`rounded-md py-1 font-medium transition-colors ${
+                          insertTargetMode === 'after'
+                            ? 'bg-[#FF5A1F] text-white'
+                            : 'text-[#9CA3B0] hover:text-white'
+                        }`}
+                      >
+                        Setelah Klip #{selectedClipIndex + 1}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInsertTargetMode('end')}
+                        className={`rounded-md py-1 font-medium transition-colors ${
+                          insertTargetMode === 'end'
+                            ? 'bg-[#FF5A1F] text-white'
+                            : 'text-[#9CA3B0] hover:text-white'
+                        }`}
+                      >
+                        Paling Akhir
+                      </button>
+                    </div>
+                  )}
+                  <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                    {videoAssets.map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => handlePickInsertAsset(v)}
+                        className="flex w-full items-center gap-2 rounded-lg border border-transparent bg-[#1B1F27] p-1.5 text-left transition-colors hover:border-[#FF5A1F]/70 hover:bg-[#222731]"
+                      >
+                        {v.thumbnailUrl ? (
+                          <img
+                            src={v.thumbnailUrl}
+                            alt=""
+                            className="h-9 w-12 shrink-0 rounded object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-9 w-12 shrink-0 items-center justify-center rounded bg-[#0B0C0E] text-[9px] text-[#6E7685]">
+                            VID
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[11px] font-medium text-[#F4F5F7]">
+                            {v.name}
+                          </div>
+                          <div className="flex items-center gap-1.5 text-[10px] text-[#9CA3B0]">
+                            <span>{ASSET_CATEGORY_LABELS[v.category]}</span>
+                            <span className="font-mono tabular-nums">
+                              {v.duration.toFixed(1)}s
+                            </span>
+                          </div>
+                        </div>
+                        <Plus className="h-3.5 w-3.5 shrink-0 text-[#FF5A1F]" aria-hidden="true" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {onAddSubtitleAtPlayhead && (
+            <button
+              type="button"
+              disabled={totalDuration <= 0}
+              onClick={() => onAddSubtitleAtPlayhead(seqTime)}
+              title="Tambah baris teks/subtitle baru tepat di posisi playhead"
+              className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#232730] bg-[#181B21] px-2 text-[11px] font-medium text-[#E2E8F0] transition-colors hover:border-[#FF5A1F] disabled:opacity-35"
+            >
+              <Type className="h-3 w-3" aria-hidden="true" />
+              Teks
+            </button>
+          )}
+
+          {selectedSubtitle && (onDuplicateSubtitle || onRemoveSubtitle) && (
+            <div className="flex items-center gap-1 rounded-md border border-[#FF5A1F]/40 bg-[#261611] px-1.5 py-0.5 text-[10px] text-[#FFD7C7]">
+              <span className="max-w-[78px] truncate font-medium">“{selectedSubtitle.text}”</span>
+              {onDuplicateSubtitle && (
+                <button
+                  type="button"
+                  onClick={() => onDuplicateSubtitle(selectedSubtitle.id)}
+                  title="Duplikat teks/subtitle terpilih (Ctrl+D)"
+                  aria-label="Duplikat subtitle terpilih"
+                  className="inline-flex h-5 items-center gap-0.5 rounded px-1 hover:bg-[#FF5A1F]/30"
+                >
+                  <Copy className="h-2.5 w-2.5" aria-hidden="true" />
+                </button>
+              )}
+              {onRemoveSubtitle && (
+                <button
+                  type="button"
+                  onClick={() => onRemoveSubtitle(selectedSubtitle.id)}
+                  title="Hapus teks/subtitle terpilih"
+                  aria-label="Hapus subtitle terpilih"
+                  className="inline-flex h-5 items-center rounded px-1 hover:bg-[#EF4444]/30 hover:text-[#FCA5A5]"
+                >
+                  <Trash2 className="h-2.5 w-2.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+
           {selectedClip && selectedAsset ? (
             <>
               <button
                 type="button"
                 disabled={!canSplit}
                 onClick={onSplitAtPlayhead}
-                title="Potong klip di playhead (S)"
+                title={
+                  canSplit
+                    ? 'Potong klip tepat di garis playhead (S)'
+                    : 'Geser garis oranye ke tengah klip untuk memotong (S)'
+                }
                 className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#232730] bg-[#181B21] px-2 text-[11px] font-medium text-[#F4F5F7] transition-colors hover:border-[#FF5A1F] disabled:opacity-35"
               >
                 <Scissors className="h-3 w-3" aria-hidden="true" />
                 Potong
               </button>
+
+              {onDuplicateClip && (
+                <button
+                  type="button"
+                  onClick={() => onDuplicateClip(selectedClip.id)}
+                  title="Duplikat klip terpilih tepat di sebelahnya (Ctrl+D)"
+                  aria-label="Duplikat klip terpilih"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#232730] bg-[#181B21] px-2 text-[11px] font-medium text-[#F4F5F7] transition-colors hover:border-[#FF5A1F]"
+                >
+                  <Copy className="h-3 w-3" aria-hidden="true" />
+                  Duplikat
+                </button>
+              )}
 
               <div className="hidden items-center gap-1.5 rounded-md border border-[#232730] bg-[#181B21] px-1.5 py-0.5 text-[11px] text-[#9CA3B0] md:flex">
                 <label className="inline-flex items-center gap-1">
@@ -539,7 +728,7 @@ export const TimelineDock = memo(function TimelineDock({
             </>
           ) : (
             <span className="text-[11px] text-[#6E7685]">
-              Spasi putar · S potong · Panah geser
+              Spasi putar · S potong · Ctrl+D duplikat · Panah geser
             </span>
           )}
 
@@ -567,7 +756,7 @@ export const TimelineDock = memo(function TimelineDock({
         <div className="hidden w-14 shrink-0 flex-col pr-2 text-[10px] font-medium text-[#6E7685] sm:flex">
           <div className="h-4" aria-hidden="true" />
           <div className="mt-0.5 flex h-5 items-center">Teks</div>
-          <div className="mt-1 flex h-11 items-center text-[#9CA3B0]">Video</div>
+          <div className="mt-1 flex h-12 items-center text-[#9CA3B0]">Video</div>
           <div className="mt-1 flex h-5 items-center">Audio</div>
         </div>
 
@@ -665,12 +854,23 @@ export const TimelineDock = memo(function TimelineDock({
             )}
           </div>
 
-          {/* Video Lane — clean lightweight cards with single async thumb (zero repeating base64 repaint!) */}
-          <div className="relative mt-1 flex h-11 w-full overflow-hidden rounded-md bg-[#0B0C0E]">
+          {/* Video Lane — clean lightweight cards with source range & + insert end button */}
+          <div className="relative mt-1 flex h-12 w-full overflow-hidden rounded-md bg-[#0B0C0E]">
             {slots.length === 0 ? (
-              <div className="flex h-full w-full items-center justify-center border border-dashed border-[#232730] text-[11px] text-[#6E7685]">
-                Tambahkan video dari panel Media untuk mulai menyusun timeline
-              </div>
+              <button
+                type="button"
+                disabled={videoAssets.length === 0}
+                onClick={() => {
+                  setInsertTargetMode('end');
+                  setShowAddPicker(true);
+                }}
+                className="flex h-full w-full items-center justify-center gap-1.5 border border-dashed border-[#2D323D] text-[11px] text-[#9CA3B0] transition-colors hover:border-[#FF5A1F]/70 hover:text-[#F4F5F7] disabled:cursor-default disabled:text-[#6E7685]"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                {videoAssets.length > 0
+                  ? 'Klik untuk menambahkan klip video ke timeline'
+                  : 'Tambahkan video dari panel Media untuk mulai menyusun timeline'}
+              </button>
             ) : (
               slots.map((slot) => {
                 const widthPct = totalDuration > 0 ? (slot.effectiveDuration / totalDuration) * 100 : 0;
@@ -738,6 +938,11 @@ export const TimelineDock = memo(function TimelineDock({
                             </span>
                           )}
                         </div>
+                        {widthPct >= 22 && (
+                          <div className="font-mono text-[8.5px] leading-tight text-[#6E7685] tabular-nums">
+                            Sumber {slot.clip.startTime.toFixed(1)}–{slot.clip.endTime.toFixed(1)}s
+                          </div>
+                        )}
                       </div>
                     )}
                     {showCompactText && (
