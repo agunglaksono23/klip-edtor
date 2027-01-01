@@ -1704,6 +1704,7 @@ export default function App() {
       let scanCueSheet: CueSheetItem[] = [];
       let selectedConcept = '';
       let aiDirection: AiEditDirection | null = null;
+      let scanErrorMessage = '';
       const needsScan =
         videoAssets.some((v) => !v.aiScanned) ||
         !project.cueSheet?.length ||
@@ -1732,10 +1733,12 @@ export default function App() {
             );
           }
         } catch (err) {
-          setAiScanError(
+          scanErrorMessage =
             err instanceof Error
-              ? `${err.message} (Lanjut merangkai highlight otomatis dari bahan).`
-              : 'Analisa visual AI gagal, lanjut dengan pemotongan highlight otomatis.'
+              ? err.message
+              : 'Analisa visual AI gagal.';
+          setAiScanError(
+            `${scanErrorMessage} (Lanjut merangkai highlight otomatis dari bahan).`
           );
         }
       } else {
@@ -1764,7 +1767,11 @@ export default function App() {
             cutShake: false,
             aiDirectorNote:
               liveTrend?.directorNote ||
-              'Mode cadangan lokal aktif (GEMINI_API_KEY belum terpasang di server): potongan dibuat berurutan, bersih tanpa flash keras.',
+              (aiConfigured === false
+                ? aiHealthError || 'Mode cadangan: GEMINI_API_KEY belum aktif di server ini.'
+                : scanErrorMessage
+                  ? `Mode cadangan (AI gagal: ${scanErrorMessage})`
+                  : 'Mode cadangan lokal: potongan berurutan & bersih tanpa flash keras.'),
           };
 
       // 4) Build tight highlight EDL Cue Sheet (NEVER dump raw 2-minute footage end-to-end!)
@@ -2066,7 +2073,7 @@ export default function App() {
       setIsFullAutoRunning(false);
       setFullAutoStageText(null);
     }
-  }, [assets, activeBrief, project, callAiParseBrief, runAiAssetScan, handleResearchTrends, aiConfigured, recordHistory]);
+  }, [assets, activeBrief, project, callAiParseBrief, runAiAssetScan, handleResearchTrends, aiConfigured, aiHealthError, recordHistory]);
 
   const handleBeatSyncCuts = useCallback(async () => {
     setPacingNotice(null);

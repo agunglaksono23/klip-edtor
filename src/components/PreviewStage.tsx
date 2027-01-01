@@ -1156,10 +1156,11 @@ export function PreviewStage({
       {project.aiDirectorNote && (
         <div
           data-testid="ai-director-strip"
-          className="flex shrink-0 items-center gap-2 border-b border-[#FF5A1F]/25 bg-[#181310] px-3 py-1 text-[11px] text-[#FFD7C7]"
+          title={project.aiDirectorNote}
+          className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-[#FF5A1F]/25 bg-[#181310] px-3 py-1 text-[11px] text-[#FFD7C7]"
         >
           <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#FF5A1F]" aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate">{project.aiDirectorNote}</span>
+          <span className="min-w-0 flex-1 break-words leading-snug">{project.aiDirectorNote}</span>
           <span className="hidden shrink-0 font-mono text-[10px] text-[#FFB094] sm:inline">
             {styleSummary}
           </span>
