@@ -454,13 +454,18 @@ export async function exportSequenceWebCodecsMp4({
         const shakePxY = fx.shakeY * dims.height * 0.012;
 
         ctx.save();
-        if (gradeMeta.cssFilter !== 'none') ctx.filter = gradeMeta.cssFilter;
+        if (!isBumperClip && gradeMeta.cssFilter !== 'none') ctx.filter = gradeMeta.cssFilter;
         if (shakePxX !== 0 || shakePxY !== 0) ctx.translate(shakePxX, shakePxY);
 
-        if (clip.fitMode === 'fit-blur' && blurCtx) {
+        const srcAspect = videoEl.videoWidth / videoEl.videoHeight;
+        const dstAspect = dims.width / dims.height;
+        const useContain =
+          clip.fitMode === 'fit-blur' ||
+          (isBumperClip && Math.abs(srcAspect - dstAspect) > 0.06);
+        if (useContain && blurCtx) {
           blurCtx.save();
-          blurCtx.filter = 'blur(10px)';
-          blurCtx.drawImage(videoEl, -10, -10, blurCanvas.width + 20, blurCanvas.height + 20);
+          blurCtx.filter = 'blur(12px)';
+          blurCtx.drawImage(videoEl, -12, -12, blurCanvas.width + 24, blurCanvas.height + 24);
           blurCtx.restore();
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
@@ -474,17 +479,27 @@ export async function exportSequenceWebCodecsMp4({
             overscanH
           );
           ctx.filter = 'none';
-          ctx.fillStyle = 'rgba(0,0,0,0.32)';
+          ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.08)' : 'rgba(0,0,0,0.16)';
           ctx.fillRect(0, 0, dims.width, dims.height);
-          if (gradeMeta.cssFilter !== 'none') ctx.filter = gradeMeta.cssFilter;
+          if (!isBumperClip && gradeMeta.cssFilter !== 'none') ctx.filter = gradeMeta.cssFilter;
+          const maxHFactor = isBumperClip ? 1 : 0.94;
+          const zoomFactor = isBumperClip ? 1 : Math.min(1.6, effZoom);
           const scale =
-            Math.min(dims.width / videoEl.videoWidth, (dims.height * 0.84) / videoEl.videoHeight) *
-            Math.min(1.6, effZoom);
+            Math.min(dims.width / videoEl.videoWidth, (dims.height * maxHFactor) / videoEl.videoHeight) *
+            zoomFactor;
           const fw = videoEl.videoWidth * scale;
           const fh = videoEl.videoHeight * scale;
           ctx.drawImage(videoEl, (dims.width - fw) / 2, (dims.height - fh) / 2, fw, fh);
         } else {
-          drawCover(ctx, videoEl, dims.width, dims.height, dynPose.focusX, dynPose.focusY, effZoom);
+          drawCover(
+            ctx,
+            videoEl,
+            dims.width,
+            dims.height,
+            dynPose.focusX,
+            dynPose.focusY,
+            isBumperClip ? 1 : effZoom
+          );
         }
         ctx.restore();
         ctx.filter = 'none';

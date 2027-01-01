@@ -32,6 +32,7 @@ import {
   getActiveWordIndex,
   getSequenceDuration,
   resolveClipFocusAndZoomAtProgress,
+  resolvePreBumperCtaWindow,
   resolveSlotFast,
   shouldWarnHeavyFile,
   type MaterialReadinessResult,
@@ -809,10 +810,17 @@ export function PreviewStage({
             s.project.showHookBanner &&
             s.project.hookText.trim().length > 0 &&
             (s.project.hookDurationSec <= 0 || s.localSeqTime <= s.project.hookDurationSec);
+          const ctaWinTick = resolvePreBumperCtaWindow(
+            s.project.clips,
+            s.totalDuration,
+            s.project.ctaEndDurationSec || (s.project.promoBannerText?.trim() ? 5 : 3.5)
+          );
           const ctaOn =
             s.project.showCtaEndCard &&
-            s.project.ctaBannerText.trim().length > 0 &&
-            s.localSeqTime >= Math.max(0, s.totalDuration - s.project.ctaEndDurationSec);
+            (Boolean(s.project.ctaBannerText.trim()) || Boolean(s.project.promoBannerText?.trim())) &&
+            ctaWinTick.end > 0 &&
+            s.localSeqTime >= ctaWinTick.start &&
+            s.localSeqTime < ctaWinTick.end;
           const hookAnimStep = hookOn && s.localSeqTime < 0.34 ? Math.floor(s.localSeqTime * 25) : 99;
 
           const key = `${clip.id}|${sub?.id ?? ''}|${wIdx}|${hookOn ? 1 : 0}|${ctaOn ? 1 : 0}|${hookAnimStep}`;
@@ -931,12 +939,20 @@ export function PreviewStage({
     (project.hookDurationSec <= 0 || seqTime <= project.hookDurationSec);
   const showPersistentNow =
     !isBumperClip && project.showPersistentLabel && project.persistentLabel.trim().length > 0;
+  const hasPromoText = Boolean(project.promoBannerText?.trim());
+  const hasCtaText = Boolean(project.ctaBannerText.trim());
+  const ctaWin = resolvePreBumperCtaWindow(
+    project.clips,
+    totalDuration,
+    project.ctaEndDurationSec || (hasPromoText ? 5 : 3.5)
+  );
   const showCtaNow =
     !isBumperClip &&
     project.showCtaEndCard &&
-    project.ctaBannerText.trim().length > 0 &&
-    totalDuration > 0 &&
-    seqTime >= Math.max(0, totalDuration - project.ctaEndDurationSec);
+    (hasPromoText || hasCtaText) &&
+    ctaWin.end > 0 &&
+    seqTime >= ctaWin.start &&
+    seqTime < ctaWin.end;
 
   const stageAspectStyle: React.CSSProperties =
     project.aspectRatio === '9:16'
@@ -1214,12 +1230,14 @@ export function PreviewStage({
                   width={48}
                   height={84}
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 h-full w-full scale-115 opacity-75 blur-[14px]"
+                  className="pointer-events-none absolute inset-0 h-full w-full scale-115 opacity-80 blur-[14px]"
                   style={{ imageRendering: 'auto' }}
                 />
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 bg-black/28"
+                  className={`pointer-events-none absolute inset-0 ${
+                    isBumperClip ? 'bg-black/8' : 'bg-black/16'
+                  }`}
                 />
               </>
             )}
@@ -1230,6 +1248,7 @@ export function PreviewStage({
               {([0, 1] as const).map((idx) => {
                 const isActive = activeDeck === idx;
                 const deckClip = isActive ? activeClip : deckClipRef.current[idx] ?? activeClip;
+                const deckIsBumper = deckClip?.category === 'bumper';
                 return (
                   <video
                     key={idx}
@@ -1277,15 +1296,15 @@ export function PreviewStage({
                       }
                     }}
                     className={`video-hw-layer absolute inset-0 h-full w-full ${
-                      deckClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
+                      deckClip?.fitMode === 'fit-blur' || deckIsBumper ? 'object-contain' : 'object-cover'
                     } ${isActive ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'}`}
                     style={{
                       objectPosition: deckClip
                         ? `${Math.round(deckClip.focusX * 100)}% ${Math.round(deckClip.focusY * 100)}%`
                         : '50% 50%',
-                      filter: colorGrade.cssFilter,
+                      filter: deckIsBumper ? 'none' : colorGrade.cssFilter,
                       transform:
-                        deckClip && deckClip.zoom > 1
+                        !deckIsBumper && deckClip && deckClip.zoom > 1
                           ? `translateZ(0) scale(${deckClip.zoom})`
                           : 'translateZ(0)',
                     }}
@@ -1642,11 +1661,24 @@ export function PreviewStage({
             {showCtaNow && (
               <div
                 className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center ${
-                  effectiveLetterbox ? 'bottom-[10%]' : 'bottom-4'
+                  effectiveLetterbox ? 'bottom-[11%]' : 'bottom-[6%]'
                 }`}
               >
-                <div className="max-w-[92%] rounded-lg border border-white/15 bg-black/82 px-3 py-1.5 text-center text-[11px] font-semibold leading-snug text-white">
-                  {project.ctaBannerText}
+                <div className="max-w-[92%] rounded-xl border border-[#FF5A1F]/65 bg-[#0B0C0E]/88 px-3 py-2 text-center leading-snug">
+                  {hasPromoText && (
+                    <p className="text-[9.5px] font-medium leading-tight text-white/92">
+                      {project.promoBannerText}
+                    </p>
+                  )}
+                  {hasCtaText && (
+                    <p
+                      className={`text-[11px] font-bold leading-tight text-[#FFD93D] ${
+                        hasPromoText ? 'mt-1' : ''
+                      }`}
+                    >
+                      {project.ctaBannerText}
+                    </p>
+                  )}
                 </div>
               </div>
             )}

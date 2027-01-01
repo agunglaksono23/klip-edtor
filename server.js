@@ -218,6 +218,24 @@ function normalizeBriefPayload(parsed) {
     }
     return null;
   }).filter((x) => Boolean(x)).slice(0, 15) : [];
+  const requiredPromoMessage = String(parsed.requiredPromoMessage ?? "").trim().slice(0, 400);
+  const requiredHookKeywords = extractStringList(parsed.requiredHookKeywords, 10);
+  const prohibitedRules = extractStringList(parsed.prohibitedRules, 15).map((r) => r.slice(0, 220));
+  const editingStandards = extractStringList(parsed.editingStandards, 12).map((s) => s.slice(0, 220));
+  const endingOrder = String(parsed.endingOrder ?? "").trim().slice(0, 200);
+  const editorialConcepts = Array.isArray(parsed.editorialConcepts) ? parsed.editorialConcepts.map((item) => {
+    if (!item || typeof item !== "object") return null;
+    const obj = item;
+    const title = String(obj.title ?? "").trim();
+    const headline = scrubServerText(String(obj.headline ?? "").trim(), bannedWords);
+    if (!title && !headline) return null;
+    return {
+      title: title || "Konsep",
+      theme: String(obj.theme ?? "").trim().slice(0, 140),
+      headline: headline.slice(0, 160),
+      flow: String(obj.flow ?? "").trim().slice(0, 320)
+    };
+  }).filter((x) => Boolean(x)).slice(0, 5) : [];
   return {
     ...parsed,
     title: String(parsed.title ?? "").trim() || "Campaign Baru",
@@ -230,8 +248,49 @@ function normalizeBriefPayload(parsed) {
     requiredHashtags,
     bannedWords,
     recommendedHooks: recommendedHooks.filter(Boolean),
-    castList
+    castList,
+    ...requiredPromoMessage ? { requiredPromoMessage } : {},
+    ...requiredHookKeywords.length ? { requiredHookKeywords } : {},
+    ...editorialConcepts.length ? { editorialConcepts } : {},
+    ...prohibitedRules.length ? { prohibitedRules } : {},
+    ...editingStandards.length ? { editingStandards } : {},
+    ...endingOrder ? { endingOrder } : {}
   };
+}
+function formatMasterBriefDirectives(brief) {
+  const lines = [];
+  const promo = String(brief.requiredPromoMessage ?? "").trim();
+  if (promo) lines.push(`Pesan Promosi Wajib: "${promo}"`);
+  const hookKeywords = extractStringList(brief.requiredHookKeywords, 10);
+  if (hookKeywords.length) {
+    lines.push(`Kata Kunci WAJIB di Hook/Headline awal: ${hookKeywords.join(" ATAU ")}`);
+  }
+  const endingOrder = String(brief.endingOrder ?? "").trim();
+  if (endingOrder) lines.push(`Urutan Ending Wajib: ${endingOrder}`);
+  if (Array.isArray(brief.editorialConcepts) && brief.editorialConcepts.length > 0) {
+    const concepts = brief.editorialConcepts.slice(0, 5).map((c, idx) => {
+      if (!c || typeof c !== "object") return "";
+      const o = c;
+      return `  ${idx + 1}) ${String(o.title ?? "Konsep")} [Tema: ${String(o.theme ?? "-")}] \u2014 Headline: "${String(o.headline ?? "-")}" \u2014 Alur: ${String(o.flow ?? "-")}`;
+    }).filter(Boolean);
+    if (concepts.length) {
+      lines.push(
+        `Konsep Kreatif Resmi (PILIH SATU yang paling cocok dengan materi, JANGAN digabung paksa!):
+${concepts.join("\n")}`
+      );
+    }
+  }
+  const prohibited = extractStringList(brief.prohibitedRules, 15);
+  if (prohibited.length) {
+    lines.push(`LARANGAN CAMPAIGN WAJIB DIPATUHI:
+${prohibited.map((r) => `  - ${r}`).join("\n")}`);
+  }
+  const standards = extractStringList(brief.editingStandards, 12);
+  if (standards.length) {
+    lines.push(`Standar Editing Brief:
+${standards.map((s) => `  - ${s}`).join("\n")}`);
+  }
+  return lines.join("\n");
 }
 function normalizeSubtitleRows(rawSubs, maxDuration, bannedWords = []) {
   if (!Array.isArray(rawSubs)) return [];
@@ -320,6 +379,7 @@ function sanitizeScanResponse(parsed, inputAssets, bannedWords) {
       bannedWords
     )
   } : parsed.editDirection;
+  const selectedConcept = parsed.selectedConcept ? scrubServerText(String(parsed.selectedConcept).trim(), bannedWords).slice(0, 100) : void 0;
   return {
     ...parsed,
     overallSummary,
@@ -328,7 +388,8 @@ function sanitizeScanResponse(parsed, inputAssets, bannedWords) {
     suggestedCaption,
     cueSheet,
     assets,
-    editDirection
+    editDirection,
+    ...selectedConcept ? { selectedConcept } : {}
   };
 }
 function extractCitationSources(interaction) {
@@ -385,10 +446,22 @@ async function handleParseBrief(rawBody) {
   const ai = getGeminiClient();
   const interaction = await withTimeout(
     ai.interactions.create({
-      model: PRO_MODEL,
-      system_instruction: 'Ekstrak seluruh aturan penting dari brief campaign video pendek (Bahasa Indonesia atau Inggris) menjadi JSON akurat dan terstruktur. Jangan mengarang aturan yang tidak tertulis di brief. Wajib ekstrak semua tokoh, artis, kreator, host, atau bintang tamu yang disebut ke dalam castList beserta perannya. Normalisasi hashtag wajib selalu diawali "#". Deteksi mode paling cocok: universal, podcast, reaksi, film, gaming, affiliate, atau custom.',
-      input: rawBrief.trim().slice(0, 14e3),
-      generation_config: { thinking_level: "low" },
+      model: FAST_MODEL,
+      system_instruction: `Ekstrak SELURUH aturan dari brief campaign video pendek (termasuk Master Creative Brief panjang) menjadi JSON akurat. Jangan mengarang aturan yang tidak tertulis di brief.
+WAJIB ekstrak jika tertulis di brief:
+- castList: semua tokoh, karakter, artis, host, atau bintang tamu beserta perannya.
+- requiredPromoMessage: pesan promosi wajib yang harus disampaikan kepada penonton (beda dari CTA jika keduanya terpisah).
+- requiredHookKeywords: kata/nama yang WAJIB muncul di headline/hook pembuka (mis. "Bossman", "My Stupid Boss 3").
+- editorialConcepts: setiap pilihan konsep/ide kreatif resmi (title, theme, headline, flow).
+- recommendedHooks: daftar headline pembuka dari setiap konsep/rekomendasi brief.
+- prohibitedRules: ringkasan larangan campaign yang panjang (mis. dilarang footage film lain, dilarang tanggal tertentu, dilarang hashtag/tag brand tertentu).
+- bannedWords: kata/brand/tag spesifik yang dilarang disebut di teks/caption/hashtag (mis. "falcon").
+- editingStandards: aturan teknis/gaya editing penting (mis. "Satu fokus utama", "Bumper utuh tanpa dipotong", "Transisi sederhana").
+- endingOrder: urutan penutup video (mis. "Pesan promosi \u2192 CTA \u2192 Official Bumper utuh").
+- materialSlots: semua daftar materi resmi yang disebut (Teaser, Klip, Reaksi, Official Bumper, dll).
+- requiredHashtags selalu diawali "#". Deteksi mode: universal, podcast, reaksi, film, gaming, affiliate, atau custom.`,
+      input: rawBrief.trim().slice(0, 24e3),
+      generation_config: { thinking_level: "minimal" },
       store: false,
       response_format: {
         type: "text",
@@ -409,13 +482,31 @@ async function handleParseBrief(rawBody) {
             allowedPlatforms: { type: "array", items: { type: "string" } },
             requiredHashtags: { type: "array", items: { type: "string" } },
             requiredCta: { type: "string" },
+            requiredPromoMessage: { type: "string" },
+            requiredHookKeywords: { type: "array", items: { type: "string" } },
             optionalScreenLabel: { type: "string" },
             bannedWords: { type: "array", items: { type: "string" } },
+            prohibitedRules: { type: "array", items: { type: "string" } },
+            editingStandards: { type: "array", items: { type: "string" } },
+            endingOrder: { type: "string" },
             requireReactionFootage: { type: "boolean" },
             requireMixingAsset: { type: "boolean" },
             requireBumperEnding: { type: "boolean" },
             bumperLabel: { type: "string" },
             recommendedHooks: { type: "array", items: { type: "string" } },
+            editorialConcepts: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  title: { type: "string" },
+                  theme: { type: "string" },
+                  headline: { type: "string" },
+                  flow: { type: "string" }
+                },
+                required: ["title", "headline"]
+              }
+            },
             castList: {
               type: "array",
               items: {
@@ -447,7 +538,7 @@ async function handleParseBrief(rawBody) {
         }
       }
     }),
-    25e3
+    22e3
   );
   const rawText = interaction.output_text ?? "";
   if (!rawText.trim()) {
@@ -458,7 +549,7 @@ async function handleParseBrief(rawBody) {
     status: 200,
     body: {
       ...normalizeBriefPayload(parsed),
-      modelUsed: PRO_MODEL,
+      modelUsed: FAST_MODEL,
       latencyMs: Date.now() - t0
     }
   };
@@ -497,10 +588,11 @@ async function handleRewriteHook(rawBody) {
   const narList = extractStringList(narratives, 6);
   const refHooks = extractStringList(recommendedHooks, 5);
   const cast = formatCastList(castList, 12);
+  const masterDirectives = formatMasterBriefDirectives(body);
   const ai = getGeminiClient();
   const interaction = await withTimeout(
     ai.interactions.create({
-      model: PRO_MODEL,
+      model: FAST_MODEL,
       system_instruction: `Kamu spesialis hook viral video pendek Indonesia (TikTok, Reels, Shorts) kelas clipper pro.
 Buat 4 hook pembuka tajam, natural, dan siap tampil di layar 3 detik pertama:
 1) Pola Kontras / Plot Twist (maks 8 kata)
@@ -509,15 +601,19 @@ Buat 4 hook pembuka tajam, natural, dan siap tampil di layar 3 detik pertama:
 4) Pola Spesifik / Reaksi Nyata (maks 9 kata)
 ATURAN WAJIB:
 - Sinkron 100% dengan brief, narasi, cast, tren live (jika ada), isi visual video (jika ada), dan mode kampanye.
+- Jika brief menetapkan "Kata Kunci WAJIB di Hook/Headline awal", SEMUA 4 hook WAJIB menyebut minimal salah satu kata kunci tersebut!
 - JANGAN tulis kalimat generik membosankan ("Jangan lupa tonton", "Video ini seru banget").
-- JANGAN sebut atau selipkan kata/tag/@akun terlarang.
-- Caption harus menyertakan CTA wajib & hashtag wajib persis bila ada.`,
+- JANGAN sebut atau selipkan kata/tag/@akun terlarang dan PATUHI seluruh LARANGAN CAMPAIGN.
+- Caption harus menyertakan pesan promosi wajib (bila ada), CTA wajib & hashtag wajib persis bila ada.`,
       input: `Campaign: ${String(briefTitle || "-")}
 Mode Konten: ${String(mode || "universal")}
 Durasi Target: ${Number(minDuration) || 10}\u2013${Number(maxDuration) || 60} detik (Hook luar maks ${Number(maxHookPercent) || 40}%)
 Judul Klip: ${String(clipTitle || "-")}
 Hook Saat Ini: ${String(currentHook || "-")}
 Brief / Tujuan: ${String(briefObjective || "-").slice(0, 2200)}
+${masterDirectives ? `
+ATURAN MASTER BRIEF:
+${masterDirectives}` : ""}
 Riset Tren Live: ${String(trendContext || "-").slice(0, 1500)}
 Isi Visual Klip yang Terbaca: ${String(visualContext || "-").slice(0, 1500)}
 Label Layar: ${String(optionalScreenLabel || "-")}
@@ -528,7 +624,7 @@ Platform: ${String(platform || "TikTok, Instagram, Shorts")}
 Hashtag Wajib: ${reqTags.length ? reqTags.join(" ") : "-"}
 CTA Wajib: ${String(requiredCta || "-")}
 KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ") : "-"}`,
-      generation_config: { thinking_level: "low" },
+      generation_config: { thinking_level: "minimal" },
       store: false,
       response_format: {
         type: "text",
@@ -544,7 +640,7 @@ KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ")
         }
       }
     }),
-    22e3
+    18e3
   );
   const rawText = interaction.output_text ?? "";
   if (!rawText.trim()) {
@@ -560,7 +656,7 @@ KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ")
       hooks: cleanHooks,
       caption: cleanCaption,
       suggestedHashtags: cleanTags,
-      modelUsed: PRO_MODEL,
+      modelUsed: FAST_MODEL,
       latencyMs: Date.now() - t0
     }
   };
@@ -607,18 +703,21 @@ async function handleAnalyzeBrief(rawBody) {
   const narratives = extractStringList(briefObj.narratives, 5);
   const castList = formatCastList(briefObj.castList, 12);
   const maxHookPct = Number(briefObj.maxHookPercent) || 40;
+  const masterDirectives = formatMasterBriefDirectives(briefObj);
   const systemInstruction = `Kamu editor video vertikal profesional untuk semua niche clipping Indonesia (podcast, reaksi, film, gaming, affiliate, edukasi).
 Aturan ketat:
 - Durasi target ${minClip}-${maxClip} detik (maks total sumber ${Math.round(maxDuration)} detik, hook luar maks ${maxHookPct}%).
-- Hook pembuka maksimal 8 kata, tajam (kontras / in media res / rasa penasaran) dan sinkron 100% dengan brief.
+- Hook pembuka maksimal 9 kata, tajam, dan WAJIB memuat kata kunci wajib di brief bila ditentukan.
 - Field subtitles: HANYA isi jika ada transkrip dialog/audio nyata. Pecah per 2\u20134 kata per baris agar ritme cepat gaya TikTok/Reels dengan timestamp detik (start/end) yang presisi sesuai audio nyata dan tidak melewati ${maxDuration.toFixed(1)} detik. Isi highlightWord dengan 1 kata paling berdampak di baris itu. Jika tidak ada dialog jelas, kembalikan array kosong []. JANGAN mengarang subtitle dan JANGAN menaruh instruksi brief ke subtitle!
-- Masukkan hashtag wajib (${requiredHashtags.join(", ") || "bebas"}) & CTA wajib (${String(briefObj.requiredCta || "bebas")}) di caption.
+- Masukkan pesan promosi wajib (bila ada), hashtag wajib (${requiredHashtags.join(", ") || "bebas"}) & CTA wajib (${String(briefObj.requiredCta || "bebas")}) di caption.
 - Hindari kata/tag terlarang: ${bannedWords.join(", ") || "tidak ada"}.`;
   const promptText = `Campaign: ${String(briefObj.title || "-")}
 Mode: ${String(briefObj.mode || niche || "universal")}
 Judul: ${String(sourceTitle || "Klip")}
 Durasi: ${maxDuration.toFixed(1)}s
-Brief: ${String(briefObj.objective || briefObj.rawBrief || "-").slice(0, 2200)}
+Brief: ${String(briefObj.objective || briefObj.rawBrief || "-").slice(0, 2600)}
+${masterDirectives ? `
+${masterDirectives}` : ""}
 ${narratives.length ? `Narasi: ${narratives.join(" | ")}` : ""}
 ${castList.length ? `Cast / Tokoh: ${castList.join(", ")}` : ""}
 ${hasTranscript ? `
@@ -633,14 +732,15 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
     });
   }
   inputBlocks.push({ type: "text", text: promptText });
+  const analyzeModel = hasAudio ? PRO_MODEL : FAST_MODEL;
   const ai = getGeminiClient();
   const interaction = await withTimeout(
     ai.interactions.create({
-      model: PRO_MODEL,
+      model: analyzeModel,
       system_instruction: systemInstruction,
       input: inputBlocks,
-      // Use 'low' thinking so audio timestamp alignment stays crisp without risking timeouts
-      generation_config: { thinking_level: "low" },
+      // Use 'low' thinking on audio for sharper timestamps; 'minimal' on text for sub-second speed
+      generation_config: { thinking_level: hasAudio ? "low" : "minimal" },
       store: false,
       response_format: {
         type: "text",
@@ -682,7 +782,7 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
         }
       }
     }),
-    42e3
+    hasAudio ? 48e3 : 18e3
   );
   const rawText = interaction.output_text ?? "";
   if (!rawText.trim()) {
@@ -702,7 +802,7 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
     body: {
       summary: scrubServerText(String(parsed.summary ?? ""), bannedWords),
       clips: sanitizedClips,
-      modelUsed: PRO_MODEL,
+      modelUsed: analyzeModel,
       latencyMs: Date.now() - t0
     }
   };
@@ -738,15 +838,18 @@ async function handleScanAssets(rawBody) {
   const bannedWords = extractStringList(brief.bannedWords, 30);
   const reqHashtags = normalizeHashtags(brief.requiredHashtags, [], 15);
   const castList = formatCastList(brief.castList, 12);
+  const masterDirectives = formatMasterBriefDirectives(brief);
+  const hookKeywords = extractStringList(brief.requiredHookKeywords, 10);
   const inputBlocks = [];
   const briefHeader = `TUGAS: Kamu adalah Creative Director & Senior Video Editor pendek viral Indonesia (level Opus Clip / CapCut Pro / Trailer Editor Bioskop).
 Kamu diberi STORYBOARD CONTACT SHEET berisi potongan frame BER-TIMESTAMP KUNING (mis. 00:05.2, 00:14.8, 00:23.4) dari SELURUH durasi setiap video yang diupload.
 JANGAN PERNAH menaruh semua video mentah utuh end-to-end! POTONG dan PILIH HANYA momen terbaik, terpanas, paling emosional, atau paling memancing penasaran!
+PATUHI SELURUH ATURAN MASTER BRIEF DI BAWAH DENGAN KETAT (konsep, kata kunci hook wajib, pesan promosi, urutan ending, larangan campaign, dan bumper utuh!).
 
 BRIEF CAMPAIGN:
 Campaign: ${String(brief.title || "Bebas")}
 Mode: ${String(brief.mode || "universal")}
-Tujuan: ${String(brief.objective || brief.rawBrief || "-").slice(0, 1400)}
+Tujuan: ${String(brief.objective || brief.rawBrief || "-").slice(0, 3200)}
 Batas durasi brief: ${minDur}\u2013${maxDur} detik (Total bahan mentah: ${totalRawDur.toFixed(1)} dtk)
 TARGET DURASI VIRAL IDEAL: ~${idealTotal} detik (WAJIB <= ${maxDur} detik! Buat potongan padat & cepat!)
 Hook luar maks: ${Number(brief.maxHookPercent) || 40}%
@@ -754,6 +857,9 @@ Cast/Tokoh: ${castList.join(", ") || "-"}
 CTA wajib: ${String(brief.requiredCta || "-")}
 Hashtag wajib: ${reqHashtags.join(" ") || "-"}
 Kata terlarang: ${bannedWords.join(", ") || "-"}
+${masterDirectives ? `
+=== ATURAN WAJIB MASTER BRIEF ===
+${masterDirectives}` : ""}
 ${transcriptHint ? `
 KONTEKS TREN LIVE & TRANSKRIP (wajib disinkronkan dengan hook dan pilihan potongan!):
 ${transcriptHint}` : ""}
@@ -768,19 +874,19 @@ PANDUAN KLASIFIKASI ASSET:
 
 ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK):
 1. Baca timestamp kuning pada setiap tile contact sheet! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
-2. Buat 4\u20139 potongan tajam (cueSheet) yang alurnya seperti editor pro:
+2. Buat 4\u20139 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep cerita utuh (isi field "selectedConcept"):
    - Cut #1 WAJIB role="hook" durasi 2.5\u20134.0 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / konflik / kejutan di video mana pun (cold open, boleh lompat dari tengah video!).
-   - Cut tengah: selang-seling "setup", "reaction", "climax" (masing-masing 3\u20139 detik, JANGAN lebih dari 12 detik!). Manfaatkan variasi dari beberapa video yang diupload supaya ritme dinamis.
-   - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh!
+   - Cut tengah: selang-seling "setup", "reaction", "climax" (masing-masing 3\u20139 detik, JANGAN lebih dari 12 detik!). Jaga kesinambungan cerita & jangan mengarang dialog.
+   - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh (MUTLAK JANGAN DIPOTONG!).
 3. Total durasi semua cut cueSheet WAJIB padat (~${idealTotal} dtk bila bahan cukup) dan MUTLAK <= ${maxDur} dtk!
 4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual timestamp) kenapa momen detik itu dipilih, dan "energy" 1\u20135 (5 paling panas/viral).
 5. Zoom: 1.0\u20131.16 (hook/reaksi/puncak bisa 1.08\u20131.14, bumper WAJIB 1.0).
 
-ATURAN WAJIB HOOK (anti bias & anti generik!):
-- Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 7 KATA, langsung merujuk ke adegan Cut #1 (role="hook") + konteks tren/tokoh bila tersedia!
-- Pola wajib: (1) Plot twist/kontras tajam, (2) Kalimat penasaran/emosi mentah, (3) Reaksi penonton/detail spesifik.
-- HARAM memakai kata klise/generik seperti "Jangan lupa", "Nonton sekarang", "Wajib tonton", "Keseruan", "Momen seru", "Behind the scenes", atau judul film saja!
+ATURAN WAJIB HOOK (anti bias & patuh brief!):
+- Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 9 KATA, merujuk ke adegan Cut #1 (role="hook") + konsep yang dipilih${hookKeywords.length ? ` \u2014 DAN WAJIB MENYEBUT SALAH SATU: ${hookKeywords.join(" / ")}!` : "!"}
+- HARAM memakai kata klise/generik seperti "Jangan lupa", "Nonton sekarang", "Wajib tonton", "Keseruan", "Momen seru", "Behind the scenes".
 - "suggestedHook" = pilihan hook TERKUAT dari "hookOptions".
+- "suggestedCaption" = caption natural yang memuat pesan promosi wajib (bila ada), CTA wajib, hashtag wajib, dan ZERO kata/larangan campaign.
 
 PENTING LAINNYA:
 - Deteksi "hasBakedSubtitles" = true bila terlihat subtitle/teks dialog/tulisan besar bawaan yang sudah tertanam di area tengah/bawah video, agar sistem TIDAK menumpuk subtitle baru di atasnya!
@@ -828,10 +934,10 @@ timestamp_storyboard: ${stampsText}`
   const ai = getGeminiClient();
   const interaction = await withTimeout(
     ai.interactions.create({
-      model: PRO_MODEL,
+      model: FAST_MODEL,
       system_instruction: "Kamu senior editor video pendek viral Indonesia. Baca timestamp kuning pada storyboard contact sheet, susun Cue Sheet potongan detik nyata yang padat (jangan dump video mentah utuh!), tulis 3 hook tajam non-generik, dan tentukan paket edit viral. Kembalikan JSON ketat sesuai schema.",
       input: inputBlocks,
-      generation_config: { thinking_level: "low" },
+      generation_config: { thinking_level: "minimal" },
       store: false,
       response_format: {
         type: "text",
@@ -839,6 +945,7 @@ timestamp_storyboard: ${stampsText}`
         schema: {
           type: "object",
           properties: {
+            selectedConcept: { type: "string" },
             overallSummary: { type: "string" },
             suggestedHook: { type: "string" },
             hookOptions: { type: "array", items: { type: "string" } },
@@ -961,7 +1068,7 @@ timestamp_storyboard: ${stampsText}`
         }
       }
     }),
-    45e3
+    42e3
   );
   const rawText = interaction.output_text ?? "";
   if (!rawText.trim()) {
@@ -973,7 +1080,7 @@ timestamp_storyboard: ${stampsText}`
     status: 200,
     body: {
       ...sanitized,
-      modelUsed: PRO_MODEL,
+      modelUsed: FAST_MODEL,
       latencyMs: Date.now() - t0
     }
   };

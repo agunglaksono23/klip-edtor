@@ -60,6 +60,7 @@ import {
 } from './utils/mediaUtils';
 import {
   cueSheetToTimelineClips,
+  resolveSafeFitMode,
   sanitizeAiCueSheet,
 } from './utils/cueSheetEngine';
 import {
@@ -583,9 +584,9 @@ export default function App() {
             category: v.category,
             startTime: 0,
             endTime: Number(v.duration.toFixed(1)),
-            fitMode: v.width && v.height && v.width > v.height ? 'fit-blur' : 'fill',
+            fitMode: resolveSafeFitMode(v, v.category === 'bumper'),
             focusX: 0.5,
-            focusY: 0.4,
+            focusY: v.category === 'bumper' ? 0.5 : 0.4,
             zoom: 1,
             speed: 1,
             volume: 1,
@@ -644,9 +645,9 @@ export default function App() {
         category: asset.category,
         startTime: 0,
         endTime: Number(asset.duration.toFixed(1)),
-        fitMode: asset.width && asset.height && asset.width > asset.height ? 'fit-blur' : 'fill',
+        fitMode: resolveSafeFitMode(asset, asset.category === 'bumper'),
         focusX: 0.5,
-        focusY: 0.4,
+        focusY: asset.category === 'bumper' ? 0.5 : 0.4,
         zoom: 1,
         speed: 1,
         volume: 1,
@@ -1627,7 +1628,8 @@ export default function App() {
       const needsBriefParse =
         effectiveBrief.rawBrief.trim().length >= 20 &&
         (effectiveBrief.materialSlots.length === 0 ||
-          effectiveBrief.rawBriefParsedSignature !== currentRawSig);
+          effectiveBrief.rawBriefParsedSignature !== currentRawSig ||
+          (!effectiveBrief.requiredPromoMessage && !effectiveBrief.recommendedHooks.length));
       if (needsBriefParse) {
         let parsed: Partial<CampaignBrief> = {};
         if (aiConfigured === true) {
@@ -1746,7 +1748,7 @@ export default function App() {
       // 3) Re-check brief material readiness AFTER AI reads the real footage
       const updatedReadiness = analyzeMaterialReadiness(effectiveBrief, workingAssets);
 
-      // Resolve Creative Director plan (AI Vision decision when available, trend/mode preset fallback otherwise)
+      // Resolve Creative Director plan (AI Vision decision when available, clean gentle fallback otherwise)
       const fallbackPreset = liveTrend?.recommendedPreset
         ? getViralStylePreset(liveTrend.recommendedPreset)
         : getRecommendedPresetForMode(effectiveBrief.mode);
@@ -1755,7 +1757,14 @@ export default function App() {
         ? directionToProjectPatch(finalDirection)
         : {
             ...presetToProjectPatch(fallbackPreset),
-            aiDirectorNote: liveTrend?.directorNote || finalDirection.directorNote,
+            // Keep offline/fallback cuts gentle & bright: no harsh white flashes or dark cropping bars
+            transitionStyle: 'crossfade' as const,
+            letterboxBars: false,
+            vignetteIntensity: 0.12,
+            cutShake: false,
+            aiDirectorNote:
+              liveTrend?.directorNote ||
+              'Mode cadangan lokal aktif (GEMINI_API_KEY belum terpasang di server): potongan dibuat berurutan, bersih tanpa flash keras.',
           };
 
       // 4) Build tight highlight EDL Cue Sheet (NEVER dump raw 2-minute footage end-to-end!)
@@ -1770,10 +1779,12 @@ export default function App() {
       const cueClips = cueSheetToTimelineClips(
         finalCueSheet,
         workingAssets,
-        finalDirection.punchZoom
+        usedFallbackHeuristic ? 1 : finalDirection.punchZoom
       );
 
-      // Gently strip silence ONLY on longer non-bumper body clips (>= 4.5s) so tight AI hooks stay intact!
+      // Skip silence jump-cutting on fallback mode and film/comedy clips so comedic pauses stay natural!
+      const skipSilenceCut =
+        usedFallbackHeuristic || effectiveBrief.mode === 'film' || effectiveBrief.mode === 'reaksi';
       const cueSlots = buildSequenceSlots(cueClips);
       const cutClips: TimelineClip[] = [];
       const silenceReplacements: SourceSpanReplacement[] = [];
@@ -1781,7 +1792,7 @@ export default function App() {
       for (const slot of cueSlots) {
         const clip = slot.clip;
         const clipLen = clip.endTime - clip.startTime;
-        if (clip.category === 'bumper' || clip.cueRole === 'hook' || clipLen < 4.5) {
+        if (skipSilenceCut || clip.category === 'bumper' || clip.cueRole === 'hook' || clipLen < 4.5) {
           cutClips.push(clip);
           silenceReplacements.push({
             assetId: clip.assetId,
@@ -1877,13 +1888,14 @@ export default function App() {
         }
         return {
           ...c,
-          zoom:
-            c.zoom > 1.01
+          zoom: usedFallbackHeuristic
+            ? 1
+            : c.zoom > 1.01
               ? c.zoom
               : idx % 2 === 1
                 ? finalDirection.punchZoom
                 : 1,
-          kenBurnsZoom: idx % 3 === 0 ? 0.06 : c.kenBurnsZoom ?? 0,
+          kenBurnsZoom: usedFallbackHeuristic ? 0 : idx % 3 === 0 ? 0.06 : c.kenBurnsZoom ?? 0,
         };
       });
 
@@ -2017,8 +2029,10 @@ export default function App() {
             : prev.trendResearch,
           persistentLabel: effectiveBrief.optionalScreenLabel,
           showPersistentLabel: Boolean(effectiveBrief.optionalScreenLabel),
+          promoBannerText: builtMeta.promoBannerText,
           ctaBannerText: effectiveBrief.requiredCta,
           showCtaEndCard: builtMeta.showCtaEndCard,
+          ctaEndDurationSec: builtMeta.ctaEndDurationSec,
           suppressOverlaysOnBumper: true,
           suppressSubtitlesForBaked: suppressBaked,
         };

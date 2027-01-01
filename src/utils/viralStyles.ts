@@ -31,7 +31,7 @@ export const COLOR_GRADE_LIST: ColorGradeMeta[] = [
   {
     id: 'cinema',
     label: 'Sinematik',
-    cssFilter: 'contrast(1.18) saturate(0.92) brightness(0.98) sepia(0.08)',
+    cssFilter: 'contrast(1.08) saturate(1.04) brightness(1.03)',
     hint: 'Warna film layar lebar hangat & dalam',
   },
   {
@@ -153,10 +153,10 @@ export const VIRAL_STYLE_PRESETS: ViralStylePreset[] = [
     bgmDucking: true,
     showProgressBar: true,
     progressBarColor: '#FF5A1F',
-    vignetteIntensity: 0.38,
-    letterboxBars: true,
+    vignetteIntensity: 0.16,
+    letterboxBars: false,
     cutShake: false,
-    recommendedZoom: 1.08,
+    recommendedZoom: 1.06,
   },
   {
     id: 'gaming-hype',

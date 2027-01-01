@@ -161,6 +161,35 @@ export function getHookDurationRatio(clips: TimelineClip[]): number {
   return (hookDur / total) * 100;
 }
 
+/**
+ * Resolves the exact [start, end] sequence window for the Promo Message + CTA end card.
+ * Anchors strictly BEFORE the first trailing bumper clip so overlays NEVER disappear
+ * inside the clean Official Bumper ending.
+ */
+export function resolvePreBumperCtaWindow(
+  clips: TimelineClip[],
+  totalDuration: number,
+  ctaDurationSec: number
+): { start: number; end: number; hasTrailingBumper: boolean } {
+  if (clips.length === 0 || totalDuration <= 0) {
+    return { start: 0, end: 0, hasTrailingBumper: false };
+  }
+  const slots = buildSequenceSlots(clips);
+  let firstTrailingBumperIdx = clips.length;
+  for (let i = clips.length - 1; i >= 0; i--) {
+    if (clips[i].category === 'bumper') {
+      firstTrailingBumperIdx = i;
+    } else {
+      break;
+    }
+  }
+  const hasTrailingBumper = firstTrailingBumperIdx > 0 && firstTrailingBumperIdx < clips.length;
+  const end = hasTrailingBumper ? slots[firstTrailingBumperIdx].seqStart : totalDuration;
+  const dur = Math.max(2.5, Number.isFinite(ctaDurationSec) && ctaDurationSec > 0 ? ctaDurationSec : 4);
+  const start = Math.max(0, end - dur);
+  return { start, end, hasTrailingBumper };
+}
+
 export function getActiveSubtitleAtTime(
   segments: SubtitleSegment[],
   currentTime: number
@@ -677,10 +706,10 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
     if (pct >= 5 && pct <= 90) result.maxHookPercent = pct;
   }
 
-  // Required bumper & reaction detection (generic across campaigns)
-  if (/bumper\s*ending|ending\s*wajib|outro\s*wajib/i.test(text)) {
+  // Required bumper & reaction detection (generic across campaigns, including "Official Bumper")
+  if (/official\s*bumper|bumper\s*ending|ending\s*wajib|outro\s*wajib/i.test(text)) {
     result.requireBumperEnding = true;
-    const bumperLine = text.match(/bumper\s*ending[^\n.]*/i);
+    const bumperLine = text.match(/(?:official\s*bumper|bumper\s*ending)[^\n.]*/i);
     if (bumperLine) {
       result.bumperLabel = bumperLine[0].trim().slice(0, 80);
     }
@@ -700,14 +729,14 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
   if (result.requireBumperEnding) {
     slots.push({
       category: 'bumper',
-      label: 'Bumper Ending Wajib',
+      label: 'Official Bumper Wajib',
       required: true,
     });
   }
   if (/trailer|teaser|materi\s*lengkap|cuplikan\s*utama|demo\s*produk|gameplay/i.test(text)) {
     slots.push({
       category: 'trailer',
-      label: 'Materi Utama / Trailer',
+      label: 'Materi Utama / Teaser',
       required: !result.requireReactionFootage,
     });
   } else if (result.requireMixingAsset && !slots.some((s) => s.category === 'trailer')) {
@@ -735,7 +764,7 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
     result.mode = 'gaming';
   } else if (/affiliate|keranjang|checkout|shopee|tiktok\s*shop/i.test(text)) {
     result.mode = 'affiliate';
-  } else if (/bioskop|trailer|pemeran|film|bumper\s*ending/i.test(text)) {
+  } else if (/bioskop|trailer|teaser|pemeran|film|official\s*bumper|bumper\s*ending/i.test(text)) {
     result.mode = 'film';
   } else if (/podcast|narasumber|wawancara/i.test(text)) {
     result.mode = 'podcast';
@@ -749,6 +778,32 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
   if (/instagram|reels/i.test(text)) platforms.push('Instagram');
   if (/youtube|shorts/i.test(text)) platforms.push('YouTube Shorts');
   if (platforms.length > 0) result.allowedPlatforms = platforms;
+
+  // Promo message extraction (quoted message under "Pesan wajib" / "Promotional Message")
+  const promoQuoted = text.match(/Pesan\s+wajib[^\n:]*:\s*[“"]([^”"]+)[”"]/i);
+  if (promoQuoted) {
+    result.requiredPromoMessage = promoQuoted[1].trim();
+  }
+
+  // Mandatory hook keywords extraction ("Headline wajib menyebut Bossman atau My Stupid Boss 3 sejak awal video.")
+  const hookKwMatch = text.match(
+    /Headline\s+wajib\s+menyebut\s+([^\n.]+?)(?:\s+sejak\s+awal|\s+di\s+awal|\s*[.\n]|$)/i
+  );
+  if (hookKwMatch) {
+    const kws = hookKwMatch[1]
+      .split(/\s+(?:atau|or|\/)\s+|,/i)
+      .map((s) => s.trim().replace(/^[“"]+|[”"]+$/g, ''))
+      .filter((s) => s.length >= 2);
+    if (kws.length > 0) {
+      result.requiredHookKeywords = Array.from(new Set(kws));
+    }
+  }
+
+  // Ending order extraction
+  const endingOrderMatch = text.match(/Urutan\s+akhir[^\n:]*:\s*([^\n]+)/i);
+  if (endingOrderMatch) {
+    result.endingOrder = endingOrderMatch[1].trim();
+  }
 
   // CTA extraction (quoted phrase preferred)
   const ctaQuoted = text.match(/CTA[^\n:]*:\s*[“"]([^”"]+)[”"]/i);
@@ -765,14 +820,18 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
     result.optionalScreenLabel = labelMatch[1].trim();
   }
 
-  // Generic banned words extraction (tag/mention + common policy keywords)
+  // Generic banned words extraction (handles BOTH single-line "Dilarang ..." and bullet lists below "DILARANG:")
   const bannedFound: string[] = [];
-  const dilarangLines = text.match(/dilarang[^:\n]*[:!]?\s*[^\n]+/gi) ?? [];
-  for (const line of dilarangLines) {
-    const lower = line.toLowerCase();
-    for (const m of lower.matchAll(/(?:tag|mention|akun)\s+(?:akun\s+)?@?([a-z0-9_]{3,})/gi)) {
+  const prohibitedRules: string[] = [];
+  const scanBannedLine = (rawLine: string) => {
+    const lower = rawLine.toLowerCase();
+    for (const m of lower.matchAll(
+      /(?:tag|mention|akun|hashtag)(?:,\s*(?:mention|ajakan\s+kolaborasi|atau|hashtag))*\s+(?:akun\s+)?@?([a-z0-9_]{3,})/gi
+    )) {
       const token = m[1].toLowerCase();
-      if (!['akun', 'atau', 'dan', 'baik', 'yang', 'dari', 'pemeran', 'official', 'brand'].includes(token)) {
+      if (
+        !['akun', 'atau', 'dan', 'baik', 'yang', 'dari', 'pemeran', 'official', 'brand', 'mention', 'kolaborasi', 'hashtag', 'tag', 'wajib'].includes(token)
+      ) {
         bannedFound.push(token, `@${token}`, `#${token}`);
       }
     }
@@ -782,12 +841,48 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
     if (lower.includes('politik')) bannedFound.push('politik');
     if (lower.includes('bot')) bannedFound.push('bot');
     if (lower.includes('judi') || lower.includes('slot')) bannedFound.push('judi', 'slot');
+  };
+
+  const dilarangLines = text.match(/dilarang[^\n]*[:!]?[^\n]*/gi) ?? [];
+  for (const line of dilarangLines) scanBannedLine(line);
+
+  const dilarangBlock = text.match(/(?:^|\n)\s*DILARANG\s*:?\s*\n((?:\s*[-•*]\s+[^\n]+\n?)+)/i);
+  if (dilarangBlock) {
+    for (const rawBullet of dilarangBlock[1].split('\n')) {
+      const cleaned = rawBullet.replace(/^\s*[-•*]\s+/, '').trim();
+      if (!cleaned) continue;
+      prohibitedRules.push(cleaned);
+      scanBannedLine(cleaned);
+    }
   }
   if (bannedFound.length > 0) {
     result.bannedWords = Array.from(new Set(bannedFound));
   }
+  if (prohibitedRules.length > 0) {
+    result.prohibitedRules = prohibitedRules.slice(0, 15);
+  }
 
-  // Extract recommended hooks section if present
+  // Extract KONSEP 1/2/3 editorial concepts & headlines from Master Creative Briefs
+  const conceptMatches = Array.from(
+    text.matchAll(
+      /KONSEP\s+\d+\s*[—\-:]\s*([^\n]+)\n[\s\S]*?(?:Tema\s*:\s*([^\n]+)\n)?[\s\S]*?Headline\s*:\s*\n?\s*[“"]([^”"]+)[”"]/gi
+    )
+  );
+  const extractedHeadlines: string[] = [];
+  if (conceptMatches.length > 0) {
+    result.editorialConcepts = conceptMatches.slice(0, 5).map((m) => {
+      const headline = m[3].trim();
+      extractedHeadlines.push(headline);
+      return {
+        title: m[1].trim(),
+        theme: (m[2] ?? '').trim(),
+        headline,
+        flow: '',
+      };
+    });
+  }
+
+  // Extract recommended hooks section if present, else fall back to KONSEP headlines
   const hooksBlock = text.match(/Rekomendasi Hook[^\n]*\n([\s\S]*?)(?:\n\n|\nPemeran|\nMateri|$)/i);
   if (hooksBlock) {
     const hooks = hooksBlock[1]
@@ -796,11 +891,20 @@ export function parseRawBriefText(rawText: string): Partial<CampaignBrief> {
       .filter((l) => l.length >= 12);
     if (hooks.length > 0) result.recommendedHooks = hooks;
   }
+  if ((!result.recommendedHooks || result.recommendedHooks.length === 0) && extractedHeadlines.length > 0) {
+    result.recommendedHooks = extractedHeadlines;
+  }
 
-  // Infer short title from first meaningful line
-  const firstLine = text.split('\n').map((l) => l.trim()).find((l) => l.length >= 5 && l.length <= 70);
-  if (firstLine && !/^(wajib|dilarang|durasi)/i.test(firstLine)) {
-    result.title = firstLine.replace(/[:\-]+$/, '').trim();
+  // Infer short title from first meaningful heading line (skipping generic "MASTER CREATIVE BRIEF")
+  const lines = text
+    .split('\n')
+    .map((l) => l.replace(/^#+\s*/, '').trim())
+    .filter((l) => l.length >= 5 && l.length <= 75);
+  const titleLine = lines.find(
+    (l) => !/^(master\s+creative\s+brief|wajib|dilarang|durasi)/i.test(l)
+  );
+  if (titleLine) {
+    result.title = titleLine.replace(/[:\-]+$/, '').trim();
   }
 
   return result;
@@ -949,8 +1053,10 @@ export interface AutoBuildOutput {
   subtitlePositionY: number;
   persistentLabel: string;
   showPersistentLabel: boolean;
+  promoBannerText: string;
   ctaBannerText: string;
   showCtaEndCard: boolean;
+  ctaEndDurationSec: number;
   hashtags: string[];
   caption: string;
   hookText: string;
@@ -1005,6 +1111,17 @@ export function autoBuildSequenceFromBrief(
   const toClip = (a: MediaAsset, maxLen?: number): TimelineClip => {
     const safeDur = Math.max(0.5, a.duration);
     const endTime = maxLen ? Number(Math.min(safeDur, Math.max(1, maxLen)).toFixed(1)) : Number(safeDur.toFixed(1));
+    const isBumper = a.category === 'bumper';
+    const ratio = a.width && a.height ? a.width / a.height : 0;
+    const targetRatio =
+      brief.aspectRatio === '9:16' ? 9 / 16 : brief.aspectRatio === '4:5' ? 4 / 5 : brief.aspectRatio === '1:1' ? 1 : 16 / 9;
+    const fitMode = isBumper
+      ? ratio > 0 && Math.abs(ratio - targetRatio) <= 0.06
+        ? 'fill'
+        : 'fit-blur'
+      : a.width && a.height && a.width > a.height
+        ? 'fit-blur'
+        : 'fill';
     return {
       id: `tclip-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       assetId: a.id,
@@ -1012,9 +1129,9 @@ export function autoBuildSequenceFromBrief(
       category: a.category,
       startTime: 0,
       endTime,
-      fitMode: a.width && a.height && a.width > a.height ? 'fit-blur' : 'fill',
+      fitMode,
       focusX: 0.5,
-      focusY: 0.4,
+      focusY: isBumper ? 0.5 : 0.4,
       zoom: 1,
       speed: 1,
       volume: 1,
@@ -1077,7 +1194,11 @@ export function autoBuildSequenceFromBrief(
     return 0;
   });
 
-  const rawHook = existingProject?.hookText?.trim() || brief.recommendedHooks[0] || '';
+  const rawHook =
+    existingProject?.hookText?.trim() ||
+    brief.recommendedHooks[0] ||
+    brief.editorialConcepts?.[0]?.headline ||
+    '';
   const chosenHook = scrubBannedWords(rawHook, brief.bannedWords || []).clean;
   const mergedTags = Array.from(
     new Set([...(existingProject?.hashtags ?? []), ...brief.requiredHashtags])
@@ -1087,6 +1208,7 @@ export function autoBuildSequenceFromBrief(
     brief
   );
   const stylePreset = getDefaultFontsForMode(brief.mode);
+  const promoText = (brief.requiredPromoMessage ?? '').trim();
 
   return {
     clips,
@@ -1101,8 +1223,10 @@ export function autoBuildSequenceFromBrief(
     subtitlePositionY: stylePreset.subtitlePositionY,
     persistentLabel: brief.optionalScreenLabel,
     showPersistentLabel: Boolean(brief.optionalScreenLabel),
+    promoBannerText: promoText,
     ctaBannerText: brief.requiredCta,
-    showCtaEndCard: Boolean(brief.requiredCta) && !clips.some((c) => c.category === 'bumper'),
+    showCtaEndCard: Boolean(brief.requiredCta.trim()) || Boolean(promoText),
+    ctaEndDurationSec: promoText ? 5 : 3.5,
     hashtags: mergedTags,
     caption: enforcedCaption,
     hookText: chosenHook,

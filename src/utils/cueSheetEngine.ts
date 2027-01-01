@@ -40,12 +40,22 @@ export function formatCueStamp(sec: number): string {
   return `${String(m).padStart(2, '0')}:${s.toFixed(1).padStart(4, '0')}`;
 }
 
+function isLikelyBumperAsset(asset: MediaAsset): boolean {
+  if (asset.category === 'bumper') return true;
+  const lower = asset.name.toLowerCase();
+  return (
+    lower.includes('bumper') ||
+    lower.includes('ending') ||
+    lower.includes('outro') ||
+    lower.includes('endcard') ||
+    lower.includes('end_card')
+  );
+}
+
 /**
- * Fallback viral highlight cue sheet when AI response has no cueSheet (offline / retry).
- * NEVER dumps full raw unedited multi-minute clips — instead picks tight, energetic slices:
- * 1) Hot 3.2s cold-open hook from peak middle section of primary footage
- * 2) Balanced 5–8s highlight segments across body/reaction clips
- * 3) Mandatory bumper strictly last (full clean duration)
+ * Fallback highlight cue sheet when AI response has no cueSheet (offline / retry).
+ * Produces clean, sequential, non-overlapping slices that preserve comedic/dialogue
+ * context (never chops randomly into the middle of a sentence or puts bumper mid-video).
  */
 export function buildFallbackHighlightCueSheet(
   assets: MediaAsset[],
@@ -54,13 +64,14 @@ export function buildFallbackHighlightCueSheet(
   const videos = assets.filter((a) => a.kind === 'video');
   if (videos.length === 0) return [];
 
-  const bumpers = videos.filter((v) => v.category === 'bumper');
-  const reactions = videos.filter((v) => v.category === 'reaksi' && v.matchesBrief !== false);
-  const bodies = videos.filter(
-    (v) => v.category !== 'bumper' && v.category !== 'reaksi' && v.matchesBrief !== false
+  const bumpers = videos.filter((v) => isLikelyBumperAsset(v));
+  const nonBumpers = videos.filter((v) => !isLikelyBumperAsset(v));
+  const reactions = nonBumpers.filter((v) => v.category === 'reaksi' && v.matchesBrief !== false);
+  const bodies = nonBumpers.filter(
+    (v) => v.category !== 'reaksi' && v.matchesBrief !== false
   );
   const pool = [...bodies, ...reactions];
-  const activePool = pool.length > 0 ? pool : videos.filter((v) => v.category !== 'bumper');
+  const activePool = pool.length > 0 ? pool : nonBumpers;
 
   const bumperDur = bumpers.reduce((acc, b) => acc + Math.max(0.5, b.duration), 0);
   const targetTotal = Math.min(brief.maxDuration || 60, getIdealViralTargetDuration(brief));
@@ -70,45 +81,43 @@ export function buildFallbackHighlightCueSheet(
   let idx = 0;
 
   if (activePool.length > 0) {
-    // 1) Cold-open 3.2s HOOK cut from peak (~35%–50%) of first compelling video
+    // 1) Opening 3.5s HOOK segment starting cleanly at 0 (no jarring mid-word cut!)
     const hookSrc = activePool[0];
-    const hookLen = Math.min(hookSrc.duration, Math.min(3.5, Math.max(2.0, bodyBudget * 0.14)));
-    const hookStart =
-      hookSrc.duration > hookLen + 4
-        ? clamp(hookSrc.duration * 0.36, 0, Math.max(0, hookSrc.duration - hookLen))
-        : 0;
+    const hookLen = Math.min(hookSrc.duration, Math.min(3.5, Math.max(2.0, bodyBudget * 0.16)));
 
     items.push({
       id: `cue-fb-${idx++}`,
       assetId: hookSrc.id,
       assetName: hookSrc.name,
-      startTime: round1(hookStart),
-      endTime: round1(Math.min(hookSrc.duration, hookStart + hookLen)),
+      startTime: 0,
+      endTime: round1(hookLen),
       role: 'hook',
-      label: 'Cold Open Puncak',
-      reason: 'Cuplikan pembuka cepat dari momen tengah agar 3 detik pertama langsung memikat.',
-      energy: 5,
-      zoom: 1.12,
+      label: 'Hook Pembuka',
+      reason: 'Opening bersih dari awal adegan dengan headline brief agar alur tidak terpotong.',
+      energy: 4,
+      zoom: 1,
     });
 
-    const remainBudget = Math.max(2, bodyBudget - hookLen);
-    // Distribute remaining seconds across up to 6 punchy cuts from ALL uploaded non-bumper clips
-    const selectedAssets = activePool.slice(0, 6);
-    const perClipBudget = remainBudget / selectedAssets.length;
+    // 2) Continue sequentially without repeating or overlapping the same moment!
+    let remainBudget = Math.max(0, bodyBudget - hookLen);
+    const maxPerClip = activePool.length === 1 ? remainBudget : Math.max(5, remainBudget / activePool.length);
 
-    selectedAssets.forEach((asset, i) => {
-      const len = Math.min(asset.duration, clamp(perClipBudget, 3.0, 9.0));
-      let start = 0;
-      if (asset.id === hookSrc.id && asset.duration > hookStart + hookLen + len + 1) {
-        start = Math.min(asset.duration - len, hookStart + hookLen + 1);
-      } else if (asset.duration > len + 2) {
-        start = clamp(asset.duration * (asset.category === 'reaksi' ? 0.25 : 0.15), 0, asset.duration - len);
-      }
-      const end = Math.min(asset.duration, start + len);
+    for (let i = 0; i < activePool.length && remainBudget >= 1.5; i++) {
+      const asset = activePool[i];
+      const start = i === 0 ? hookLen : 0;
+      const avail = Math.max(0, asset.duration - start);
+      if (avail < 1.5) continue;
+
+      const sliceLen = Math.min(avail, remainBudget, clamp(maxPerClip, 4.0, 14.0));
+      if (sliceLen < 1.5) continue;
+
+      const end = Math.min(asset.duration, start + sliceLen);
+      remainBudget -= end - start;
+
       const role: CueRole =
         asset.category === 'reaksi'
           ? 'reaction'
-          : i === selectedAssets.length - 1
+          : i === activePool.length - 1
             ? 'climax'
             : 'setup';
 
@@ -123,19 +132,19 @@ export function buildFallbackHighlightCueSheet(
           role === 'reaction'
             ? 'Momen Reaksi'
             : role === 'climax'
-              ? 'Klimaks / Penutup'
-              : `Highlight #${i + 1}`,
+              ? 'Adegan Puncak'
+              : `Adegan Utama #${i + 1}`,
         reason:
           role === 'reaction'
-            ? 'Potongan ekspresi/testimoni inti tanpa jeda panjang.'
-            : 'Bagian paling padat dari klip sesuai batas durasi brief.',
+            ? 'Potongan reaksi berurutan menjaga konteks ekspresi pemain.'
+            : 'Kelanjutan adegan utuh agar cerita mudah diikuti.',
         energy: role === 'climax' || role === 'reaction' ? 4 : 3,
-        zoom: i % 2 === 1 ? 1.1 : 1,
+        zoom: 1,
       });
-    });
+    }
   }
 
-  // Always place required bumper ending strictly last (clean, untouched duration)
+  // Always place required bumper ending strictly last (clean, untouched full duration)
   for (const b of bumpers.slice(0, 1)) {
     items.push({
       id: `cue-fb-${idx++}`,
@@ -144,8 +153,8 @@ export function buildFallbackHighlightCueSheet(
       startTime: 0,
       endTime: round1(Math.max(0.5, b.duration)),
       role: 'bumper',
-      label: 'Ending / Bumper',
-      reason: 'Penutup wajib campaign diletakkan utuh di paling akhir.',
+      label: 'Official Bumper',
+      reason: 'Penutup wajib campaign diputar utuh di paling akhir.',
       energy: 2,
       zoom: 1,
     });
@@ -285,35 +294,53 @@ export function sanitizeAiCueSheet(
 }
 
 /**
+ * Returns 'fit-blur' for landscape clips and for any bumper that is not already ~9:16
+ * (so 4:5, 1:1, and 16:9 Official Bumpers NEVER crop logos or release-date text!).
+ */
+export function resolveSafeFitMode(
+  asset: Pick<MediaAsset, 'width' | 'height' | 'category'> | undefined,
+  isBumper: boolean,
+  targetRatio = 9 / 16
+): 'fill' | 'fit-blur' {
+  const w = asset?.width ?? 0;
+  const h = asset?.height ?? 0;
+  if (isBumper) {
+    if (!w || !h) return 'fit-blur';
+    const aspect = w / h;
+    return Math.abs(aspect - targetRatio) <= 0.06 ? 'fill' : 'fit-blur';
+  }
+  return w > 0 && h > 0 && w > h ? 'fit-blur' : 'fill';
+}
+
+/**
  * Converts a validated Cue Sheet EDL into actual timeline clips ready to play & export.
  */
 export function cueSheetToTimelineClips(
   cueSheet: CueSheetItem[],
   assets: MediaAsset[],
-  defaultPunchZoom = 1.1
+  defaultPunchZoom = 1.06
 ): TimelineClip[] {
   const assetMap = new Map(assets.map((a) => [a.id, a]));
   return cueSheet.map((cue, idx) => {
     const asset = assetMap.get(cue.assetId);
-    const isLandscape = Boolean(asset?.width && asset?.height && asset.width > asset.height);
-    const zoom =
-      cue.role === 'bumper'
-        ? 1
-        : cue.zoom > 1.01
-          ? cue.zoom
-          : idx % 2 === 1
-            ? defaultPunchZoom
-            : 1;
+    const isBumper = cue.role === 'bumper' || asset?.category === 'bumper';
+    const zoom = isBumper
+      ? 1
+      : cue.zoom > 1.01
+        ? cue.zoom
+        : idx % 2 === 1 && defaultPunchZoom > 1.01
+          ? defaultPunchZoom
+          : 1;
     return {
       id: `tclip-cue-${Date.now()}-${idx}`,
       assetId: cue.assetId,
       title: cue.label || asset?.name.replace(/\.[^/.]+$/, '').slice(0, 32) || `Scene ${idx + 1}`,
-      category: cue.role === 'bumper' ? 'bumper' : cue.role === 'hook' ? 'hook' : asset?.category ?? 'trailer',
+      category: isBumper ? 'bumper' : cue.role === 'hook' ? 'hook' : asset?.category ?? 'trailer',
       startTime: cue.startTime,
       endTime: cue.endTime,
-      fitMode: isLandscape ? 'fit-blur' : 'fill',
+      fitMode: resolveSafeFitMode(asset, isBumper),
       focusX: 0.5,
-      focusY: 0.4,
+      focusY: isBumper ? 0.5 : 0.4,
       zoom,
       speed: 1,
       volume: 1,

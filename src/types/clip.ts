@@ -212,6 +212,7 @@ export interface SequenceProject {
   hookDurationSec: number;
   persistentLabel: string;
   showPersistentLabel: boolean;
+  promoBannerText?: string;
   ctaBannerText: string;
   showCtaEndCard: boolean;
   ctaEndDurationSec: number;

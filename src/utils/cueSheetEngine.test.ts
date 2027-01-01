@@ -7,6 +7,7 @@ import {
   enforceCueSheetBudget,
   formatCueStamp,
   getIdealViralTargetDuration,
+  resolveSafeFitMode,
   sanitizeAiCueSheet,
 } from './cueSheetEngine';
 
@@ -160,4 +161,26 @@ test('cueSheetToTimelineClips sets fit-blur for landscape clips and keeps bumper
   assert.equal(clips[1].fitMode, 'fill');
   assert.equal(clips[1].zoom, 1);
   assert.equal(clips[1].category, 'bumper');
+});
+
+test('resolveSafeFitMode uses fit-blur for 4:5, 1:1, and 16:9 bumpers to prevent text cropping', () => {
+  assert.equal(resolveSafeFitMode(makeAsset({ width: 1080, height: 1920, category: 'bumper' }), true), 'fill');
+  assert.equal(resolveSafeFitMode(makeAsset({ width: 1080, height: 1350, category: 'bumper' }), true), 'fit-blur');
+  assert.equal(resolveSafeFitMode(makeAsset({ width: 1080, height: 1080, category: 'bumper' }), true), 'fit-blur');
+  assert.equal(resolveSafeFitMode(makeAsset({ width: 1920, height: 1080, category: 'bumper' }), true), 'fit-blur');
+  assert.equal(resolveSafeFitMode(makeAsset({ width: undefined, height: undefined, category: 'bumper' }), true), 'fit-blur');
+  assert.equal(resolveSafeFitMode(makeAsset({ width: 1080, height: 1350, category: 'trailer' }), false), 'fill');
+});
+
+test('buildFallbackHighlightCueSheet starts sequentially at 0 and excludes bumper-named clips from body cuts', () => {
+  const assets = [
+    makeAsset({ id: 'k1', name: 'Klip1_Bossman.mp4', duration: 25, category: 'trailer' }),
+    makeAsset({ id: 'ob', name: 'OFFICIAL_BUMPER_MSB3.mp4', duration: 8, category: 'trailer' }),
+  ];
+  const cues = buildFallbackHighlightCueSheet(assets, BASE_BRIEF);
+  assert.equal(cues[0].assetId, 'k1');
+  assert.equal(cues[0].startTime, 0);
+  assert.equal(cues[cues.length - 1].assetId, 'ob');
+  assert.equal(cues[cues.length - 1].role, 'bumper');
+  assert.equal(cues.filter((c) => c.assetId === 'ob').length, 1);
 });

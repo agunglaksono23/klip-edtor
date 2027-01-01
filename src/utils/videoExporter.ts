@@ -6,6 +6,7 @@ import {
   getCanvasDimensions,
   getSequenceDuration,
   resolveClipFocusAndZoomAtProgress,
+  resolvePreBumperCtaWindow,
 } from './briefEngine';
 import {
   computeHookFontPx,
@@ -440,34 +441,65 @@ export function drawOverlays(
     }
   }
 
-  // Refined end CTA card
+  // Pre-bumper Promo Message + CTA End Card (anchored strictly BEFORE any trailing Official Bumper!)
+  const hasPromo = Boolean(project.promoBannerText?.trim());
+  const hasCta = Boolean(project.ctaBannerText?.trim());
+  const ctaWin = resolvePreBumperCtaWindow(
+    project.clips,
+    totalDuration,
+    project.ctaEndDurationSec || (hasPromo ? 5 : 3.5)
+  );
   if (
     project.showCtaEndCard &&
-    project.ctaBannerText.trim() &&
-    seqTime >= Math.max(0, totalDuration - project.ctaEndDurationSec)
+    (hasPromo || hasCta) &&
+    ctaWin.end > 0 &&
+    seqTime >= ctaWin.start &&
+    seqTime < ctaWin.end
   ) {
-    const ctaSize = Math.round(Math.max(13, width * 0.032));
-    ctx.font = `600 ${ctaSize}px "Plus Jakarta Sans", sans-serif`;
-    const lines = wrapLines(ctx, project.ctaBannerText.trim(), width * 0.84);
-    const lh = ctaSize * 1.32;
+    const ctaSize = Math.round(Math.max(14, width * 0.032));
+    const promoSize = Math.round(Math.max(11, width * 0.024));
+    ctx.font = `700 ${ctaSize}px "Plus Jakarta Sans", sans-serif`;
+    const ctaLines = hasCta ? wrapLines(ctx, project.ctaBannerText.trim(), width * 0.82) : [];
+    ctx.font = `500 ${promoSize}px "Plus Jakarta Sans", sans-serif`;
+    const promoLines = hasPromo ? wrapLines(ctx, project.promoBannerText!.trim(), width * 0.82) : [];
+
+    const promoLh = promoSize * 1.3;
+    const ctaLh = ctaSize * 1.28;
+    const gap = promoLines.length > 0 && ctaLines.length > 0 ? Math.round(ctaSize * 0.45) : 0;
     const padV = Math.round(ctaSize * 0.65);
-    const bh = lines.length * lh + padV * 2;
-    const bw = Math.min(
-      width * 0.9,
-      Math.max(...lines.map((l) => ctx.measureText(l).width)) + ctaSize * 2.1
-    );
+    const padH = Math.round(ctaSize * 1.0);
+
+    ctx.font = `500 ${promoSize}px "Plus Jakarta Sans", sans-serif`;
+    const maxPromoW = promoLines.length ? Math.max(...promoLines.map((l) => ctx.measureText(l).width)) : 0;
+    ctx.font = `700 ${ctaSize}px "Plus Jakarta Sans", sans-serif`;
+    const maxCtaW = ctaLines.length ? Math.max(...ctaLines.map((l) => ctx.measureText(l).width)) : 0;
+
+    const bh = promoLines.length * promoLh + gap + ctaLines.length * ctaLh + padV * 2;
+    const bw = Math.min(width * 0.92, Math.max(maxPromoW, maxCtaW) + padH * 2);
     const bx = (width - bw) / 2;
-    const by = height - bh - height * (letterboxActive ? 0.1 : 0.04);
-    ctx.fillStyle = 'rgba(0,0,0,0.82)';
-    roundRectPath(ctx, bx, by, bw, bh, 12);
+    const by = height - bh - height * (letterboxActive ? 0.11 : 0.06);
+
+    ctx.fillStyle = 'rgba(11,12,14,0.88)';
+    roundRectPath(ctx, bx, by, bw, bh, 14);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-    ctx.lineWidth = Math.max(1, Math.round(width / 540));
+    ctx.strokeStyle = 'rgba(255,90,31,0.65)';
+    ctx.lineWidth = Math.max(1.5, Math.round(width / 420));
     ctx.stroke();
-    ctx.fillStyle = '#FFFFFF';
+
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    lines.forEach((l, idx) => ctx.fillText(l, width / 2, by + padV + lh * (idx + 0.5)));
+    let curY = by + padV;
+    if (promoLines.length > 0) {
+      ctx.font = `500 ${promoSize}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      promoLines.forEach((l, idx) => ctx.fillText(l, width / 2, curY + promoLh * (idx + 0.5)));
+      curY += promoLines.length * promoLh + gap;
+    }
+    if (ctaLines.length > 0) {
+      ctx.font = `700 ${ctaSize}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = '#FFD93D';
+      ctaLines.forEach((l, idx) => ctx.fillText(l, width / 2, curY + ctaLh * (idx + 0.5)));
+    }
   }
 }
 
@@ -884,16 +916,21 @@ export async function exportSequenceToVideo({
             const shakePxY = fx.shakeY * dims.height * 0.012;
 
             ctx.save();
-            if (gradeMeta.cssFilter !== 'none') {
+            if (!isBumperClip && gradeMeta.cssFilter !== 'none') {
               ctx.filter = gradeMeta.cssFilter;
             }
             if (shakePxX !== 0 || shakePxY !== 0) {
               ctx.translate(shakePxX, shakePxY);
             }
-            if (clip.fitMode === 'fit-blur' && blurCtx) {
+            const srcAspect = videoEl.videoWidth / videoEl.videoHeight;
+            const dstAspect = dims.width / dims.height;
+            const useContain =
+              clip.fitMode === 'fit-blur' ||
+              (isBumperClip && Math.abs(srcAspect - dstAspect) > 0.06);
+            if (useContain && blurCtx) {
               blurCtx.save();
-              blurCtx.filter = 'blur(10px)';
-              blurCtx.drawImage(videoEl, -10, -10, blurCanvas.width + 20, blurCanvas.height + 20);
+              blurCtx.filter = 'blur(12px)';
+              blurCtx.drawImage(videoEl, -12, -12, blurCanvas.width + 24, blurCanvas.height + 24);
               blurCtx.restore();
               ctx.imageSmoothingEnabled = true;
               ctx.imageSmoothingQuality = 'high';
@@ -907,21 +944,31 @@ export async function exportSequenceToVideo({
                 overscanH
               );
               ctx.filter = 'none';
-              ctx.fillStyle = 'rgba(0,0,0,0.32)';
+              ctx.fillStyle = isBumperClip ? 'rgba(0,0,0,0.08)' : 'rgba(0,0,0,0.16)';
               ctx.fillRect(0, 0, dims.width, dims.height);
-              if (gradeMeta.cssFilter !== 'none') {
+              if (!isBumperClip && gradeMeta.cssFilter !== 'none') {
                 ctx.filter = gradeMeta.cssFilter;
               }
+              const maxHFactor = isBumperClip ? 1 : 0.94;
+              const zoomFactor = isBumperClip ? 1 : Math.min(1.6, effZoom);
               const scale =
                 Math.min(
                   dims.width / videoEl.videoWidth,
-                  (dims.height * 0.84) / videoEl.videoHeight
-                ) * Math.min(1.6, effZoom);
+                  (dims.height * maxHFactor) / videoEl.videoHeight
+                ) * zoomFactor;
               const fw = videoEl.videoWidth * scale;
               const fh = videoEl.videoHeight * scale;
               ctx.drawImage(videoEl, (dims.width - fw) / 2, (dims.height - fh) / 2, fw, fh);
             } else {
-              drawCover(ctx, videoEl, dims.width, dims.height, dynPose.focusX, dynPose.focusY, effZoom);
+              drawCover(
+                ctx,
+                videoEl,
+                dims.width,
+                dims.height,
+                dynPose.focusX,
+                dynPose.focusY,
+                isBumperClip ? 1 : effZoom
+              );
             }
             ctx.restore();
             ctx.filter = 'none';

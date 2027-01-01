@@ -16,6 +16,7 @@ import {
   inferAssetCategory,
   parseRawBriefText,
   resolveClipAtSequenceTime,
+  resolvePreBumperCtaWindow,
   shouldWarnHeavyFile,
   validateProjectAgainstBrief,
 } from './briefEngine';
@@ -481,4 +482,47 @@ test('autoBuildSequenceFromBrief honors AI vision orderRank, skips off-brief cli
     ['first', 'second', 'bumper']
   );
   assert.equal(built.suppressSubtitlesForBaked, true);
+});
+
+test('parseRawBriefText extracts MSB3 Master Creative Brief fields including multi-line DILARANG and Official Bumper', () => {
+  const parsed = parseRawBriefText(
+    `# MASTER CREATIVE BRIEF
+## MY STUPID BOSS 3: ASAL MUASAL
+Durasi wajib: 10–120 detik.
+Total hook dari luar materi maksimal 40% dari durasi keseluruhan video.
+Headline wajib menyebut Bossman atau My Stupid Boss 3 sejak awal video.
+Pesan wajib harus sampai kepada penonton:
+"My Stupid Boss 3 tayang Lebaran 2027 di bioskop, hiburan wajib saat libur panjang."
+Sebelum Official Bumper, tampilkan CTA:
+"Nonton My Stupid Boss 3, Lebaran 2027 di Bioskop"
+KONSEP 1: Bossman Is Back
+Headline: "Bossman dan Kerani balik lagi di My Stupid Boss 3!"
+DILARANG:
+- Mention akun Falcon Pictures (@falcon)
+- Klaim adegan lama sebagai adegan baru
+`
+  );
+  assert.ok(!parsed.title?.toUpperCase().includes('MASTER CREATIVE BRIEF'));
+  assert.equal(parsed.requireBumperEnding, true);
+  assert.equal(
+    parsed.requiredPromoMessage,
+    'My Stupid Boss 3 tayang Lebaran 2027 di bioskop, hiburan wajib saat libur panjang.'
+  );
+  assert.equal(parsed.requiredCta, 'Nonton My Stupid Boss 3, Lebaran 2027 di Bioskop');
+  assert.ok(parsed.requiredHookKeywords?.some((k) => k.toLowerCase().includes('bossman')));
+  assert.ok(parsed.recommendedHooks?.some((h) => h.includes('Bossman dan Kerani balik lagi')));
+  assert.ok(parsed.bannedWords?.includes('falcon'));
+});
+
+test('resolvePreBumperCtaWindow anchors Promo+CTA strictly before any trailing Official Bumper', () => {
+  const win = resolvePreBumperCtaWindow(baseClips, 37, 5);
+  // baseClips total is 37s, last clip (c4 bumper) is 5s -> window ends at 32s
+  assert.equal(win.hasTrailingBumper, true);
+  assert.equal(win.end, 32);
+  assert.equal(win.start, 27);
+
+  const noBumperWin = resolvePreBumperCtaWindow(baseClips.slice(0, 3), 32, 4);
+  assert.equal(noBumperWin.hasTrailingBumper, false);
+  assert.equal(noBumperWin.end, 32);
+  assert.equal(noBumperWin.start, 28);
 });
