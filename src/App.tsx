@@ -17,6 +17,7 @@ import type {
   MediaAsset,
   SequenceProject,
   TimelineClip,
+  TrendResearchResult,
   ViralStylePresetId,
 } from './types/clip';
 import {
@@ -61,6 +62,18 @@ import {
   cueSheetToTimelineClips,
   sanitizeAiCueSheet,
 } from './utils/cueSheetEngine';
+import {
+  deleteMediaAssetFromIdb,
+  loadActiveWorkspaceLocal,
+  loadMediaAssetsFromIdb,
+  saveActiveWorkspaceLocal,
+  saveMediaAssetsToIdb,
+  saveMediaAssetToIdb,
+} from './utils/projectStorage';
+import { generateBatchVariations } from './utils/batchGenerator';
+import { detectBgmBeats, snapClipsToBeats } from './utils/beatDetector';
+import { findPeakMomentsInAsset } from './utils/localSmartAnalyzer';
+import { trackSubjectKeyframesInClip } from './utils/faceTracker';
 
 const STORAGE_BRIEFS_KEY = 'klipsiap_custom_briefs_v3';
 const STORAGE_QUEUE_KEY = 'klipsiap_sequence_queue_v3';
@@ -154,6 +167,27 @@ function loadSavedQueue(): SequenceProject[] {
   }
 }
 
+function computeBriefSignature(brief: CampaignBrief): string {
+  const castSig = (brief.castList ?? [])
+    .map((c) => `${c.name.trim()}:${c.role.trim()}`)
+    .join(',');
+  return [brief.id, brief.mode, brief.title.trim(), brief.rawBrief.trim().slice(0, 600), castSig].join('|');
+}
+
+function clipsMatchSourceRanges(a: TimelineClip[], b: TimelineClip[]): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].assetId !== b[i].assetId ||
+      Math.abs(a[i].startTime - b[i].startTime) > 0.08 ||
+      Math.abs(a[i].endTime - b[i].endTime) > 0.08
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('studio');
   const [briefs, setBriefs] = useState<CampaignBrief[]>(loadSavedBriefs);
@@ -181,16 +215,22 @@ export default function App() {
   const [isFullAutoRunning, setIsFullAutoRunning] = useState<boolean>(false);
   const [fullAutoStageText, setFullAutoStageText] = useState<string | null>(null);
   const [aiHealthError, setAiHealthError] = useState<string | null>(null);
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [aiScanSummary, setAiScanSummary] = useState<string | null>(null);
   const [aiScanError, setAiScanError] = useState<string | null>(null);
   const [pacingNotice, setPacingNotice] = useState<string | null>(null);
   const [analyzeStatus, setAnalyzeStatus] = useState<string | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [autoEditNotice, setAutoEditNotice] = useState<string | null>(null);
+  const [isResearchingTrends, setIsResearchingTrends] = useState<boolean>(false);
+  const [trendError, setTrendError] = useState<string | null>(null);
 
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [seekCommand, setSeekCommand] = useState<{ seqTime: number; nonce: number } | null>(null);
   const [bgmPeaks, setBgmPeaks] = useState<number[]>([]);
+  const [bgmBeats, setBgmBeats] = useState<number[]>([]);
+  const [bgmBpm, setBgmBpm] = useState<number>(0);
+  const [isRunningLocalSmart, setIsRunningLocalSmart] = useState<boolean>(false);
   const quickUploadRef = useRef<HTMLInputElement>(null);
   const assetsRef = useRef<MediaAsset[]>([]);
   assetsRef.current = assets;
@@ -220,6 +260,10 @@ export default function App() {
     },
     [syncHistoryMeta]
   );
+
+  const handleCommitHistory = useCallback(() => {
+    recordHistory(projectRef.current);
+  }, [recordHistory]);
 
   const handleUndo = useCallback(() => {
     const prev = pastRef.current.pop();
@@ -254,16 +298,20 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleUndo, handleRedo]);
 
-  // Decode real BGM audio waveform peaks for TimelineDock
+  // Decode real BGM audio waveform peaks & detect musical beats locally (100% free!)
   useEffect(() => {
     let cancelled = false;
     if (!project.bgmAssetId) {
       setBgmPeaks([]);
+      setBgmBeats([]);
+      setBgmBpm(0);
       return;
     }
     const bgmAsset = assets.find((a) => a.id === project.bgmAssetId);
     if (!bgmAsset) {
       setBgmPeaks([]);
+      setBgmBeats([]);
+      setBgmBpm(0);
       return;
     }
     computeAudioWaveformPeaks(bgmAsset.file, 96)
@@ -272,6 +320,19 @@ export default function App() {
       })
       .catch(() => {
         if (!cancelled) setBgmPeaks([]);
+      });
+    detectBgmBeats(bgmAsset.file, 90)
+      .then((res) => {
+        if (!cancelled) {
+          setBgmBeats(res.beats);
+          setBgmBpm(res.bpm);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBgmBeats([]);
+          setBgmBpm(0);
+        }
       });
     return () => {
       cancelled = true;
@@ -287,6 +348,75 @@ export default function App() {
     () => project.clips.find((c) => c.id === selectedClipId) ?? project.clips[0] ?? null,
     [project.clips, selectedClipId]
   );
+
+  // Restore saved active project, transcript, brief & uploaded media from IndexedDB on mount
+  const workspaceHydratedRef = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    const savedLocal = loadActiveWorkspaceLocal();
+    if (savedLocal.activeBrief && savedLocal.activeBrief.id) {
+      setActiveBrief(savedLocal.activeBrief);
+    } else if (savedLocal.activeBriefId) {
+      const matched = briefs.find((b) => b.id === savedLocal.activeBriefId);
+      if (matched) setActiveBrief(matched);
+    }
+    if (savedLocal.transcript) {
+      setTranscript(savedLocal.transcript);
+    }
+    if (savedLocal.project && Array.isArray(savedLocal.project.clips)) {
+      setProject(normalizeLoadedProject(savedLocal.project));
+    }
+
+    loadMediaAssetsFromIdb()
+      .then((restored) => {
+        if (cancelled) {
+          restored.forEach((a) => URL.revokeObjectURL(a.objectUrl));
+          return;
+        }
+        if (restored.length > 0) {
+          setAssets((prev) => {
+            const existingIds = new Set(prev.map((p) => p.id));
+            const unique = restored.filter((r) => !existingIds.has(r.id));
+            return unique.length > 0 ? [...prev, ...unique] : prev;
+          });
+          // Re-queue missing thumbnails silently in background
+          let queuedAny = false;
+          for (const asset of restored) {
+            if (asset.kind === 'video' && !asset.thumbnailUrl) {
+              pendingThumbs.current.push({
+                id: asset.id,
+                url: asset.objectUrl,
+                duration: asset.duration,
+              });
+              queuedAny = true;
+            }
+          }
+          if (queuedAny) {
+            setTimeout(() => {
+              drainThumbnailQueue();
+            }, 350);
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) workspaceHydratedRef.current = true;
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // Run strictly once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Debounced auto-save active project, transcript, and brief so refresh never loses work
+  useEffect(() => {
+    if (!workspaceHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      saveActiveWorkspaceLocal(project, transcript, activeBrief.id, activeBrief);
+    }, 380);
+    return () => window.clearTimeout(timer);
+  }, [project, transcript, activeBrief]);
 
   useEffect(() => {
     try {
@@ -318,19 +448,23 @@ export default function App() {
       .then((parsed) => {
         if (cancelled) return;
         if (!parsed.ok || !parsed.data?.ok) {
+          setAiConfigured(false);
           setAiHealthError(
             'Endpoint AI belum merespons. Pastikan perubahan terbaru sudah di-deploy ulang.'
           );
         } else if (!parsed.data.aiConfigured) {
+          setAiConfigured(false);
           setAiHealthError(
-            'GEMINI_API_KEY belum aktif di server/Vercel. Fitur AI memerlukan kunci API di Environment Variables.'
+            'GEMINI_API_KEY belum terdeteksi di server yang sedang aktif ini. Pastikan sudah terpasang di environment deployment Anda.'
           );
         } else {
+          setAiConfigured(true);
           setAiHealthError(null);
         }
       })
       .catch(() => {
         if (!cancelled) {
+          setAiConfigured(false);
           setAiHealthError(
             'Tidak bisa terhubung ke server AI. Periksa koneksi atau status deployment.'
           );
@@ -356,7 +490,12 @@ export default function App() {
         const thumb = await captureVideoThumbnail(job.url, job.duration);
         if (thumb) {
           setAssets((prev) =>
-            prev.map((a) => (a.id === job.id ? { ...a, thumbnailUrl: thumb } : a))
+            prev.map((a) => {
+              if (a.id !== job.id) return a;
+              const updated = { ...a, thumbnailUrl: thumb };
+              saveMediaAssetToIdb(updated).catch(() => {});
+              return updated;
+            })
           );
         }
         await new Promise((r) => setTimeout(r, 120));
@@ -397,6 +536,8 @@ export default function App() {
       );
 
       setAssets((prev) => [...prev, ...newAssets]);
+      // Persist uploaded media files locally in IndexedDB so refresh keeps everything intact
+      saveMediaAssetsToIdb(newAssets).catch(() => {});
 
       // Queue background thumbnail extraction without blocking UI or upload!
       for (const asset of newAssets) {
@@ -449,7 +590,7 @@ export default function App() {
         });
       }
     },
-    [drainThumbnailQueue]
+    [drainThumbnailQueue, recordHistory]
   );
 
   const handleUpdateAssetCategory = useCallback((assetId: string, category: AssetCategory) => {
@@ -467,6 +608,7 @@ export default function App() {
         if (target) URL.revokeObjectURL(target.objectUrl);
         return prev.filter((a) => a.id !== assetId);
       });
+      deleteMediaAssetFromIdb(assetId).catch(() => {});
       setProject((prev) => {
         recordHistory(prev);
         return {
@@ -579,36 +721,65 @@ export default function App() {
     setProject((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const handleSelectBgm = useCallback((id: string | null) => {
-    setProject((p) => ({ ...p, bgmAssetId: id }));
-  }, []);
+  const handleSelectBgm = useCallback(
+    (id: string | null) => {
+      setProject((p) => {
+        recordHistory(p);
+        return { ...p, bgmAssetId: id };
+      });
+    },
+    [recordHistory]
+  );
 
-  const applyBriefToProject = useCallback((brief: CampaignBrief) => {
-    setActiveBrief(brief);
-    const stylePreset = getRecommendedPresetForMode(brief.mode);
-    setProject((prev) => ({
-      ...prev,
-      briefId: brief.id,
-      aspectRatio: brief.aspectRatio,
-      ...presetToProjectPatch(stylePreset),
-      persistentLabel: brief.optionalScreenLabel,
-      showPersistentLabel: Boolean(brief.optionalScreenLabel),
-      ctaBannerText: brief.requiredCta,
-      caption: enforceBriefCaption(prev.caption || brief.requiredCta || '', brief),
-      hashtags: brief.requiredHashtags.length > 0 ? [...brief.requiredHashtags] : prev.hashtags,
-    }));
-  }, []);
+  const applyBriefToProject = useCallback(
+    (brief: CampaignBrief) => {
+      setActiveBrief(brief);
+      const stylePreset = getRecommendedPresetForMode(brief.mode);
+      setProject((prev) => {
+        recordHistory(prev);
+        const switchedBrief = prev.briefId !== brief.id;
+        return {
+          ...prev,
+          briefId: brief.id,
+          aspectRatio: brief.aspectRatio,
+          ...presetToProjectPatch(stylePreset),
+          persistentLabel: brief.optionalScreenLabel,
+          showPersistentLabel: Boolean(brief.optionalScreenLabel),
+          ctaBannerText: brief.requiredCta,
+          caption: enforceBriefCaption(
+            switchedBrief ? brief.requiredCta || '' : prev.caption || brief.requiredCta || '',
+            brief
+          ),
+          hashtags: brief.requiredHashtags.length > 0 ? [...brief.requiredHashtags] : prev.hashtags,
+          trendResearch: switchedBrief ? undefined : prev.trendResearch,
+          hookOptions: switchedBrief ? undefined : prev.hookOptions,
+          hookText: switchedBrief ? brief.recommendedHooks[0] ?? '' : prev.hookText,
+          showHookBanner: switchedBrief ? Boolean(brief.recommendedHooks[0]) : prev.showHookBanner,
+        };
+      });
+    },
+    [recordHistory]
+  );
 
-  const handleApplyViralPreset = useCallback((presetId: ViralStylePresetId) => {
-    const preset = getViralStylePreset(presetId);
-    setProject((prev) => ({
-      ...prev,
-      ...presetToProjectPatch(preset),
-      clips: prev.clips.length > 0 ? applyAutoPunchZoom(prev.clips, preset.recommendedZoom) : prev.clips,
-      aiDirectorNote: undefined,
-    }));
-    setPacingNotice(`Gaya "${preset.label}" aktif — warna, transisi, SFX & zoom otomatis diselaraskan.`);
-  }, []);
+  const handleApplyViralPreset = useCallback(
+    (presetId: ViralStylePresetId) => {
+      const preset = getViralStylePreset(presetId);
+      setProject((prev) => {
+        recordHistory(prev);
+        return {
+          ...prev,
+          ...presetToProjectPatch(preset),
+          clips:
+            prev.clips.length > 0
+              ? applyAutoPunchZoom(prev.clips, preset.recommendedZoom)
+              : prev.clips,
+          aiDirectorNote: undefined,
+        };
+      });
+      setPacingNotice(`Gaya "${preset.label}" aktif — warna, transisi, SFX & zoom otomatis diselaraskan.`);
+    },
+    [recordHistory]
+  );
 
   const handleSelectBriefTemplate = useCallback(
     (id: string) => {
@@ -626,7 +797,8 @@ export default function App() {
   const runAiAssetScan = useCallback(
     async (
       targetBrief: CampaignBrief,
-      targetAssets: MediaAsset[]
+      targetAssets: MediaAsset[],
+      extraTrendContext?: string
     ): Promise<{
       updatedAssets: MediaAsset[];
       overallSummary: string;
@@ -655,9 +827,33 @@ export default function App() {
         frames?: string[];
       }> = [];
 
+      // Adaptive frame count & JPEG quality so even 12 videos fit comfortably under Vercel's 4.5 MB cap
+      const videoCount = videos.length;
+      const adaptiveFrames = videoCount >= 9 ? 4 : videoCount >= 5 ? 6 : 8;
+      const adaptiveQuality = videoCount >= 9 ? 0.5 : videoCount >= 5 ? 0.6 : 0.72;
+      const MAX_STORYBOARD_BYTES = 3_400_000;
+      let totalB64Bytes = 0;
+
       for (const v of videos) {
-        const board = await captureTimestampedStoryboard(v.objectUrl, v.duration, 8);
+        if (totalB64Bytes >= MAX_STORYBOARD_BYTES) {
+          payloadAssets.push({
+            id: v.id,
+            name: v.name,
+            duration: v.duration,
+            width: v.width,
+            height: v.height,
+          });
+          continue;
+        }
+        const remainingBudget = MAX_STORYBOARD_BYTES - totalB64Bytes;
+        const board = await captureTimestampedStoryboard(
+          v.objectUrl,
+          v.duration,
+          remainingBudget < 260_000 ? 4 : adaptiveFrames,
+          remainingBudget < 260_000 ? 0.46 : adaptiveQuality
+        );
         if (board && board.base64) {
+          totalB64Bytes += board.base64.length;
           payloadAssets.push({
             id: v.id,
             name: v.name,
@@ -669,6 +865,7 @@ export default function App() {
           });
         } else {
           const frames = await captureSampleFramesForAi(v.objectUrl, v.duration, 2);
+          totalB64Bytes += frames.reduce((sum, f) => sum + f.length, 0);
           payloadAssets.push({
             id: v.id,
             name: v.name,
@@ -700,7 +897,10 @@ export default function App() {
             bannedWords: targetBrief.bannedWords,
           },
           assets: payloadAssets,
-          transcriptHint: transcript.trim().slice(0, 1800) || undefined,
+          transcriptHint: [extraTrendContext?.trim() || '', transcript.trim()]
+            .filter(Boolean)
+            .join('\n\n')
+            .slice(0, 4200) || undefined,
         }),
       });
 
@@ -974,6 +1174,21 @@ export default function App() {
       .filter((a) => a.kind === 'video' && a.aiScanned && a.visualSummary)
       .map((a) => `[${a.category}] ${a.name}: ${a.visualSummary}`)
       .join(' | ');
+    const trendContext = project.trendResearch
+      ? [
+          project.trendResearch.detectedFigures?.length
+            ? `Tokoh: ${project.trendResearch.detectedFigures.map((f) => `${f.name} (${f.role})`).join(', ')}`
+            : '',
+          project.trendResearch.trendingTopics?.length
+            ? `Tren: ${project.trendResearch.trendingTopics.join(' | ')}`
+            : '',
+          project.trendResearch.researchSummary
+            ? `Ringkasan: ${project.trendResearch.researchSummary.slice(0, 400)}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
 
     const response = await fetch('/api/rewrite-hook', {
       method: 'POST',
@@ -984,6 +1199,7 @@ export default function App() {
         briefTitle: activeBrief.title,
         briefObjective: activeBrief.objective || activeBrief.rawBrief,
         visualContext,
+        trendContext,
         mode: activeBrief.mode,
         platform: activeBrief.allowedPlatforms.join(', '),
         requiredHashtags: activeBrief.requiredHashtags,
@@ -1180,7 +1396,8 @@ export default function App() {
           );
           if (detected.intervals.length > 0 && detected.savedSec >= 0.4) {
             totalSaved += detected.savedSec;
-            nextClips.push(...splitClipBySpeechIntervals(clip, detected.intervals));
+            const split = splitClipBySpeechIntervals(clip, detected.intervals);
+            nextClips.push(...split);
             replacements.push({
               assetId: clip.assetId,
               oldStart: clip.startTime,
@@ -1188,7 +1405,9 @@ export default function App() {
               speed: clip.speed || 1,
               seqStart: slot.seqStart,
               seqEnd: slot.seqEnd,
-              keptIntervals: detected.intervals,
+              // Use exact absolute source intervals produced by splitClipBySpeechIntervals
+              // (already offset by clip.startTime and filtered by minClipSec).
+              keptIntervals: split.map((s) => ({ start: s.startTime, end: s.endTime })),
             });
           } else {
             nextClips.push(clip);
@@ -1285,6 +1504,76 @@ export default function App() {
     return chunked.length;
   }, [project.subtitles]);
 
+  const handleResearchTrends = useCallback(
+    async (
+      topicHint?: string,
+      briefOverride?: CampaignBrief
+    ): Promise<TrendResearchResult | null> => {
+      const targetBrief = briefOverride ?? activeBrief;
+      setTrendError(null);
+      setIsResearchingTrends(true);
+      try {
+        const res = await fetch('/api/research-trends', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            briefId: targetBrief.id,
+            briefTitle: targetBrief.title,
+            rawBrief: targetBrief.rawBrief,
+            mode: targetBrief.mode,
+            castList: targetBrief.castList,
+            topicHint: topicHint?.trim() || undefined,
+            bannedWords: targetBrief.bannedWords,
+            requiredCta: targetBrief.requiredCta,
+            requiredHashtags: targetBrief.requiredHashtags,
+          }),
+        });
+        const parsed = await readJsonSafe<TrendResearchResult>(res);
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || 'Gagal meriset tokoh & tren live.');
+        }
+        const data = parsed.data;
+        const rankedHooks = (data.viralHooks ?? []).map((h) => h.text).filter(Boolean);
+        setProject((prev) => {
+          recordHistory(prev);
+          const mergedTags = Array.from(
+            new Set([
+              ...(targetBrief.requiredHashtags || []),
+              ...(data.suggestedHashtags || []),
+              ...(prev.hashtags || []),
+            ].filter(Boolean))
+          );
+          const nextHook = data.bestHook || rankedHooks[0] || prev.hookText;
+          const nextCaption = data.captionIdea
+            ? enforceBriefCaption(data.captionIdea, targetBrief)
+            : prev.caption;
+          return {
+            ...prev,
+            trendResearch: {
+              ...data,
+              briefId: targetBrief.id,
+              briefSignature: computeBriefSignature(targetBrief),
+            },
+            hookOptions: rankedHooks.length > 0 ? rankedHooks : prev.hookOptions,
+            hookText: prev.clips.length === 0 || !prev.hookText ? nextHook : prev.hookText,
+            showHookBanner: Boolean(prev.clips.length === 0 || !prev.hookText ? nextHook : prev.showHookBanner),
+            caption: prev.caption ? prev.caption : nextCaption,
+            hashtags: mergedTags,
+          };
+        });
+        return data;
+      } catch (err) {
+        setTrendError(
+          err instanceof Error ? err.message : 'Gagal menghubungi layanan riset tren.'
+        );
+        return null;
+      } finally {
+        setIsResearchingTrends(false);
+      }
+    },
+    [activeBrief, recordHistory]
+  );
+
   const handleOneClickFullAutoCut = useCallback(async () => {
     setPacingNotice(null);
     setAutoEditNotice(null);
@@ -1298,14 +1587,29 @@ export default function App() {
     setIsFullAutoRunning(true);
     setIsCuttingSilence(true);
     try {
-      // 1) Auto-parse raw brief text if user pasted a brief without clicking "Baca Brief"
+      // 1) Auto-parse raw brief using Gemini AI first (fallback to local parser only if API fails)
       let effectiveBrief = activeBrief;
       if (
         effectiveBrief.rawBrief.trim().length >= 20 &&
         effectiveBrief.materialSlots.length === 0
       ) {
-        setFullAutoStageText('1/4 Membaca aturan brief...');
-        const parsed = parseRawBriefText(effectiveBrief.rawBrief);
+        let parsed: Partial<CampaignBrief> = {};
+        if (aiConfigured === true) {
+          setFullAutoStageText('1/4 Gemini AI membaca aturan brief & daftar tokoh...');
+          try {
+            parsed = await callAiParseBrief(effectiveBrief.rawBrief);
+          } catch (err) {
+            setAnalyzeError(
+              err instanceof Error
+                ? `Parse brief AI gagal (${err.message}) — memakai pembacaan cadangan.`
+                : 'Parse brief AI gagal — memakai pembacaan cadangan.'
+            );
+            parsed = parseRawBriefText(effectiveBrief.rawBrief);
+          }
+        } else {
+          setFullAutoStageText('1/4 Membaca aturan brief...');
+          parsed = parseRawBriefText(effectiveBrief.rawBrief);
+        }
         if (Object.keys(parsed).length > 0) {
           effectiveBrief = {
             ...effectiveBrief,
@@ -1324,23 +1628,55 @@ export default function App() {
         }
       }
 
-      // 2) Always scan storyboard contact sheets via Gemini Vision when videos need scanning or no cueSheet yet
+      // 1b) Automatically research public figures/artists & live trends via Google Search Grounding
+      const currentBriefSig = computeBriefSignature(effectiveBrief);
+      const cachedTrendMatches = project.trendResearch?.briefSignature === currentBriefSig;
+      let liveTrend: TrendResearchResult | null = cachedTrendMatches
+        ? project.trendResearch ?? null
+        : null;
+      let trendRefreshed = false;
+      if (!liveTrend && aiConfigured === true) {
+        setFullAutoStageText('1/4 Gemini + Google Search meriset tokoh, artis & tren live...');
+        liveTrend = await handleResearchTrends(undefined, effectiveBrief);
+        trendRefreshed = Boolean(liveTrend);
+      }
+      const trendContextForScan = liveTrend
+        ? [
+            liveTrend.detectedFigures.length > 0
+              ? `Tokoh/Artis terdeteksi: ${liveTrend.detectedFigures.map((f) => `${f.name} (${f.role} — ${f.trendAngle})`).join(', ')}`
+              : '',
+            liveTrend.trendingTopics.length > 0
+              ? `Tren live saat ini: ${liveTrend.trendingTopics.join(' | ')}`
+              : '',
+            liveTrend.bestHook ? `Rekomendasi Hook Tren: ${liveTrend.bestHook}` : '',
+            liveTrend.researchSummary ? `Ringkasan Riset: ${liveTrend.researchSummary.slice(0, 600)}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+
+      // 2) Scan storyboard contact sheets via Gemini Vision whenever unscanned, missing cueSheet, or brief/trend updated
       let workingAssets = assets;
       let scanHook = '';
-      let scanHookOptions: string[] = project.hookOptions ?? [];
+      let scanHookOptions: string[] =
+        liveTrend?.viralHooks.map((h) => h.text).filter(Boolean) ?? project.hookOptions ?? [];
       let scanCaption = '';
       let scanBaked = false;
       let scanCueSheet: CueSheetItem[] = [];
       let aiDirection: AiEditDirection | null = null;
-      const needsScan = videoAssets.some((v) => !v.aiScanned) || !project.cueSheet?.length;
+      const needsScan =
+        videoAssets.some((v) => !v.aiScanned) ||
+        !project.cueSheet?.length ||
+        trendRefreshed ||
+        !cachedTrendMatches;
 
-      if (needsScan) {
-        setFullAutoStageText('2/4 AI Director membaca storyboard per detik & menyusun Cue Sheet...');
+      if (needsScan && aiConfigured !== false) {
+        setFullAutoStageText('2/4 Gemini Vision Director membaca storyboard & menyusun Cue Sheet...');
         try {
-          const scan = await runAiAssetScan(effectiveBrief, assets);
+          const scan = await runAiAssetScan(effectiveBrief, assets, trendContextForScan);
           workingAssets = scan.updatedAssets;
           scanHook = scan.suggestedHook;
-          scanHookOptions = scan.hookOptions;
+          scanHookOptions = scan.hookOptions.length > 0 ? scan.hookOptions : scanHookOptions;
           scanCaption = scan.suggestedCaption;
           scanBaked = scan.hasAnyBakedSubtitles;
           scanCueSheet = scan.cueSheet;
@@ -1370,14 +1706,16 @@ export default function App() {
       // 3) Re-check brief material readiness AFTER AI reads the real footage
       const updatedReadiness = analyzeMaterialReadiness(effectiveBrief, workingAssets);
 
-      // Resolve Creative Director plan (AI Vision decision when available, smart preset fallback otherwise)
-      const fallbackPreset = getRecommendedPresetForMode(effectiveBrief.mode);
+      // Resolve Creative Director plan (AI Vision decision when available, trend/mode preset fallback otherwise)
+      const fallbackPreset = liveTrend?.recommendedPreset
+        ? getViralStylePreset(liveTrend.recommendedPreset)
+        : getRecommendedPresetForMode(effectiveBrief.mode);
       const finalDirection = aiDirection ?? sanitizeAiEditDirection(null, effectiveBrief.mode);
       const finalStylePatch = aiDirection
         ? directionToProjectPatch(finalDirection)
         : {
             ...presetToProjectPatch(fallbackPreset),
-            aiDirectorNote: finalDirection.directorNote,
+            aiDirectorNote: liveTrend?.directorNote || finalDirection.directorNote,
           };
 
       // 4) Build tight highlight EDL Cue Sheet (NEVER dump raw 2-minute footage end-to-end!)
@@ -1451,7 +1789,8 @@ export default function App() {
               speed: clip.speed || 1,
               seqStart: slot.seqStart,
               seqEnd: slot.seqEnd,
-              keptIntervals: detected.intervals,
+              // Use exact absolute source intervals produced by splitClipBySpeechIntervals
+              keptIntervals: split.map((s) => ({ start: s.startTime, end: s.endTime })),
             });
           } else {
             cutClips.push(clip);
@@ -1495,6 +1834,8 @@ export default function App() {
               : idx % 2 === 1
                 ? finalDirection.punchZoom
                 : 1,
+        kenBurnsZoom:
+          c.category === 'bumper' ? 0 : idx % 3 === 0 ? 0.06 : c.kenBurnsZoom ?? 0,
       }));
 
       // 5) Final hook, caption, subtitle sync & anti double-subtitle guard
@@ -1513,16 +1854,20 @@ export default function App() {
         .filter((a) => a.kind === 'video')
         .reduce((acc, a) => acc + Math.max(0, a.duration), 0);
 
+      // Only remap existing subtitles if the new cueClips preserve the same source clip order & ranges.
+      // When cueSheet generates brand-new highlight windows, clear stale subtitles so text never desyncs.
+      const preservedSourceWindows = clipsMatchSourceRanges(project.clips, cueClips);
       let nextSubs =
-        project.subtitles.length > 0
+        project.subtitles.length > 0 && preservedSourceWindows
           ? remapSubtitlesForSilenceCut(chunkSubtitlesForViral(project.subtitles, 3), silenceReplacements)
           : [];
 
-      // Automatically extract real sequence-aligned subtitles during 1-Click when AI is live & no baked subs
+      // Automatically extract real sequence-aligned subtitles via Gemini Audio AI (even if Vision scan recovered!)
       const suppressBaked = scanBaked || builtMeta.suppressSubtitlesForBaked;
-      if (nextSubs.length === 0 && !suppressBaked && !aiHealthError && aiDirection) {
+      let subtitleAiErrorMsg: string | null = null;
+      if (nextSubs.length === 0 && !suppressBaked && aiConfigured === true) {
         try {
-          setFullAutoStageText('4/4 Mengekstrak subtitle otomatis dari dialog sequence...');
+          setFullAutoStageText('4/4 Gemini Audio AI mengekstrak subtitle presisi...');
           const extracted = await extractClipSequenceAudioWavBase64(zoomed, workingAssets, 95);
           const subRes = await fetch('/api/analyze-brief', {
             method: 'POST',
@@ -1539,24 +1884,33 @@ export default function App() {
           const subParsed = await readJsonSafe<{
             clips?: Array<Record<string, unknown>>;
           }>(subRes);
-          const firstClip = subParsed.ok && Array.isArray(subParsed.data?.clips)
-            ? subParsed.data.clips[0]
-            : null;
-          const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
-          if (aiSubs.length > 0) {
-            nextSubs = chunkSubtitlesForViral(
-              aiSubs.map((s: Record<string, unknown>, i: number) => ({
-                id: `sub-auto-${Date.now()}-${i}`,
-                start: Math.max(0, Number(s.start) || i * 2.5),
-                end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
-                text: String(s.text || ''),
-                highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
-              })),
-              3
-            );
+          if (!subParsed.ok) {
+            subtitleAiErrorMsg = subParsed.error || 'Subtitle audio AI gagal diproses.';
+            setAnalyzeError(subtitleAiErrorMsg);
+          } else {
+            const firstClip = Array.isArray(subParsed.data?.clips)
+              ? subParsed.data.clips[0]
+              : null;
+            const aiSubs = Array.isArray(firstClip?.subtitles) ? firstClip.subtitles : [];
+            if (aiSubs.length > 0) {
+              nextSubs = chunkSubtitlesForViral(
+                aiSubs.map((s: Record<string, unknown>, i: number) => ({
+                  id: `sub-auto-${Date.now()}-${i}`,
+                  start: Math.max(0, Number(s.start) || i * 2.5),
+                  end: Math.max(0.8, Number(s.end) || (i + 1) * 2.5),
+                  text: String(s.text || ''),
+                  highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+                })),
+                3
+              );
+            }
           }
-        } catch {
-          // Graceful skip if audio extraction/subtitle AI is unavailable
+        } catch (err) {
+          subtitleAiErrorMsg =
+            err instanceof Error
+              ? err.message
+              : 'Ekstraksi subtitle audio AI gagal.';
+          setAnalyzeError(subtitleAiErrorMsg);
         }
       }
 
@@ -1569,11 +1923,16 @@ export default function App() {
         .filter((s) => s.end > s.start + 0.15);
 
       const finalHook = scrubBannedWords(
-        scanHook || builtMeta.hookText || project.hookText || effectiveBrief.recommendedHooks[0] || '',
+        liveTrend?.bestHook ||
+          scanHook ||
+          builtMeta.hookText ||
+          project.hookText ||
+          effectiveBrief.recommendedHooks[0] ||
+          '',
         effectiveBrief.bannedWords
       ).clean;
       const finalCaption = enforceBriefCaption(
-        scanCaption || builtMeta.caption || project.caption || effectiveBrief.requiredCta || '',
+        scanCaption || liveTrend?.captionIdea || builtMeta.caption || project.caption || effectiveBrief.requiredCta || '',
         effectiveBrief
       );
 
@@ -1593,10 +1952,20 @@ export default function App() {
           hookText: finalHook,
           showHookBanner: Boolean(finalHook),
           caption: finalCaption,
-          hashtags:
-            effectiveBrief.requiredHashtags.length > 0
-              ? Array.from(new Set([...effectiveBrief.requiredHashtags, ...prev.hashtags]))
-              : prev.hashtags,
+          hashtags: Array.from(
+            new Set([
+              ...(effectiveBrief.requiredHashtags || []),
+              ...(liveTrend?.suggestedHashtags || []),
+              ...(prev.hashtags || []),
+            ].filter(Boolean))
+          ),
+          trendResearch: liveTrend
+            ? {
+                ...liveTrend,
+                briefId: effectiveBrief.id,
+                briefSignature: currentBriefSig,
+              }
+            : prev.trendResearch,
           persistentLabel: effectiveBrief.optionalScreenLabel,
           showPersistentLabel: Boolean(effectiveBrief.optionalScreenLabel),
           ctaBannerText: effectiveBrief.requiredCta,
@@ -1610,14 +1979,22 @@ export default function App() {
 
       const presetLabel = getViralStylePreset(finalDirection.viralStylePreset).label;
       const savedMsg = totalSaved >= 0.45 ? ` (hemat ${totalSaved.toFixed(1)}s hening)` : '';
+      const trendMsg = liveTrend
+        ? ` · Tren "${liveTrend.detectedFigures[0]?.name || liveTrend.trendingTopics[0] || 'live'}"`
+        : '';
       const bakedMsg = suppressBaked ? ' · anti subtitle ganda' : '';
+      const subMsg = nextSubs.length > 0
+        ? ` · ${nextSubs.length} subtitle AI`
+        : subtitleAiErrorMsg
+          ? ` · subtitle AI gagal (${subtitleAiErrorMsg})`
+          : '';
       const fallbackMsg = usedFallbackHeuristic
-        ? ' · Mode heuristik (AI visual tidak aktif — isi GEMINI_API_KEY untuk potongan cerdas)'
+        ? ' · Catatan: analisa visual AI dilewati/gagal, potongan memakai cadangan.'
         : '';
       const warnSuffix = !updatedReadiness.canAutoEdit
         ? ` · Peringatan: ${updatedReadiness.warningMessage}`
         : '';
-      const finalMsg = `Selesai! ${finalCueSheet.length} cut (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${bakedMsg}${fallbackMsg}.${warnSuffix}`;
+      const finalMsg = `Selesai! ${finalCueSheet.length} cut (${totalCutDuration.toFixed(1)}s dari ${totalRawDuration.toFixed(0)}s bahan)${savedMsg}, gaya ${presetLabel}${trendMsg}${bakedMsg}${subMsg}${fallbackMsg}.${warnSuffix}`;
       setPacingNotice(finalMsg);
       setAutoEditNotice(finalMsg);
     } finally {
@@ -1625,7 +2002,177 @@ export default function App() {
       setIsFullAutoRunning(false);
       setFullAutoStageText(null);
     }
-  }, [assets, activeBrief, project, runAiAssetScan, aiHealthError, recordHistory]);
+  }, [assets, activeBrief, project, callAiParseBrief, runAiAssetScan, handleResearchTrends, aiConfigured, recordHistory]);
+
+  const handleBeatSyncCuts = useCallback(async () => {
+    setPacingNotice(null);
+    if (!project.bgmAssetId || project.clips.length < 2) {
+      setPacingNotice('Pilih musik latar (BGM) dan minimal 2 klip di timeline untuk Beat-Sync.');
+      return;
+    }
+    const bgmAsset = assets.find((a) => a.id === project.bgmAssetId);
+    if (!bgmAsset) return;
+    setIsRunningLocalSmart(true);
+    try {
+      let beats = bgmBeats;
+      let bpm = bgmBpm;
+      if (beats.length < 2) {
+        const detected = await detectBgmBeats(bgmAsset.file, 90);
+        beats = detected.beats;
+        bpm = detected.bpm;
+        setBgmBeats(beats);
+        setBgmBpm(bpm);
+      }
+      if (beats.length < 2) {
+        setPacingNotice('Ketukan ritmis belum cukup jelas di musik latar ini.');
+        return;
+      }
+      const snapped = snapClipsToBeats(project.clips, beats, project.bgmStartOffset || 0, 1.2, 0.9);
+      if (snapped.snappedCount > 0) {
+        setProject((prev) => {
+          recordHistory(prev);
+          return { ...prev, clips: snapped.clips };
+        });
+        setPacingNotice(
+          `Beat-Sync selesai${bpm > 0 ? ` (${bpm} BPM)` : ''}: ${snapped.snappedCount} titik potong dirapatkan ke ketukan musik.`
+        );
+      } else {
+        setPacingNotice(
+          `Beat terdeteksi${bpm > 0 ? ` (${bpm} BPM)` : ''}, namun potongan klip sudah dekat ketukan.`
+        );
+      }
+    } finally {
+      setIsRunningLocalSmart(false);
+    }
+  }, [assets, bgmBeats, bgmBpm, project.bgmAssetId, project.bgmStartOffset, project.clips, recordHistory]);
+
+  const handleAutoTrackSubjects = useCallback(async () => {
+    setPacingNotice(null);
+    if (project.clips.length === 0) {
+      setPacingNotice('Masukkan minimal 1 klip ke timeline untuk Auto Track Wajah.');
+      return;
+    }
+    setIsRunningLocalSmart(true);
+    try {
+      let updatedCount = 0;
+      let usedFaceApi = false;
+      const nextClips: TimelineClip[] = [];
+      for (const clip of project.clips) {
+        if (clip.category === 'bumper' || clip.fitMode !== 'fill') {
+          nextClips.push(clip);
+          continue;
+        }
+        const asset = assets.find((a) => a.id === clip.assetId);
+        if (!asset || asset.kind !== 'video') {
+          nextClips.push(clip);
+          continue;
+        }
+        const tracked = await trackSubjectKeyframesInClip(
+          asset.objectUrl,
+          clip.startTime,
+          clip.endTime,
+          4
+        );
+        if (tracked.method === 'face-api') usedFaceApi = true;
+        if (tracked.confidence > 0.15) {
+          updatedCount++;
+          nextClips.push({
+            ...clip,
+            focusX: tracked.focusX,
+            focusY: tracked.focusY,
+            focusEndX: tracked.focusEndX,
+            focusEndY: tracked.focusEndY,
+          });
+        } else {
+          nextClips.push(clip);
+        }
+      }
+      if (updatedCount > 0) {
+        setProject((prev) => {
+          recordHistory(prev);
+          return { ...prev, clips: nextClips };
+        });
+        setPacingNotice(
+          `Auto Track selesai: ${updatedCount} klip difokuskan (${usedFaceApi ? 'FaceDetector API' : 'analisis subjek lokal'}).`
+        );
+      } else {
+        setPacingNotice('Subjek wajah/utama belum terdeteksi jelas; pastikan bingkai klip mode Full.');
+      }
+    } finally {
+      setIsRunningLocalSmart(false);
+    }
+  }, [assets, project.clips, recordHistory]);
+
+  const handleFindLocalHighlights = useCallback(async () => {
+    setPacingNotice(null);
+    const bodyVideos = assets.filter((a) => a.kind === 'video' && a.category !== 'bumper');
+    if (bodyVideos.length === 0) {
+      setPacingNotice('Upload minimal 1 video utama untuk mencari momen puncak.');
+      return;
+    }
+    const targetAsset = [...bodyVideos].sort((a, b) => b.duration - a.duration)[0];
+    setIsRunningLocalSmart(true);
+    try {
+      const targetDur = Math.max(4, Math.min(8, targetAsset.duration / 3.5));
+      const peaks = await findPeakMomentsInAsset(targetAsset.file, 0, targetAsset.duration, 4, targetDur);
+      if (peaks.length === 0) {
+        setPacingNotice('Tidak bisa membaca trek audio untuk mencari puncak energi di video ini.');
+        return;
+      }
+      const bumperAsset = assets.find((a) => a.kind === 'video' && a.category === 'bumper');
+      const now = Date.now();
+      const builtClips: TimelineClip[] = peaks.map((w, idx) => ({
+        id: `peak-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        assetId: targetAsset.id,
+        title: `${targetAsset.name.replace(/\.[^/.]+$/, '').slice(0, 30)} · Puncak ${idx + 1}`,
+        category: idx === 0 ? 'hook' : targetAsset.category,
+        startTime: w.start,
+        endTime: w.end,
+        fitMode: targetAsset.width && targetAsset.height && targetAsset.width > targetAsset.height ? 'fit-blur' : 'fill',
+        focusX: 0.5,
+        focusY: 0.38,
+        zoom: idx % 2 === 1 ? 1.1 : 1,
+        kenBurnsZoom: idx === 0 ? 0.08 : 0.04,
+        speed: 1,
+        volume: 1,
+        cueRole: idx === 0 ? 'hook' : idx === peaks.length - 1 ? 'climax' : 'reaction',
+      }));
+      if (bumperAsset) {
+        builtClips.push({
+          id: `peak-bumper-${now}`,
+          assetId: bumperAsset.id,
+          title: bumperAsset.name.replace(/\.[^/.]+$/, '').slice(0, 36),
+          category: 'bumper',
+          startTime: 0,
+          endTime: Number(bumperAsset.duration.toFixed(1)),
+          fitMode: 'fill',
+          focusX: 0.5,
+          focusY: 0.5,
+          zoom: 1,
+          speed: 1,
+          volume: 1,
+          cueRole: 'bumper',
+        });
+      }
+      setProject((prev) => {
+        recordHistory(prev);
+        return {
+          ...prev,
+          clips: builtClips,
+          // New cut windows -> clear stale subtitles so text never desyncs
+          subtitles: [],
+        };
+      });
+      setSelectedClipId(builtClips[0].id);
+      setSeekCommand({ seqTime: 0, nonce: Date.now() });
+      const totalSec = builtClips.reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
+      setPacingNotice(
+        `Selesai (lokal gratis)! ${peaks.length} momen energi puncak dipilih (${totalSec.toFixed(1)} dtk total).`
+      );
+    } finally {
+      setIsRunningLocalSmart(false);
+    }
+  }, [assets, recordHistory]);
 
   const handleSeekToSeq = useCallback((seqTime: number) => {
     setSeekCommand({ seqTime, nonce: Date.now() });
@@ -1719,10 +2266,13 @@ export default function App() {
               onPlaybackActivityChange={handlePlaybackActivityChange}
               seekCommand={seekCommand}
               bgmPeaks={bgmPeaks}
+              bgmBeats={bgmBeats}
+              bgmBpm={bgmBpm}
               canUndo={historyMeta.canUndo}
               canRedo={historyMeta.canRedo}
               onUndo={handleUndo}
               onRedo={handleRedo}
+              onCommitHistory={handleCommitHistory}
             />
           </div>
 
@@ -1761,6 +2311,15 @@ export default function App() {
               onSeekToTime={handleSeekToSeq}
               selectedClip={selectedClip}
               onUpdateClip={handleUpdateClip}
+              isResearchingTrends={isResearchingTrends}
+              trendError={trendError}
+              onResearchTrends={(hint) => handleResearchTrends(hint)}
+              isRunningLocalSmart={isRunningLocalSmart}
+              bgmBpm={bgmBpm}
+              hasBgmAsset={Boolean(project.bgmAssetId)}
+              onBeatSyncCuts={handleBeatSyncCuts}
+              onAutoTrackSubjects={handleAutoTrackSubjects}
+              onFindLocalHighlights={handleFindLocalHighlights}
               onRewriteHookAi={handleRewriteHookAi}
             />
           </div>
@@ -1796,6 +2355,12 @@ export default function App() {
             brief={activeBrief}
             allBriefs={briefs}
             assets={assets}
+            hasActiveClips={project.clips.length > 0}
+            onGenerateBatch={(count) => {
+              if (project.clips.length === 0) return;
+              const variants = generateBatchVariations(project, assets, activeBrief, count);
+              setQueue((prev) => [...variants, ...prev]);
+            }}
             onOpenInStudio={(proj) => {
               const matchedBrief = briefs.find((b) => b.id === proj.briefId);
               if (matchedBrief) setActiveBrief(matchedBrief);

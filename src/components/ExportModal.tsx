@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Download, FileCode, FileText, Loader2, X } from 'lucide-react';
+import { Check, Copy, Download, FileCode, FileText, Image as ImageIcon, Loader2, X } from 'lucide-react';
 import type { CampaignBrief, MediaAsset, SequenceProject } from '../types/clip';
 import {
   composeFullCaption,
@@ -16,6 +16,16 @@ import {
   type ExportProgress,
   type ExportResult,
 } from '../utils/videoExporter';
+import {
+  exportSequenceWebCodecsMp4,
+  isWebCodecsMp4Supported,
+} from '../utils/webCodecsExporter';
+import {
+  buildCaptionPackText,
+  downloadTextFile,
+  slugifyFilename,
+} from '../utils/exportExtras';
+import { captureBestCoverFrame } from '../utils/localSmartAnalyzer';
 
 interface ExportModalProps {
   open: boolean;
@@ -34,14 +44,29 @@ export function ExportModal({
 }: ExportModalProps) {
   const [resolution, setResolution] = useState<720 | 1080>(720);
   const [format, setFormat] = useState<ExportFormatPreference>('auto');
+  const [normalizeLoudness, setNormalizeLoudness] = useState(true);
+  const [webCodecsReady, setWebCodecsReady] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
   const [resultUrl, setResultUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedCaption, setCopiedCaption] = useState(false);
+  const [generatingCover, setGeneratingCover] = useState(false);
   const cancelRef = useRef(false);
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    const d = getCanvasDimensions(project.aspectRatio, resolution);
+    isWebCodecsMp4Supported(d.width, d.height).then((ok) => {
+      if (alive) setWebCodecsReady(ok);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [open, project.aspectRatio, resolution]);
 
   useEffect(() => {
     return () => {
@@ -122,6 +147,34 @@ export function ExportModal({
     }
   };
 
+  const handleDownloadTxtPack = () => {
+    const content = buildCaptionPackText(project, brief);
+    downloadTextFile(`${slugifyFilename(project.title)}-caption.txt`, content);
+  };
+
+  const handleDownloadCover = async () => {
+    if (project.clips.length === 0) return;
+    setError(null);
+    setGeneratingCover(true);
+    try {
+      const cover = await captureBestCoverFrame(project, assets, 720);
+      if (!cover) {
+        setError('Belum bisa mengambil frame cover dari video ini.');
+        return;
+      }
+      const url = URL.createObjectURL(cover.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slugifyFilename(project.title)}-cover.jpg`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      setError('Gagal membuat cover JPG.');
+    } finally {
+      setGeneratingCover(false);
+    }
+  };
+
   const handleStartRender = async () => {
     cancelRef.current = false;
     setExporting(true);
@@ -134,16 +187,61 @@ export function ExportModal({
     setResult(null);
 
     try {
-      const exported = await exportSequenceToVideo({
-        project,
-        assets,
-        resolution,
-        format,
-        previewCanvas: liveCanvasRef.current,
-        shouldCancel: () => cancelRef.current,
-        onProgress: (info) => setProgress(info),
-      });
-      if (!cancelRef.current) {
+      let exported: ExportResult | null = null;
+      let webCodecsFallbackReason: string | null = null;
+      const tryWebCodecs = format !== 'webm' && webCodecsReady;
+
+      if (tryWebCodecs) {
+        try {
+          exported = await exportSequenceWebCodecsMp4({
+            project,
+            assets,
+            resolution,
+            normalizeLoudness,
+            previewCanvas: liveCanvasRef.current,
+            shouldCancel: () => cancelRef.current,
+            onProgress: (info) => setProgress(info),
+          });
+        } catch (wcErr) {
+          if (cancelRef.current || (wcErr instanceof Error && wcErr.message === 'EXPORT_CANCELLED')) {
+            return;
+          }
+          // Graceful fallback to MediaRecorder if codec rejected at runtime
+          const msg = wcErr instanceof Error ? wcErr.message : '';
+          if (msg !== 'WEBCODECS_UNSUPPORTED') {
+            setProgress(null);
+            webCodecsFallbackReason =
+              'Engine WebCodecs gagal di perangkat ini, otomatis beralih ke perekam standar browser.';
+          } else {
+            webCodecsFallbackReason =
+              'Codec H.264/AAC WebCodecs tidak tersedia di browser ini, otomatis beralih ke perekam standar browser.';
+          }
+          exported = null;
+        }
+      }
+
+      if (!exported && !cancelRef.current) {
+        exported = await exportSequenceToVideo({
+          project,
+          assets,
+          resolution,
+          format,
+          normalizeLoudness,
+          previewCanvas: liveCanvasRef.current,
+          shouldCancel: () => cancelRef.current,
+          onProgress: (info) => setProgress(info),
+        });
+        if (webCodecsFallbackReason) {
+          exported = {
+            ...exported,
+            fallbackNotice: [webCodecsFallbackReason, exported.fallbackNotice]
+              .filter(Boolean)
+              .join(' '),
+          };
+        }
+      }
+
+      if (exported && !cancelRef.current) {
         const url = URL.createObjectURL(exported.blob);
         setResult(exported);
         setResultUrl(url);
@@ -228,9 +326,11 @@ export function ExportModal({
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-[#9CA3B0]">Format File</span>
               <span className="text-[#6E7685]">
-                {mp4Supported
-                  ? 'MP4 H.264 didukung browser ini'
-                  : 'Browser ini pakai fallback WebM otomatis'}
+                {webCodecsReady
+                  ? 'Engine WebCodecs MP4 (frame-by-frame) aktif'
+                  : mp4Supported
+                    ? 'MP4 H.264 didukung browser ini'
+                    : 'Browser ini pakai fallback WebM otomatis'}
               </span>
             </div>
             <div className="grid grid-cols-3 gap-2">
@@ -246,7 +346,7 @@ export function ExportModal({
               >
                 <span className="block font-mono font-semibold">Auto</span>
                 <span className="text-[10px] text-[#6E7685]">
-                  {mp4Supported ? 'Prioritas MP4' : 'WebM'}
+                  {webCodecsReady ? 'WebCodecs MP4' : mp4Supported ? 'Prioritas MP4' : 'WebM'}
                 </span>
               </button>
               <button
@@ -261,7 +361,7 @@ export function ExportModal({
               >
                 <span className="block font-mono font-semibold">MP4</span>
                 <span className="text-[10px] text-[#6E7685]">
-                  {mp4Supported ? 'H.264' : 'Auto WebM'}
+                  {webCodecsReady ? 'H.264/AAC' : mp4Supported ? 'H.264' : 'Auto WebM'}
                 </span>
               </button>
               <button
@@ -278,6 +378,16 @@ export function ExportModal({
                 <span className="text-[10px] text-[#6E7685]">VP9/VP8</span>
               </button>
             </div>
+            <label className="flex cursor-pointer items-center gap-2 pt-1 text-[11px] text-[#9CA3B0]">
+              <input
+                type="checkbox"
+                checked={normalizeLoudness}
+                disabled={exporting}
+                onChange={(e) => setNormalizeLoudness(e.target.checked)}
+                className="accent-[#FF5A1F]"
+              />
+              Normalisasi loudness audio otomatis (-14 dBFS standar TikTok/Reels)
+            </label>
           </div>
 
           {/* Live Rendering Preview Canvas (visible while exporting so user sees real smooth frames!) */}
@@ -334,7 +444,7 @@ export function ExportModal({
                   Selesai · {result.width}×{result.height} · {formatBytes(result.sizeBytes)} · {result.renderedFrames} frame
                 </span>
                 <span className="font-mono text-[11px] text-[#9CA3B0]">
-                  .{result.extension.toUpperCase()}
+                  {result.engine === 'webcodecs' ? 'WebCodecs · ' : ''}.{result.extension.toUpperCase()}
                 </span>
               </div>
               <a
@@ -348,27 +458,49 @@ export function ExportModal({
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-2 border-t border-[#232730] pt-3">
+          <div className="grid grid-cols-5 gap-1.5 border-t border-[#232730] pt-3">
+            <button
+              type="button"
+              disabled={generatingCover || project.clips.length === 0}
+              onClick={handleDownloadCover}
+              title="Pilih otomatis frame paling tajam & terang sebagai cover"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[11px] font-medium text-[#F4F5F7] hover:border-[#FF5A1F] disabled:opacity-45"
+            >
+              {generatingCover ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF5A1F]" aria-hidden="true" />
+              ) : (
+                <ImageIcon className="h-3.5 w-3.5 text-[#FFD93D]" aria-hidden="true" />
+              )}
+              Cover
+            </button>
             <button
               type="button"
               onClick={handleDownloadSrt}
-              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-xs font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[11px] font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
             >
               <FileText className="h-3.5 w-3.5" aria-hidden="true" />
               .SRT
             </button>
             <button
               type="button"
+              onClick={handleDownloadTxtPack}
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[11px] font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
+            >
+              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+              .TXT
+            </button>
+            <button
+              type="button"
               onClick={handleDownloadEdl}
-              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-xs font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[11px] font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
             >
               <FileCode className="h-3.5 w-3.5" aria-hidden="true" />
-              EDL JSON
+              EDL
             </button>
             <button
               type="button"
               onClick={handleCopyCaption}
-              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-xs font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-[#232730] bg-[#181B21] px-2 py-1.5 text-[11px] font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
             >
               {copiedCaption ? (
                 <>

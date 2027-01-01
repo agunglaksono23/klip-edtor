@@ -5,6 +5,7 @@ import {
   getActiveWordIndex,
   getCanvasDimensions,
   getSequenceDuration,
+  resolveClipFocusAndZoomAtProgress,
 } from './briefEngine';
 import {
   computeHookFontPx,
@@ -18,6 +19,7 @@ import {
   getColorGradeMeta,
 } from './viralStyles';
 import { resolveCutSfx, triggerSfxOnContext } from './sfxEngine';
+import { measureClipLoudnessGain } from './audioTools';
 
 export interface ExportProgress {
   percent: number;
@@ -42,6 +44,7 @@ export interface ExportResult {
   renderedFrames: number;
   width: number;
   height: number;
+  engine?: 'webcodecs' | 'mediarecorder';
   fallbackNotice?: string;
 }
 
@@ -97,7 +100,7 @@ function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number
   return lines;
 }
 
-function drawCover(
+export function drawCover(
   ctx: CanvasRenderingContext2D,
   source: HTMLVideoElement,
   dstW: number,
@@ -126,7 +129,7 @@ function drawCover(
   ctx.drawImage(source, sx, sy, drawW, drawH, 0, 0, dstW, dstH);
 }
 
-function drawOverlays(
+export function drawOverlays(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
@@ -368,14 +371,24 @@ function drawOverlays(
           const isActive = item.idx === activeWordIdx;
           const isPassed = item.idx <= activeWordIdx;
 
+          const wordW = ctx.measureText(item.word).width;
           ctx.save();
           ctx.textAlign = 'left';
+          if (isActive && project.captionStyle === 'bold-pop') {
+            const pivotX = cx + wordW / 2;
+            const popScale = 1.12;
+            ctx.translate(pivotX, y - fontSize * 0.04);
+            ctx.scale(popScale, popScale);
+            ctx.translate(-pivotX, -y);
+          }
           ctx.lineJoin = 'round';
           ctx.miterLimit = 2;
           ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.22));
           ctx.strokeStyle = 'rgba(0,0,0,0.95)';
-          ctx.shadowColor = 'rgba(0,0,0,0.95)';
-          ctx.shadowBlur = Math.max(5, Math.round(width * 0.01));
+          ctx.shadowColor = isActive && project.captionStyle === 'bold-pop'
+            ? 'rgba(255,217,61,0.38)'
+            : 'rgba(0,0,0,0.95)';
+          ctx.shadowBlur = Math.max(5, Math.round(width * (isActive ? 0.015 : 0.01)));
           ctx.shadowOffsetY = 2;
           ctx.strokeText(item.word, cx, y);
           ctx.fillStyle =
@@ -390,7 +403,7 @@ function drawOverlays(
                 : 'rgba(255,255,255,0.75)';
           ctx.fillText(item.word, cx, y);
           ctx.restore();
-          cx += ctx.measureText(item.word).width + spaceW;
+          cx += wordW + spaceW;
         });
       });
     } else if (project.captionStyle === 'box-highlight') {
@@ -482,6 +495,7 @@ export async function exportSequenceToVideo({
   assets,
   resolution,
   format = 'auto',
+  normalizeLoudness = true,
   previewCanvas,
   shouldCancel,
   onProgress,
@@ -490,6 +504,7 @@ export async function exportSequenceToVideo({
   assets: MediaAsset[];
   resolution: 720 | 1080;
   format?: ExportFormatPreference;
+  normalizeLoudness?: boolean;
   previewCanvas?: HTMLCanvasElement | null;
   shouldCancel: () => boolean;
   onProgress: (info: ExportProgress) => void;
@@ -741,8 +756,11 @@ export async function exportSequenceToVideo({
       // Ensure active deck has current clip loaded & seeked accurately
       await preloadDeck(activeDeck, asset, clip.startTime);
 
+      const loudGain = normalizeLoudness
+        ? await measureClipLoudnessGain(asset.file, clip.startTime, clip.endTime, -14)
+        : 1;
       activeDeck.el.playbackRate = clip.speed || 1;
-      activeDeck.gain.gain.value = Math.max(0, Math.min(1.5, clip.volume));
+      activeDeck.gain.gain.value = Math.max(0, Math.min(2.4, clip.volume * loudGain));
 
       // Kick off silent background preload of NEXT clip while this clip plays!
       const nextSlot = i + 1 < slots.length ? slots[i + 1] : null;
@@ -857,7 +875,11 @@ export async function exportSequenceToVideo({
           ctx.fillRect(0, 0, dims.width, dims.height);
 
           if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-            const effZoom = Math.max(1, clip.zoom * fx.zoomBoost);
+            const clipProgress = slot.effectiveDuration > 0
+              ? Math.max(0, Math.min(1, localOffset / slot.effectiveDuration))
+              : 0;
+            const dynPose = resolveClipFocusAndZoomAtProgress(clip, clipProgress);
+            const effZoom = Math.max(1, dynPose.zoom * fx.zoomBoost);
             const shakePxX = fx.shakeX * dims.width * 0.012;
             const shakePxY = fx.shakeY * dims.height * 0.012;
 
@@ -899,7 +921,7 @@ export async function exportSequenceToVideo({
               const fh = videoEl.videoHeight * scale;
               ctx.drawImage(videoEl, (dims.width - fw) / 2, (dims.height - fh) / 2, fw, fh);
             } else {
-              drawCover(ctx, videoEl, dims.width, dims.height, clip.focusX, clip.focusY, effZoom);
+              drawCover(ctx, videoEl, dims.width, dims.height, dynPose.focusX, dynPose.focusY, effZoom);
             }
             ctx.restore();
             ctx.filter = 'none';
@@ -1057,6 +1079,7 @@ export async function exportSequenceToVideo({
     renderedFrames,
     width: dims.width,
     height: dims.height,
+    engine: 'mediarecorder',
     fallbackNotice,
   };
 }

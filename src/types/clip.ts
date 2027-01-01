@@ -54,9 +54,12 @@ export interface TimelineClip {
   startTime: number;   // in-point inside source asset (sec)
   endTime: number;     // out-point inside source asset (sec)
   fitMode: FitMode;
-  focusX: number;      // 0..1
-  focusY: number;      // 0..1
+  focusX: number;      // 0..1 (start keyframe)
+  focusY: number;      // 0..1 (start keyframe)
+  focusEndX?: number;  // 0..1 (optional end keyframe for smooth pan/follow)
+  focusEndY?: number;  // 0..1 (optional end keyframe for smooth pan/follow)
   zoom: number;        // 1..2
+  kenBurnsZoom?: number; // optional subtle zoom delta over clip duration (e.g. 0.08 = +8%)
   speed: number;       // 0.75..2
   volume: number;      // 0..1.5
   cueRole?: CueRole;
@@ -154,6 +157,39 @@ export interface CueSheetItem {
   zoom: number;      // 1..1.2
 }
 
+export interface TrendResearchFigure {
+  name: string;
+  role: string;
+  trendAngle: string;
+}
+
+export interface TrendResearchHook {
+  text: string;
+  angle: string;
+  score: number; // 1..100
+}
+
+export interface TrendResearchSource {
+  url: string;
+  title: string;
+}
+
+export interface TrendResearchResult {
+  briefId?: string;
+  briefSignature?: string;
+  detectedFigures: TrendResearchFigure[];
+  trendingTopics: string[];
+  viralHooks: TrendResearchHook[];
+  bestHook: string;
+  recommendedPreset: ViralStylePresetId;
+  directorNote: string;
+  captionIdea: string;
+  suggestedHashtags: string[];
+  researchSummary: string;
+  sources: TrendResearchSource[];
+  searchedAt: number;
+}
+
 export interface SequenceProject {
   id: string;
   title: string;
@@ -195,6 +231,7 @@ export interface SequenceProject {
   aiDirectorNote?: string;
   cueSheet?: CueSheetItem[];
   hookOptions?: string[];
+  trendResearch?: TrendResearchResult;
   watermarkText: string;
   caption: string;
   hashtags: string[];

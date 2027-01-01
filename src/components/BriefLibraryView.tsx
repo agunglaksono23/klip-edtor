@@ -177,14 +177,6 @@ export function BriefLibraryView({
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={handleLocalParse}
-                  className="inline-flex items-center gap-1 text-xs text-[#9CA3B0] hover:text-[#F4F5F7]"
-                >
-                  <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  Urai Lokal
-                </button>
-                <button
-                  type="button"
                   disabled={parsingAi}
                   onClick={handleAiParse}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-[#FF5A1F] hover:text-[#FF7340] disabled:opacity-50"
@@ -194,7 +186,16 @@ export function BriefLibraryView({
                   ) : (
                     <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  Urai dengan AI Cepat
+                  Urai dengan Gemini AI
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLocalParse}
+                  className="inline-flex items-center gap-1 text-xs text-[#6E7685] hover:text-[#9CA3B0]"
+                  title="Cadangan cepat jika koneksi API sedang gangguan"
+                >
+                  <Wand2 className="h-3 w-3" aria-hidden="true" />
+                  Cadangan
                 </button>
               </div>
             </div>

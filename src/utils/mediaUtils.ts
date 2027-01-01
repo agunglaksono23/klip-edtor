@@ -262,7 +262,8 @@ function fmtShortStamp(sec: number): string {
 export function captureTimestampedStoryboard(
   url: string,
   durationHint: number,
-  maxFrames?: number
+  maxFrames?: number,
+  jpegQuality = 0.72
 ): Promise<StoryboardCapture | null> {
   return new Promise((resolve) => {
     const safeDur = Number.isFinite(durationHint) && durationHint > 0.6 ? durationHint : 4;
@@ -284,8 +285,8 @@ export function captureTimestampedStoryboard(
       targets.push(Number(Math.max(0.08, Math.min(safeDur - 0.12, safeDur * ratio)).toFixed(1)));
     }
 
-    const tileW = cols === 4 ? 280 : cols === 3 ? 304 : 340;
-    const tileH = 188;
+    const tileW = cols === 4 ? 260 : cols === 3 ? 280 : 320;
+    const tileH = 176;
     const sheet = document.createElement('canvas');
     sheet.width = cols * tileW;
     sheet.height = rows * tileH;
@@ -321,7 +322,8 @@ export function captureTimestampedStoryboard(
         return;
       }
       try {
-        const dataUrl = sheet.toDataURL('image/jpeg', 0.76);
+        const clampedQ = Math.max(0.4, Math.min(0.85, jpegQuality));
+        const dataUrl = sheet.toDataURL('image/jpeg', clampedQ);
         const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
         resolve(
           base64.length > 200

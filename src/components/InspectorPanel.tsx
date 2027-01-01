@@ -7,11 +7,16 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   FileUp,
+  Flame,
+  Focus,
   Layers,
   Loader2,
+  Music,
   Plus,
   Scissors,
+  Search,
   Sparkles,
   Trash2,
   Volume2,
@@ -49,6 +54,7 @@ import {
 } from '../utils/viralStyles';
 import { playLiveSfx } from '../utils/sfxEngine';
 import { CUE_ROLE_META, formatCueStamp } from '../utils/cueSheetEngine';
+import { scoreHookText } from '../utils/localSmartAnalyzer';
 
 type InspectorTab = 'edit' | 'ai' | 'check';
 
@@ -86,6 +92,15 @@ interface InspectorPanelProps {
   onSeekToTime?: (seqTime: number) => void;
   selectedClip?: TimelineClip | null;
   onUpdateClip?: (clipId: string, patch: Partial<TimelineClip>) => void;
+  isResearchingTrends?: boolean;
+  trendError?: string | null;
+  onResearchTrends?: (topicHint?: string) => Promise<unknown>;
+  isRunningLocalSmart?: boolean;
+  bgmBpm?: number;
+  hasBgmAsset?: boolean;
+  onBeatSyncCuts?: () => void;
+  onAutoTrackSubjects?: () => void;
+  onFindLocalHighlights?: () => void;
   onRewriteHookAi: () => Promise<{
     hooks: string[];
     caption: string;
@@ -150,6 +165,15 @@ export const InspectorPanel = memo(function InspectorPanel({
   onSeekToTime,
   selectedClip,
   onUpdateClip,
+  isResearchingTrends,
+  trendError,
+  onResearchTrends,
+  isRunningLocalSmart,
+  bgmBpm,
+  hasBgmAsset,
+  onBeatSyncCuts,
+  onAutoTrackSubjects,
+  onFindLocalHighlights,
   onRewriteHookAi,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('edit');
@@ -161,12 +185,15 @@ export const InspectorPanel = memo(function InspectorPanel({
   const [hookLatency, setHookLatency] = useState<number | null>(null);
   const [hookError, setHookError] = useState<string | null>(null);
   const [srtNotice, setSrtNotice] = useState<string | null>(null);
+  const [trendHint, setTrendHint] = useState<string>('');
   const srtInputRef = useRef<HTMLInputElement>(null);
 
   const compliance = useMemo(
     () => validateProjectAgainstBrief(project, brief),
     [project, brief]
   );
+
+  const hookScore = useMemo(() => scoreHookText(project.hookText), [project.hookText]);
 
   const progressPct =
     compliance.totalCount > 0 ? (compliance.passedCount / compliance.totalCount) * 100 : 0;
@@ -322,6 +349,56 @@ export const InspectorPanel = memo(function InspectorPanel({
                   );
                 })}
               </div>
+
+              {/* Media finishing helpers complementing Gemini AI */}
+              {(onBeatSyncCuts || onAutoTrackSubjects || onFindLocalHighlights) && (
+                <div className="space-y-1.5 border-t border-[#232730] pt-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10.5px] font-semibold text-[#D4D8E0]">
+                      Alat Finishing Media
+                    </span>
+                    {bgmBpm && bgmBpm > 0 ? (
+                      <span className="font-mono text-[9.5px] text-[#FFD93D] tabular-nums">
+                        {bgmBpm} BPM
+                      </span>
+                    ) : (
+                      <span className="text-[9.5px] text-[#6E7685]">Pendamping AI</span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      disabled={isRunningLocalSmart || project.clips.length === 0 || !onAutoTrackSubjects}
+                      onClick={onAutoTrackSubjects}
+                      title="Lacak posisi wajah/pembicara otomatis menjadi keyframe pan 9:16"
+                      className="flex flex-col items-center gap-0.5 rounded-md border border-[#232730] bg-[#181B21] px-1 py-1.5 text-[9.5px] font-medium text-[#E2E8F0] transition-colors hover:border-[#FF5A1F] disabled:opacity-40"
+                    >
+                      <Focus className="h-3.5 w-3.5 text-[#FF5A1F]" aria-hidden="true" />
+                      <span>Track Wajah</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRunningLocalSmart || !hasAnyVideoAsset || !onFindLocalHighlights}
+                      onClick={onFindLocalHighlights}
+                      title="Cari cepat momen energi audio tertinggi sebagai bahan tambahan"
+                      className="flex flex-col items-center gap-0.5 rounded-md border border-[#232730] bg-[#181B21] px-1 py-1.5 text-[9.5px] font-medium text-[#E2E8F0] transition-colors hover:border-[#FF5A1F] disabled:opacity-40"
+                    >
+                      <Flame className="h-3.5 w-3.5 text-[#FFD93D]" aria-hidden="true" />
+                      <span>Puncak</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRunningLocalSmart || !hasBgmAsset || project.clips.length < 2 || !onBeatSyncCuts}
+                      onClick={onBeatSyncCuts}
+                      title="Deteksi ketukan musik latar & selaraskan potongan klip ke beat"
+                      className="flex flex-col items-center gap-0.5 rounded-md border border-[#232730] bg-[#181B21] px-1 py-1.5 text-[9.5px] font-medium text-[#E2E8F0] transition-colors hover:border-[#FF5A1F] disabled:opacity-40"
+                    >
+                      <Music className="h-3.5 w-3.5 text-[#22C55E]" aria-hidden="true" />
+                      <span>Beat-Sync</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Efek, Warna & Transisi */}
@@ -497,6 +574,72 @@ export const InspectorPanel = memo(function InspectorPanel({
                         </button>
                       ))}
                     </div>
+                    <div className="space-y-1 pt-1">
+                      <span className="block text-[10px] text-[#6E7685]">
+                        Gerak Kamera (Keyframe)
+                      </span>
+                      <div className="grid grid-cols-4 gap-1">
+                        {(
+                          [
+                            {
+                              label: 'Diam',
+                              active:
+                                selectedClip.focusEndX === undefined &&
+                                !selectedClip.kenBurnsZoom,
+                              patch: {
+                                focusEndX: undefined,
+                                focusEndY: undefined,
+                                kenBurnsZoom: 0,
+                              },
+                            },
+                            {
+                              label: 'Kiri→Knn',
+                              active:
+                                selectedClip.focusX < 0.35 &&
+                                (selectedClip.focusEndX ?? 0) > 0.65,
+                              patch: {
+                                focusX: 0.2,
+                                focusEndX: 0.8,
+                                focusEndY: selectedClip.focusY,
+                              },
+                            },
+                            {
+                              label: 'Knn→Kiri',
+                              active:
+                                selectedClip.focusX > 0.65 &&
+                                typeof selectedClip.focusEndX === 'number' &&
+                                selectedClip.focusEndX < 0.35,
+                              patch: {
+                                focusX: 0.8,
+                                focusEndX: 0.2,
+                                focusEndY: selectedClip.focusY,
+                              },
+                            },
+                            {
+                              label: 'Zoom In',
+                              active: (selectedClip.kenBurnsZoom ?? 0) > 0.02,
+                              patch: {
+                                kenBurnsZoom:
+                                  (selectedClip.kenBurnsZoom ?? 0) > 0.02 ? 0 : 0.1,
+                              },
+                            },
+                          ] as const
+                        ).map((k) => (
+                          <button
+                            key={k.label}
+                            type="button"
+                            onClick={() => onUpdateClip(selectedClip.id, k.patch)}
+                            className={`rounded border py-1 text-[9.5px] font-medium transition-colors ${
+                              k.active
+                                ? 'border-[#FF5A1F]/70 bg-[#FF5A1F]/15 text-[#FFB094]'
+                                : 'border-[#232730] bg-[#181B21] text-[#9CA3B0] hover:text-[#F4F5F7]'
+                            }`}
+                          >
+                            {k.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </>
                 ) : (
                   <p className="text-[10.5px] leading-snug text-[#6E7685]">
@@ -600,6 +743,22 @@ export const InspectorPanel = memo(function InspectorPanel({
                 placeholder="Tulis hook 3 detik pertama..."
                 className="w-full rounded-md border border-[#232730] bg-[#181B21] px-2.5 py-1.5 text-xs text-[#F4F5F7] placeholder:text-[#525866] focus:border-[#FF5A1F] focus:outline-none"
               />
+              {project.hookText.trim().length > 0 && (
+                <div className="flex items-start justify-between gap-2 rounded bg-[#0B0C0E] px-2 py-1 text-[10px]">
+                  <span className="min-w-0 leading-snug text-[#9CA3B0]">{hookScore.tip}</span>
+                  <span
+                    className={`shrink-0 font-mono font-semibold tabular-nums ${
+                      hookScore.label === 'Kuat'
+                        ? 'text-[#4ADE80]'
+                        : hookScore.label === 'Cukup'
+                          ? 'text-[#FCD34D]'
+                          : 'text-[#FCA5A5]'
+                    }`}
+                  >
+                    {hookScore.score}/100
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-3 gap-1 rounded-md bg-[#0B0C0E] p-0.5">
                 {HOOK_STYLE_META.map((hs) => (
                   <button
@@ -987,8 +1146,143 @@ export const InspectorPanel = memo(function InspectorPanel({
                 )}
               </button>
               <p className="text-[10px] leading-snug text-[#6E7685]">
-                AI membaca storyboard ber-timestamp dari semua video, memotong momen terbaik (Cue Sheet per detik), memilih hook tajam, warna, transisi, SFX, dan anti subtitle ganda.
+                1 klik otomatis meriset tokoh & tren live (bila AI aktif), memotong momen terbaik per detik, memilih hook tajam, warna, transisi, SFX, motion kamera, dan subtitle.
               </p>
+
+              {/* Live Trend & Public Figure Intelligence (Google Search Grounding) */}
+              {onResearchTrends && (
+                <div className="mt-2 space-y-2 rounded-lg border border-[#232730] bg-[#181B21] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F4F5F7]">
+                      <Search className="h-3 w-3 text-[#FF5A1F]" aria-hidden="true" />
+                      Riset Tokoh & Tren Live
+                    </span>
+                    {project.trendResearch?.detectedFigures?.length ? (
+                      <span className="font-mono text-[9.5px] text-[#4ADE80]">
+                        {project.trendResearch.detectedFigures.length} tokoh
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={trendHint}
+                      onChange={(e) => setTrendHint(e.target.value)}
+                      placeholder="Opsional: nama artis / topik..."
+                      className="min-w-0 flex-1 rounded-md border border-[#232730] bg-[#0B0C0E] px-2 py-1 text-[11px] text-[#F4F5F7] placeholder:text-[#525866] focus:border-[#FF5A1F] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={Boolean(isResearchingTrends)}
+                      onClick={() => onResearchTrends(trendHint)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#FF5A1F]/60 bg-[#FF5A1F]/15 px-2.5 py-1 text-[10.5px] font-semibold text-[#FFB094] hover:bg-[#FF5A1F]/25 disabled:opacity-50"
+                    >
+                      {isResearchingTrends ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Search className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      Cari
+                    </button>
+                  </div>
+
+                  {trendError && (
+                    <p className="rounded bg-[#EF4444]/10 px-2 py-1 text-[10px] leading-snug text-[#FCA5A5]">
+                      {trendError}
+                    </p>
+                  )}
+
+                  {project.trendResearch && (
+                    <div className="space-y-2 border-t border-[#232730] pt-2 text-[10.5px]">
+                      {project.trendResearch.detectedFigures.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="block text-[9.5px] font-medium text-[#9CA3B0]">
+                            Tokoh / Artis Terdeteksi
+                          </span>
+                          <div className="space-y-1">
+                            {project.trendResearch.detectedFigures.slice(0, 4).map((fig, idx) => (
+                              <div key={`${fig.name}-${idx}`} className="rounded bg-[#0B0C0E] px-2 py-1">
+                                <p className="font-semibold text-[#F4F5F7]">
+                                  {fig.name}{' '}
+                                  <span className="font-normal text-[#6E7685]">· {fig.role}</span>
+                                </p>
+                                <p className="text-[10px] leading-snug text-[#9CA3B0]">
+                                  {fig.trendAngle}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {project.trendResearch.trendingTopics.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="block text-[9.5px] font-medium text-[#9CA3B0]">
+                            Sedang Trending
+                          </span>
+                          <ul className="space-y-0.5 pl-3 text-[10px] leading-snug text-[#D4D8E0] list-disc">
+                            {project.trendResearch.trendingTopics.slice(0, 4).map((t, i) => (
+                              <li key={i}>{t}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {project.trendResearch.viralHooks.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="block text-[9.5px] font-medium text-[#9CA3B0]">
+                            Hook Paling Tepat (klik untuk pasang)
+                          </span>
+                          <div className="space-y-1">
+                            {project.trendResearch.viralHooks.map((h, i) => (
+                              <button
+                                key={i}
+                                type="button"
+                                onClick={() =>
+                                  onUpdateProject({ hookText: h.text, showHookBanner: true })
+                                }
+                                className={`w-full rounded border px-2 py-1.5 text-left transition-colors ${
+                                  project.hookText === h.text
+                                    ? 'border-[#FF5A1F] bg-[#FF5A1F]/12 text-[#FFFFFF]'
+                                    : 'border-[#232730] bg-[#0B0C0E] text-[#E2E8F0] hover:border-[#FF5A1F]/60'
+                                }`}
+                              >
+                                <span className="block font-medium leading-snug">{h.text}</span>
+                                <span className="mt-0.5 flex items-center justify-between font-mono text-[9.5px] text-[#9CA3B0]">
+                                  <span className="truncate">{h.angle}</span>
+                                  <span className="shrink-0 text-[#4ADE80]">{h.score}%</span>
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {project.trendResearch.sources.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="block text-[9.5px] font-medium text-[#9CA3B0]">
+                            Sumber Riset Web
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {project.trendResearch.sources.slice(0, 5).map((src, i) => (
+                              <a
+                                key={`${src.url}-${i}`}
+                                href={src.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex max-w-full items-center gap-1 rounded bg-[#0B0C0E] px-1.5 py-0.5 text-[9.5px] text-[#93C5FD] hover:underline"
+                              >
+                                <ExternalLink className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                                <span className="truncate">{src.title}</span>
+                              </a>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               {project.aiDirectorNote && (
                 <div
                   data-testid="inspector-ai-director-note"

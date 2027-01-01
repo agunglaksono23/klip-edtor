@@ -24,7 +24,7 @@ function getLiveAudioContext(): AudioContext | null {
   return sharedCtx;
 }
 
-function createNoiseBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {
+function createNoiseBuffer(ctx: BaseAudioContext, durationSec: number): AudioBuffer {
   const key = `noise-${Math.round(durationSec * 100)}-${ctx.sampleRate}`;
   const cached = bufferCache.get(key);
   if (cached) return cached;
@@ -43,7 +43,7 @@ function createNoiseBuffer(ctx: AudioContext, durationSec: number): AudioBuffer 
 }
 
 export function triggerSfxOnContext(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   destination: AudioNode,
   kind: SfxKind,
   volume = 0.65,

@@ -31,6 +31,7 @@ import {
   getActiveSubtitleAtTime,
   getActiveWordIndex,
   getSequenceDuration,
+  resolveClipFocusAndZoomAtProgress,
   resolveSlotFast,
   shouldWarnHeavyFile,
   type MaterialReadinessResult,
@@ -72,10 +73,13 @@ interface PreviewStageProps {
   onPlaybackActivityChange?: (busy: boolean) => void;
   seekCommand?: { seqTime: number; nonce: number } | null;
   bgmPeaks?: number[];
+  bgmBeats?: number[];
+  bgmBpm?: number;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
   onRedo?: () => void;
+  onCommitHistory?: () => void;
 }
 
 const ASPECT_OPTIONS: AspectRatio[] = ['9:16', '4:5', '1:1', '16:9'];
@@ -117,10 +121,13 @@ export function PreviewStage({
   onPlaybackActivityChange,
   seekCommand,
   bgmPeaks,
+  bgmBeats,
+  bgmBpm,
   canUndo,
   canRedo,
   onUndo,
   onRedo,
+  onCommitHistory,
 }: PreviewStageProps) {
   // Double-buffered dual video decks (zero reload flash & silky cuts!)
   const deckRefs = useRef<[VideoWithFastSeek | null, VideoWithFastSeek | null]>([null, null]);
@@ -711,6 +718,16 @@ export function PreviewStage({
           Boolean(s.project.cutShake),
           clip.category === 'bumper'
         );
+
+        // Live smooth keyframe focus pan & Ken Burns zoom (matches export 1:1)
+        const clipProgress =
+          cur.slot.effectiveDuration > 0
+            ? Math.max(0, Math.min(1, localOffset / cur.slot.effectiveDuration))
+            : 0;
+        const dynPose = resolveClipFocusAndZoomAtProgress(clip, clipProgress);
+        vid.style.objectPosition = `${(dynPose.focusX * 100).toFixed(1)}% ${(dynPose.focusY * 100).toFixed(1)}%`;
+        vid.style.transform =
+          dynPose.zoom > 1.002 ? `translateZ(0) scale(${dynPose.zoom.toFixed(4)})` : 'translateZ(0)';
 
         if (clip.fitMode === 'fit-blur' && ambientCanvasRef.current && now - s.lastAmbientDraw > 1200) {
           s.lastAmbientDraw = now;
@@ -1597,9 +1614,23 @@ export function PreviewStage({
                             : idx <= activeWordIdx
                               ? 'text-[#FF5A1F]'
                               : 'text-white/75';
+                        const isActiveBold =
+                          project.captionStyle === 'bold-pop' && idx === activeWordIdx;
                         return (
-                          <span key={idx} className={colorClass}>
-                            {word}{' '}
+                          <span
+                            key={idx}
+                            className={`inline-block transition-transform duration-100 ${colorClass}`}
+                            style={
+                              isActiveBold
+                                ? {
+                                    transform: 'scale(1.12) translateY(-1px)',
+                                    marginRight: '0.26em',
+                                    textShadow: '0 2px 10px rgba(255,217,61,0.35)',
+                                  }
+                                : { marginRight: '0.22em' }
+                            }
+                          >
+                            {word}
                           </span>
                         );
                       })}
@@ -1687,10 +1718,13 @@ export function PreviewStage({
         onRemoveClip={onRemoveClip}
         onUpdateProject={onUpdateProject}
         bgmPeaks={bgmPeaks}
+        bgmBeats={bgmBeats}
+        bgmBpm={bgmBpm}
         canUndo={canUndo}
         canRedo={canRedo}
         onUndo={onUndo}
         onRedo={onRedo}
+        onCommitHistory={onCommitHistory}
       />
     </main>
   );

@@ -4,8 +4,10 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FileText,
   FolderOpen,
+  Layers,
   Trash2,
 } from 'lucide-react';
 import type { CampaignBrief, MediaAsset, SequenceProject } from '../types/clip';
@@ -15,12 +17,15 @@ import {
   getSequenceDuration,
   validateProjectAgainstBrief,
 } from '../utils/briefEngine';
+import { buildBatchCaptionPackText, downloadTextFile } from '../utils/exportExtras';
 
 interface QueueViewProps {
   queue: SequenceProject[];
   brief: CampaignBrief;
   allBriefs?: CampaignBrief[];
   assets?: MediaAsset[];
+  hasActiveClips?: boolean;
+  onGenerateBatch?: (count: number) => void;
   onOpenInStudio: (project: SequenceProject) => void;
   onRemoveFromQueue: (projectId: string) => void;
   onGoToStudio: () => void;
@@ -31,11 +36,14 @@ export function QueueView({
   brief,
   allBriefs,
   assets,
+  hasActiveClips,
+  onGenerateBatch,
   onOpenInStudio,
   onRemoveFromQueue,
   onGoToStudio,
 }: QueueViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [batchCount, setBatchCount] = useState<number>(4);
   const loadedAssetIds = new Set((assets ?? []).map((a) => a.id));
   const hasAssetCheck = Array.isArray(assets);
 
@@ -73,13 +81,58 @@ export function QueueView({
             Daftar draf sequence & variasi A/B yang tersimpan lokal. Setiap draf divalidasi sesuai brief asalnya.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onGoToStudio}
-          className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-[#232730] bg-[#111317] px-4 py-2 text-sm font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
-        >
-          Kembali ke Studio
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onGenerateBatch && (
+            <div className="flex items-center gap-1 rounded-lg border border-[#232730] bg-[#111317] p-1">
+              <select
+                aria-label="Jumlah variasi batch"
+                value={batchCount}
+                onChange={(e) => setBatchCount(Number(e.target.value))}
+                className="rounded bg-[#0B0C0E] px-2 py-1 text-xs font-medium text-[#F4F5F7] focus:outline-none"
+              >
+                <option value={3}>3 Varian</option>
+                <option value={4}>4 Varian</option>
+                <option value={5}>5 Varian</option>
+              </select>
+              <button
+                type="button"
+                disabled={!hasActiveClips}
+                onClick={() => onGenerateBatch(batchCount)}
+                title={
+                  hasActiveClips
+                    ? 'Buat variasi hook, gaya, dan cut window otomatis dari proyek aktif'
+                    : 'Muat minimal 1 video di Studio dulu'
+                }
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#FF5A1F] px-3 py-1 text-xs font-semibold text-[#0B0C0E] hover:bg-[#FF7340] disabled:opacity-45"
+              >
+                <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                Buat Batch
+              </button>
+            </div>
+          )}
+          {queue.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile(
+                  'klipsiap-paket-caption-batch.txt',
+                  buildBatchCaptionPackText(queue, allBriefs ?? [brief])
+                )
+              }
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#232730] bg-[#111317] px-3 py-2 text-xs font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              Paket .TXT
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onGoToStudio}
+            className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-[#232730] bg-[#111317] px-4 py-2 text-sm font-medium text-[#F4F5F7] hover:border-[#FF5A1F]"
+          >
+            Kembali ke Studio
+          </button>
+        </div>
       </div>
 
       {queue.length === 0 ? (

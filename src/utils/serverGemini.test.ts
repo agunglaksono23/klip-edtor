@@ -1,0 +1,100 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  normalizeBriefPayload,
+  normalizeHashtags,
+  normalizeSubtitleRows,
+  sanitizeJsonText,
+  sanitizeScanResponse,
+} from '../../api/_lib/gemini';
+
+test('normalizeHashtags adds leading #, dedupes, and drops banned words', () => {
+  const tags = normalizeHashtags(
+    ['viral', '#Viral', '#kompetitorX', 'podcast indo', '  #Aman  '],
+    ['kompetitorx']
+  );
+  assert.deepEqual(tags, ['#viral', '#podcastindo', '#Aman']);
+});
+
+test('normalizeBriefPayload clamps durations, mode, hashtags, and castList', () => {
+  const brief = normalizeBriefPayload({
+    title: '  Film Horor  ',
+    mode: 'invalid-mode',
+    aspectRatio: '99:99',
+    minDuration: 0,
+    maxDuration: 2,
+    maxHookPercent: 200,
+    requiredHashtags: ['filmhoror', '#wajib'],
+    bannedWords: ['spoiler'],
+    recommendedHooks: ['Jangan spoiler akhir cerita'],
+    castList: ['Reza Rahadian', { name: 'Aulia', role: 'Pemeran Utama' }],
+  });
+  assert.equal(brief.title, 'Film Horor');
+  assert.equal(brief.mode, 'universal');
+  assert.equal(brief.aspectRatio, '9:16');
+  assert.equal(brief.minDuration, 5);
+  assert.equal(brief.maxDuration, 5);
+  assert.equal(brief.maxHookPercent, 100);
+  assert.deepEqual(brief.requiredHashtags, ['#filmhoror', '#wajib']);
+  assert.deepEqual(brief.castList, [
+    { name: 'Reza Rahadian', role: 'Tokoh' },
+    { name: 'Aulia', role: 'Pemeran Utama' },
+  ]);
+  assert.equal(brief.recommendedHooks instanceof Array && brief.recommendedHooks[0], 'Jangan akhir cerita');
+});
+
+test('normalizeSubtitleRows clamps timestamps to duration and scrubs banned words', () => {
+  const subs = normalizeSubtitleRows(
+    [
+      { start: -1, end: 2.2, text: 'Halo semua spoiler' },
+      { start: 2.5, end: 99, text: 'Tunggu endingnya', highlightWord: 'endingnya' },
+      { start: 30, end: 35, text: 'Lewat durasi' },
+      { start: 5, end: 5.05, text: 'Terlalu singkat' },
+    ],
+    12,
+    ['spoiler']
+  );
+  assert.equal(subs.length, 2);
+  assert.deepEqual(subs[0], { start: 0, end: 2.2, text: 'Halo semua' });
+  assert.deepEqual(subs[1], {
+    start: 2.5,
+    end: 12,
+    text: 'Tunggu endingnya',
+    highlightWord: 'endingnya',
+  });
+});
+
+test('sanitizeScanResponse drops unknown assets, clamps cueSheet, and scrubs hooks', () => {
+  const cleaned = sanitizeScanResponse(
+    {
+      overallSummary: 'Ringkas spoiler',
+      suggestedHook: 'Bukan spoiler biasa',
+      hookOptions: ['Kaget banget spoiler', 'Cuma 3 detik'],
+      suggestedCaption: 'Tonton sekarang tanpa spoiler',
+      cueSheet: [
+        { assetId: 'v1', startTime: -2, endTime: 40, role: 'hook', label: 'Hook spoiler', reason: 'Panas', energy: 9, zoom: 1.5 },
+        { assetId: 'missing', startTime: 0, endTime: 5, role: 'setup', label: 'X', reason: 'Y', energy: 2 },
+      ],
+      assets: [
+        { id: 'v1', category: 'reaksi', hasBakedSubtitles: true, visualSummary: 'Kaget', orderRank: 1, matchesBrief: true },
+        { id: 'ghost', category: 'other', hasBakedSubtitles: false, visualSummary: '', orderRank: 9, matchesBrief: false },
+      ],
+      editDirection: { viralStylePreset: 'cinema-film', directorNote: 'Tanpa spoiler' },
+    },
+    [{ id: 'v1', duration: 15 }],
+    ['spoiler']
+  );
+  assert.equal(cleaned.suggestedHook, 'Bukan biasa');
+  assert.equal((cleaned.cueSheet as unknown[]).length, 1);
+  const firstCue = (cleaned.cueSheet as Array<Record<string, unknown>>)[0];
+  assert.equal(firstCue.startTime, 0);
+  assert.equal(firstCue.endTime, 15);
+  assert.equal(firstCue.energy, 5);
+  assert.equal(firstCue.zoom, 1.22);
+  assert.equal((cleaned.assets as unknown[]).length, 1);
+});
+
+test('sanitizeJsonText strips fences and surrounding prose', () => {
+  assert.equal(sanitizeJsonText('```json\n{"ok":true}\n```'), '{"ok":true}');
+  assert.equal(sanitizeJsonText('Berikut hasilnya: {"a":1} selesai'), '{"a":1}');
+});

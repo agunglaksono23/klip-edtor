@@ -1,0 +1,443 @@
+import { GoogleGenAI } from '@google/genai';
+
+export const PRO_MODEL = 'gemini-helium';
+export const FAST_MODEL = 'gemini-3.5-flash-lite';
+
+export const ALLOWED_PRESETS = new Set([
+  'hormozi',
+  'cinema-film',
+  'gaming-hype',
+  'ugc-affiliate',
+  'clean-editorial',
+  'drama-noir',
+]);
+
+export const ALLOWED_MODES = new Set([
+  'universal',
+  'podcast',
+  'reaksi',
+  'film',
+  'gaming',
+  'affiliate',
+  'custom',
+]);
+
+export const ALLOWED_RATIOS = new Set(['9:16', '4:5', '1:1', '16:9']);
+
+export const ALLOWED_CATEGORIES = new Set([
+  'hook',
+  'reaksi',
+  'trailer',
+  'bloopers',
+  'bumper',
+  'other',
+]);
+
+export const ALLOWED_CUE_ROLES = new Set([
+  'hook',
+  'setup',
+  'reaction',
+  'climax',
+  'cta',
+  'bumper',
+]);
+
+export function readGeminiApiKey(): string | undefined {
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  const k = proc?.env?.GEMINI_API_KEY?.trim();
+  if (!k || k === 'MY_GEMINI_API_KEY') return undefined;
+  return k;
+}
+
+export function hasGeminiApiKey(): boolean {
+  return Boolean(readGeminiApiKey());
+}
+
+let cachedClient: GoogleGenAI | null = null;
+let cachedKey: string | undefined;
+
+export function getGeminiClient(): GoogleGenAI {
+  const apiKey = readGeminiApiKey();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY_MISSING');
+  }
+  if (!cachedClient || cachedKey !== apiKey) {
+    cachedKey = apiKey;
+    cachedClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedClient;
+}
+
+export function mapGeminiError(
+  err: unknown,
+  context = 'memproses permintaan AI'
+): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('GEMINI_API_KEY_MISSING')) {
+    return {
+      status: 503,
+      message:
+        'GEMINI_API_KEY belum tersedia di environment server ini. Pastikan sudah terpasang di Settings > Secrets atau Vercel Environment Variables.',
+    };
+  }
+  if (raw.includes('AI_TIMEOUT')) {
+    return {
+      status: 504,
+      message: `Waktu proses Gemini habis saat ${context}. Coba ulangi atau kurangi jumlah/durasi klip.`,
+    };
+  }
+  if (raw.includes('GROUNDING_EMPTY')) {
+    return {
+      status: 502,
+      message:
+        'Hasil pencarian tren live kosong untuk kata kunci ini. Coba tambahkan nama tokoh/film/topik yang lebih spesifik.',
+    };
+  }
+  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
+    return {
+      status: 403,
+      message:
+        'GEMINI_API_KEY tidak valid atau tidak memiliki izin. Periksa kembali kunci API Anda.',
+    };
+  }
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+    return {
+      status: 429,
+      message: 'Kuota Gemini API sedang penuh (rate limit). Tunggu beberapa detik lalu ulangi.',
+    };
+  }
+  if (raw.includes('PAYLOAD_TOO_LARGE') || raw.includes('413')) {
+    return {
+      status: 413,
+      message: 'Ukuran data audio/storyboard terlalu besar untuk server. Kurangi durasi atau jumlah klip.',
+    };
+  }
+  return {
+    status: 500,
+    message: `Gagal ${context}: ${raw.slice(0, 180)}`,
+  };
+}
+
+export function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+}
+
+export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label = 'AI_TIMEOUT'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+export function sanitizeJsonText(text: string): string {
+  const trimmed = text.trim();
+  const unfenced = trimmed.startsWith('```')
+    ? trimmed.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim()
+    : trimmed;
+  if (unfenced.startsWith('{') || unfenced.startsWith('[')) {
+    return unfenced;
+  }
+  const firstObj = unfenced.indexOf('{');
+  const lastObj = unfenced.lastIndexOf('}');
+  if (firstObj !== -1 && lastObj > firstObj) {
+    return unfenced.slice(firstObj, lastObj + 1);
+  }
+  return unfenced;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function scrubServerText(text: string, bannedWords: string[]): string {
+  let clean = text;
+  const sorted = Array.from(
+    new Set(bannedWords.map((w) => w.trim()).filter((w) => w.length >= 2))
+  ).sort((a, b) => b.length - a.length);
+  for (const term of sorted) {
+    const isPrefixed = term.startsWith('@') || term.startsWith('#');
+    const pat = isPrefixed
+      ? new RegExp(`${escapeRegExp(term)}(?=$|[\\s.,!?;:)"'])`, 'gi')
+      : new RegExp(`(?<=^|[\\s.,!?;:("'#@])${escapeRegExp(term)}(?=$|[\\s.,!?;:)"'])`, 'gi');
+    clean = clean.replace(pat, '');
+  }
+  return clean.replace(/[ \t]{2,}/g, ' ').replace(/\s+([.,!?;:])/g, '$1').trim();
+}
+
+export function normalizeHashtags(rawTags: unknown, bannedWords: string[] = [], limit = 8): string[] {
+  if (!Array.isArray(rawTags)) return [];
+  const bannedLower = bannedWords
+    .map((w) => w.trim().toLowerCase().replace(/^#/, ''))
+    .filter((w) => w.length >= 2);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawTags) {
+    const compacted = String(raw ?? '').trim().replace(/\s+/g, '');
+    if (compacted.length < 2) continue;
+    const tag = compacted.startsWith('#') ? compacted : `#${compacted}`;
+    const stripped = tag.slice(1).toLowerCase();
+    if (!stripped || seen.has(stripped)) continue;
+    if (bannedLower.some((b) => stripped.includes(b))) continue;
+    seen.add(stripped);
+    out.push(tag);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export function extractStringList(raw: unknown, limit = 20): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(raw.map((item) => String(item ?? '').trim()).filter(Boolean))
+  ).slice(0, limit);
+}
+
+export function formatCastList(raw: unknown, limit = 12): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((c) => {
+      if (typeof c === 'string') return c.trim();
+      if (c && typeof c === 'object') {
+        const obj = c as { name?: unknown; role?: unknown };
+        const n = String(obj.name ?? '').trim();
+        const r = String(obj.role ?? '').trim();
+        return n ? (r ? `${n} (${r})` : n) : '';
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .slice(0, limit);
+}
+
+export function normalizeBriefPayload(parsed: Record<string, unknown>): Record<string, unknown> {
+  const modeRaw = String(parsed.mode ?? 'universal');
+  const ratioRaw = String(parsed.aspectRatio ?? '9:16');
+  const minRaw = Math.round(Number(parsed.minDuration));
+  const maxRaw = Math.round(Number(parsed.maxDuration));
+  const minDuration = Number.isFinite(minRaw) ? Math.max(5, Math.min(180, minRaw)) : 15;
+  const maxDuration = Number.isFinite(maxRaw)
+    ? Math.max(minDuration, Math.min(300, maxRaw))
+    : Math.max(minDuration + 15, 60);
+  const hookPctRaw = Math.round(Number(parsed.maxHookPercent));
+  const maxHookPercent = Number.isFinite(hookPctRaw) ? Math.max(10, Math.min(100, hookPctRaw)) : 40;
+  const bannedWords = extractStringList(parsed.bannedWords, 30);
+  const requiredHashtags = normalizeHashtags(parsed.requiredHashtags, [], 15);
+  const recommendedHooks = extractStringList(parsed.recommendedHooks, 8).map((h) =>
+    scrubServerText(h, bannedWords)
+  );
+  const castList = Array.isArray(parsed.castList)
+    ? parsed.castList
+        .map((c) => {
+          if (typeof c === 'string') {
+            const name = c.trim();
+            return name ? { name, role: 'Tokoh' } : null;
+          }
+          if (c && typeof c === 'object') {
+            const obj = c as { name?: unknown; role?: unknown };
+            const name = String(obj.name ?? '').trim();
+            if (!name) return null;
+            return { name, role: String(obj.role ?? 'Tokoh').trim() || 'Tokoh' };
+          }
+          return null;
+        })
+        .filter((x): x is { name: string; role: string } => Boolean(x))
+        .slice(0, 15)
+    : [];
+
+  return {
+    ...parsed,
+    title: String(parsed.title ?? '').trim() || 'Campaign Baru',
+    mode: ALLOWED_MODES.has(modeRaw) ? modeRaw : 'universal',
+    aspectRatio: ALLOWED_RATIOS.has(ratioRaw) ? ratioRaw : '9:16',
+    minDuration,
+    maxDuration,
+    maxHookPercent,
+    allowedPlatforms: extractStringList(parsed.allowedPlatforms, 6),
+    requiredHashtags,
+    bannedWords,
+    recommendedHooks: recommendedHooks.filter(Boolean),
+    castList,
+  };
+}
+
+export function normalizeSubtitleRows(
+  rawSubs: unknown,
+  maxDuration: number,
+  bannedWords: string[] = []
+): Array<{ start: number; end: number; text: string; highlightWord?: string }> {
+  if (!Array.isArray(rawSubs)) return [];
+  const cap = Number.isFinite(maxDuration) && maxDuration > 0 ? maxDuration : 120;
+  const rows: Array<{ start: number; end: number; text: string; highlightWord?: string }> = [];
+
+  for (const item of rawSubs) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as { start?: unknown; end?: unknown; text?: unknown; highlightWord?: unknown };
+    const cleanText = scrubServerText(String(obj.text ?? '').trim(), bannedWords);
+    if (!cleanText) continue;
+
+    const rawStart = Number(obj.start);
+    const rawEnd = Number(obj.end);
+    if (!Number.isFinite(rawStart) || rawStart >= cap - 0.15) continue;
+    const start = Math.max(0, rawStart);
+    if (Number.isFinite(rawEnd) && rawEnd - start <= 0.12) continue;
+    const fallbackEnd = Math.min(cap, start + 1.4);
+    const end = Number.isFinite(rawEnd) ? Math.min(cap, rawEnd) : fallbackEnd;
+    if (end <= start + 0.12) continue;
+
+    const highlightRaw = obj.highlightWord ? scrubServerText(String(obj.highlightWord).trim(), bannedWords) : '';
+    rows.push({
+      start: Number(start.toFixed(2)),
+      end: Number(end.toFixed(2)),
+      text: cleanText,
+      ...(highlightRaw ? { highlightWord: highlightRaw } : {}),
+    });
+  }
+
+  return rows.sort((a, b) => a.start - b.start).slice(0, 120);
+}
+
+export function sanitizeScanResponse(
+  parsed: Record<string, unknown>,
+  inputAssets: Array<{ id: string; duration: number }>,
+  bannedWords: string[]
+): Record<string, unknown> {
+  const assetDurMap = new Map(
+    inputAssets.map((a) => [a.id, Math.max(0.5, Number(a.duration) || 10)])
+  );
+
+  const rawHookOptions = Array.isArray(parsed.hookOptions)
+    ? parsed.hookOptions
+        .map((h) => scrubServerText(String(h ?? ''), bannedWords))
+        .filter((h) => h.length >= 4)
+        .slice(0, 4)
+    : [];
+  const suggestedHook = scrubServerText(
+    String(parsed.suggestedHook ?? rawHookOptions[0] ?? ''),
+    bannedWords
+  );
+  const suggestedCaption = scrubServerText(String(parsed.suggestedCaption ?? ''), bannedWords);
+  const overallSummary = scrubServerText(String(parsed.overallSummary ?? ''), bannedWords);
+
+  const rawCue = Array.isArray(parsed.cueSheet) ? parsed.cueSheet : [];
+  const cueSheet = rawCue
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const assetId = String(obj.assetId ?? '');
+      const dur = assetDurMap.get(assetId);
+      if (!dur) return null;
+      const startTime = Math.max(0, Math.min(dur - 0.3, Number(obj.startTime) || 0));
+      const rawEnd = Number(obj.endTime);
+      const endTime = Number.isFinite(rawEnd)
+        ? Math.max(startTime + 0.3, Math.min(dur, rawEnd))
+        : dur;
+      const roleRaw = String(obj.role ?? 'setup');
+      const role = ALLOWED_CUE_ROLES.has(roleRaw) ? roleRaw : 'setup';
+      const zoomRaw = Number(obj.zoom);
+      const zoom = role === 'bumper' ? 1 : Number.isFinite(zoomRaw) ? Math.max(1, Math.min(1.22, zoomRaw)) : 1.04;
+      return {
+        assetId,
+        startTime: Number(startTime.toFixed(2)),
+        endTime: Number(endTime.toFixed(2)),
+        role,
+        label: scrubServerText(String(obj.label ?? role), bannedWords).slice(0, 60),
+        reason: scrubServerText(String(obj.reason ?? ''), bannedWords).slice(0, 200),
+        energy: Math.max(1, Math.min(5, Math.round(Number(obj.energy) || 3))),
+        zoom: Number(zoom.toFixed(2)),
+      };
+    })
+    .filter(Boolean)
+    .slice(0, 12);
+
+  const rawAssets = Array.isArray(parsed.assets) ? parsed.assets : [];
+  const assets = rawAssets
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const id = String(obj.id ?? '');
+      if (!assetDurMap.has(id)) return null;
+      const catRaw = String(obj.category ?? 'other');
+      return {
+        id,
+        category: ALLOWED_CATEGORIES.has(catRaw) ? catRaw : 'other',
+        hasBakedSubtitles: Boolean(obj.hasBakedSubtitles),
+        visualSummary: scrubServerText(String(obj.visualSummary ?? ''), bannedWords),
+        orderRank: Number.isFinite(Number(obj.orderRank)) ? Math.round(Number(obj.orderRank)) : 50,
+        matchesBrief: obj.matchesBrief !== false,
+        briefNote: obj.briefNote ? scrubServerText(String(obj.briefNote), bannedWords) : undefined,
+      };
+    })
+    .filter(Boolean);
+
+  const editDirection =
+    parsed.editDirection && typeof parsed.editDirection === 'object'
+      ? {
+          ...(parsed.editDirection as Record<string, unknown>),
+          directorNote: scrubServerText(
+            String((parsed.editDirection as Record<string, unknown>).directorNote ?? ''),
+            bannedWords
+          ),
+        }
+      : parsed.editDirection;
+
+  return {
+    ...parsed,
+    overallSummary,
+    suggestedHook,
+    hookOptions: rawHookOptions,
+    suggestedCaption,
+    cueSheet,
+    assets,
+    editDirection,
+  };
+}
+
+export function extractCitationSources(interaction: {
+  steps?: Array<{
+    type?: string;
+    content?: Array<{
+      type?: string;
+      annotations?: Array<{ type?: string; url?: string; title?: string }>;
+    }>;
+  }>;
+}): Array<{ url: string; title: string }> {
+  const byUrl = new Map<string, string>();
+  for (const step of interaction.steps ?? []) {
+    if (step.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block.type === 'text') {
+          for (const ann of block.annotations ?? []) {
+            if (ann.type === 'url_citation' && ann.url && !byUrl.has(ann.url)) {
+              try {
+                const u = new URL(ann.url);
+                if (u.protocol === 'https:' || u.protocol === 'http:') {
+                  byUrl.set(ann.url, ann.title?.trim() || u.hostname);
+                }
+              } catch {
+                // Skip invalid URL
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return Array.from(byUrl.entries())
+    .slice(0, 8)
+    .map(([url, title]) => ({ url, title }));
+}

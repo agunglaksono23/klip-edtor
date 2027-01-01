@@ -1175,3 +1175,30 @@ export function formatCurrencyIdr(amount: number): string {
 export function formatCurrencyUsd(amount: number): string {
   return `$${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
+
+/**
+ * Interpolates a clip's focusX, focusY, and zoom smoothly across [0..1] progress
+ * inside the clip using smoothstep easing (1:1 shared by PreviewStage & VideoExporter).
+ */
+export function resolveClipFocusAndZoomAtProgress(
+  clip: TimelineClip,
+  progress: number
+): { focusX: number; focusY: number; zoom: number } {
+  const t = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  const eased = t * t * (3 - 2 * t);
+  const startX = Math.max(0, Math.min(1, clip.focusX));
+  const startY = Math.max(0, Math.min(1, clip.focusY));
+  const endX =
+    typeof clip.focusEndX === 'number' ? Math.max(0, Math.min(1, clip.focusEndX)) : startX;
+  const endY =
+    typeof clip.focusEndY === 'number' ? Math.max(0, Math.min(1, clip.focusEndY)) : startY;
+  const deltaZoom =
+    typeof clip.kenBurnsZoom === 'number' ? Math.max(-0.15, Math.min(0.4, clip.kenBurnsZoom)) : 0;
+
+  return {
+    focusX: startX + (endX - startX) * eased,
+    focusY: startY + (endY - startY) * eased,
+    zoom: Math.max(1, clip.zoom + deltaZoom * eased),
+  };
+}
+

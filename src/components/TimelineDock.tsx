@@ -49,10 +49,13 @@ interface TimelineDockProps {
   onRemoveClip: (clipId: string) => void;
   onUpdateProject: (patch: Partial<SequenceProject>) => void;
   bgmPeaks?: number[];
+  bgmBeats?: number[];
+  bgmBpm?: number;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
   onRedo?: () => void;
+  onCommitHistory?: () => void;
 }
 
 const CLIP_ACCENTS: Record<string, { bar: string; bg: string; label: string }> = {
@@ -88,10 +91,13 @@ export const TimelineDock = memo(function TimelineDock({
   onRemoveClip,
   onUpdateProject,
   bgmPeaks,
+  bgmBeats,
+  bgmBpm,
   canUndo,
   canRedo,
   onUndo,
   onRedo,
+  onCommitHistory,
 }: TimelineDockProps) {
   const lanesRef = useRef<HTMLDivElement | null>(null);
   const scrubbingRef = useRef(false);
@@ -103,6 +109,14 @@ export const TimelineDock = memo(function TimelineDock({
     origEnd: number;
     maxDur: number;
     speed: number;
+    pxPerSec: number;
+  } | null>(null);
+  const subDragRef = useRef<{
+    subId: string;
+    mode: 'move' | 'left' | 'right';
+    startX: number;
+    origStart: number;
+    origEnd: number;
     pxPerSec: number;
   } | null>(null);
   const [, setIsScrubbing] = useState(false);
@@ -191,6 +205,7 @@ export const TimelineDock = memo(function TimelineDock({
     const asset = assetMap.get(clip.assetId);
     if (!asset || !lanesRef.current || totalDuration <= 0) return;
     onSelectClip(clip.id);
+    onCommitHistory?.();
     const rect = lanesRef.current.getBoundingClientRect();
     e.currentTarget.setPointerCapture(e.pointerId);
     trimDragRef.current = {
@@ -227,6 +242,67 @@ export const TimelineDock = memo(function TimelineDock({
     if (!trimDragRef.current) return;
     e.stopPropagation();
     trimDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleSubPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    subId: string,
+    origStart: number,
+    origEnd: number,
+    mode: 'move' | 'left' | 'right'
+  ) => {
+    e.stopPropagation();
+    if (!lanesRef.current || totalDuration <= 0) return;
+    onCommitHistory?.();
+    const rect = lanesRef.current.getBoundingClientRect();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    subDragRef.current = {
+      subId,
+      mode,
+      startX: e.clientX,
+      origStart,
+      origEnd,
+      pxPerSec: Math.max(1, rect.width / totalDuration),
+    };
+  };
+
+  const handleSubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = subDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+    const deltaSec = (e.clientX - drag.startX) / drag.pxPerSec;
+    const minLen = 0.4;
+    let nextStart = drag.origStart;
+    let nextEnd = drag.origEnd;
+
+    if (drag.mode === 'move') {
+      const len = Math.max(minLen, drag.origEnd - drag.origStart);
+      nextStart = Math.max(0, Math.min(Math.max(0, totalDuration - len), drag.origStart + deltaSec));
+      nextEnd = nextStart + len;
+    } else if (drag.mode === 'left') {
+      nextStart = Math.max(0, Math.min(drag.origEnd - minLen, drag.origStart + deltaSec));
+    } else {
+      nextEnd = Math.max(drag.origStart + minLen, Math.min(totalDuration, drag.origEnd + deltaSec));
+    }
+
+    const rStart = Number(nextStart.toFixed(2));
+    const rEnd = Number(nextEnd.toFixed(2));
+    onUpdateProject({
+      subtitles: project.subtitles.map((s) =>
+        s.id === drag.subId ? { ...s, start: rStart, end: rEnd } : s
+      ),
+    });
+  };
+
+  const handleSubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!subDragRef.current) return;
+    e.stopPropagation();
+    subDragRef.current = null;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -532,14 +608,33 @@ export const TimelineDock = memo(function TimelineDock({
             {totalDuration > 0 &&
               project.subtitles.map((seg) => {
                 const l = (seg.start / totalDuration) * 100;
-                const w = Math.max(2, ((seg.end - seg.start) / totalDuration) * 100);
+                const w = Math.max(2.4, ((seg.end - seg.start) / totalDuration) * 100);
                 return (
                   <div
                     key={seg.id}
+                    title={`${seg.text} (${seg.start.toFixed(1)}s–${seg.end.toFixed(1)}s) · Geser untuk sinkron`}
                     style={{ left: `${l}%`, width: `${Math.min(100 - l, w)}%` }}
-                    className="pointer-events-none absolute inset-y-0.5 flex items-center overflow-hidden rounded-sm bg-[#2A2F3A] px-1 text-[9px] text-[#E2E8F0]"
+                    onPointerDown={(e) => handleSubPointerDown(e, seg.id, seg.start, seg.end, 'move')}
+                    onPointerMove={handleSubPointerMove}
+                    onPointerUp={handleSubPointerUp}
+                    onPointerCancel={handleSubPointerUp}
+                    className="group absolute inset-y-0.5 z-10 flex cursor-grab items-center overflow-hidden rounded-sm border border-transparent bg-[#2A2F3A] px-1.5 text-[9px] text-[#E2E8F0] hover:border-[#FF5A1F]/70 hover:bg-[#323947] active:cursor-grabbing"
                   >
-                    <span className="truncate">{seg.text}</span>
+                    <div
+                      onPointerDown={(e) => handleSubPointerDown(e, seg.id, seg.start, seg.end, 'left')}
+                      onPointerMove={handleSubPointerMove}
+                      onPointerUp={handleSubPointerUp}
+                      onPointerCancel={handleSubPointerUp}
+                      className="absolute inset-y-0 left-0 w-1.5 cursor-col-resize opacity-0 hover:bg-[#FF5A1F] group-hover:opacity-90"
+                    />
+                    <span className="truncate select-none">{seg.text}</span>
+                    <div
+                      onPointerDown={(e) => handleSubPointerDown(e, seg.id, seg.start, seg.end, 'right')}
+                      onPointerMove={handleSubPointerMove}
+                      onPointerUp={handleSubPointerUp}
+                      onPointerCancel={handleSubPointerUp}
+                      className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize opacity-0 hover:bg-[#FF5A1F] group-hover:opacity-90"
+                    />
                   </div>
                 );
               })}
@@ -692,8 +787,24 @@ export const TimelineDock = memo(function TimelineDock({
                     className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-[#FF5A1F]/35"
                   />
                 )}
+                {totalDuration > 0 && Array.isArray(bgmBeats) && bgmBeats.length > 0 && (
+                  <div aria-hidden="true" className="pointer-events-none absolute inset-0">
+                    {bgmBeats
+                      .map((b) => b - (project.bgmStartOffset || 0))
+                      .filter((t) => t > 0 && t < totalDuration)
+                      .slice(0, 120)
+                      .map((t, idx) => (
+                        <span
+                          key={idx}
+                          style={{ left: `${(t / totalDuration) * 100}%` }}
+                          className="absolute inset-y-0 w-px bg-[#FFD93D]/45"
+                        />
+                      ))}
+                  </div>
+                )}
                 <span className="relative z-10 truncate rounded bg-[#1A1310]/70 px-1.5 text-[9.5px] font-medium text-[#FFB094]">
                   BGM: {bgmAsset.name} ({Math.round(project.bgmVolume * 100)}%)
+                  {bgmBpm && bgmBpm > 0 ? ` · ${bgmBpm} BPM` : ''}
                 </span>
               </div>
             ) : (

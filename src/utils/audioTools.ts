@@ -223,11 +223,14 @@ export async function extractAudioWav16kBase64(
       : rawDur;
   const durationSec = Math.min(maxSeconds, Math.max(0.5, end - start));
 
-  // Express server supports 16 MB JSON; keep WAV <= 3.0 MB (~4.0 MB base64) so it works on both Express and Vercel!
-  const MAX_RAW_BYTES = 3_000_000;
+  // Keep WAV <= 2.4 MB (~3.2 MB base64) to stay safely under Vercel's 4.5 MB serverless limit
+  const MAX_RAW_BYTES = 2_400_000;
   let targetRate = 16000;
   if (durationSec * 16000 * 2 > MAX_RAW_BYTES) {
     targetRate = 12000;
+  }
+  if (durationSec * targetRate * 2 > MAX_RAW_BYTES) {
+    targetRate = 8000;
   }
   const safeDuration = Math.min(
     durationSec,
@@ -287,11 +290,14 @@ export async function extractClipSequenceAudioWavBase64(
   );
   const durationSec = Math.min(maxTotalSeconds, Math.max(0.5, totalTimelineSec));
 
-  // Prefer crisp 16 kHz mono WAV; drop to 12 kHz only if > 90s to stay safely under 4 MB base64
-  const MAX_RAW_BYTES = 3_000_000;
+  // Keep WAV <= 2.4 MB (~3.2 MB base64) with 16k/12k/8k step-down for Vercel 4.5 MB safety
+  const MAX_RAW_BYTES = 2_400_000;
   let targetRate = 16000;
   if (durationSec * 16000 * 2 > MAX_RAW_BYTES) {
     targetRate = 12000;
+  }
+  if (durationSec * targetRate * 2 > MAX_RAW_BYTES) {
+    targetRate = 8000;
   }
   const safeDuration = Math.min(
     durationSec,
@@ -411,3 +417,67 @@ export async function detectClipSilenceIntervals(
 
   return { intervals, savedSec, totalSec };
 }
+
+/**
+ * Pure loudness normalization helper (approximating TikTok/Reels -14 LUFS target).
+ * Given RMS samples of speech/content, returns a safe makeup gain multiplier [0.4..2.4].
+ */
+export function computeLoudnessMakeupGain(
+  rmsValues: number[],
+  targetDbfs = -14,
+  maxBoostGain = 2.4,
+  minGain = 0.45
+): number {
+  const active = rmsValues.filter((v) => v > 0.008);
+  if (active.length === 0) return 1;
+  const meanSq = active.reduce((acc, v) => acc + v * v, 0) / active.length;
+  const rms = Math.sqrt(meanSq);
+  if (rms <= 0.001) return 1;
+  const currentDbfs = 20 * Math.log10(rms);
+  const diffDb = targetDbfs - currentDbfs;
+  const rawGain = Math.pow(10, diffDb / 20);
+  return Number(Math.max(minGain, Math.min(maxBoostGain, rawGain)).toFixed(3));
+}
+
+/**
+ * Measures a local audio/video clip slice and computes its recommended makeup gain
+ * to align loudness near -14 dBFS without clipping (paired with DynamicsCompressorNode).
+ */
+export async function measureClipLoudnessGain(
+  file: File,
+  clipStart: number,
+  clipEnd: number,
+  targetDbfs = -14
+): Promise<number> {
+  try {
+    const decoded = await decodeFileAudioBuffer(file);
+    const sr = decoded.sampleRate;
+    const s = Math.max(0, Math.min(decoded.duration, clipStart));
+    const e = Math.max(s, Math.min(decoded.duration, clipEnd));
+    if (e - s < 0.25) return 1;
+    const startIdx = Math.floor(s * sr);
+    const endIdx = Math.floor(e * sr);
+    const win = Math.max(1, Math.floor(sr * 0.1));
+    const chCount = decoded.numberOfChannels;
+    const channels: Float32Array[] = [];
+    for (let c = 0; c < chCount; c++) channels.push(decoded.getChannelData(c));
+    const rmsList: number[] = [];
+    for (let pos = startIdx; pos < endIdx; pos += win) {
+      const lim = Math.min(endIdx, pos + win);
+      let sum = 0;
+      let n = 0;
+      for (let i = pos; i < lim; i += 4) {
+        let smp = 0;
+        for (let c = 0; c < chCount; c++) smp += channels[c][i];
+        smp /= chCount;
+        sum += smp * smp;
+        n++;
+      }
+      if (n > 0) rmsList.push(Math.sqrt(sum / n));
+    }
+    return computeLoudnessMakeupGain(rmsList, targetDbfs);
+  } catch {
+    return 1;
+  }
+}
+
