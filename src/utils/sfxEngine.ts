@@ -35,12 +35,17 @@ function createNoiseBuffer(ctx: BaseAudioContext, durationSec: number): AudioBuf
   const len = Math.max(1, Math.floor(ctx.sampleRate * durationSec));
   const buf = ctx.createBuffer(1, len, ctx.sampleRate);
   const data = buf.getChannelData(0);
-  // Warm pink-ish noise with deterministic subtle texture
+  // Warm pink-ish noise with deterministic texture so preview and export match consistently
+  let seed = 0x51a7f3 + Math.round(durationSec * 997);
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed / 4294967296) * 2 - 1;
+  };
   let b0 = 0;
   let b1 = 0;
   let b2 = 0;
   for (let i = 0; i < len; i++) {
-    const white = Math.random() * 2 - 1;
+    const white = nextRand();
     b0 = 0.997 * b0 + white * 0.029;
     b1 = 0.985 * b1 + white * 0.032;
     b2 = 0.950 * b2 + white * 0.048;
@@ -78,8 +83,12 @@ function createWarmBus(ctx: BaseAudioContext, destination: AudioNode, drive = 1.
   return shaper;
 }
 
+let pitchCursor = 0;
+const PITCH_SEQUENCE = [0.25, -0.42, 0.68, -0.18, 0.52, -0.65, 0.12, -0.31];
 function pitchFactor(jitterAmount = 0.05): number {
-  return 1 + (Math.random() * 2 - 1) * jitterAmount;
+  const step = PITCH_SEQUENCE[pitchCursor % PITCH_SEQUENCE.length];
+  pitchCursor = (pitchCursor + 1) % 1024;
+  return 1 + step * jitterAmount;
 }
 
 /**

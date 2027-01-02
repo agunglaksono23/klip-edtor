@@ -611,6 +611,14 @@ export async function runAutonomousProduction(
       );
       throwIfAborted(input.signal, 'understanding_scenes');
 
+      for (const an of analysisMap.values()) {
+        if (an.warnings && an.warnings.length > 0) {
+          for (const w of an.warnings) {
+            emit('analyzing_assets', w, { warning: w, provenance: an.provenance });
+          }
+        }
+      }
+
       updatedAssets = input.assets.map((asset) => {
         const an = analysisMap.get(asset.id);
         if (!an) return asset;
@@ -712,17 +720,26 @@ export async function runAutonomousProduction(
             if (Array.isArray(scanRes.hookOptions)) {
               scanHookOptions.push(...scanRes.hookOptions.filter((h) => typeof h === 'string' && h.trim()));
             }
-            if (!scanPreferredHook && scanRes.suggestedHook?.trim()) {
-              scanPreferredHook = scanRes.suggestedHook.trim();
+            const nextHook = scanRes.suggestedHook?.trim() || '';
+            if (nextHook && (!scanPreferredHook || nextHook.length > scanPreferredHook.length + 4)) {
+              scanPreferredHook = nextHook;
             }
-            if (!scanStoryArc && scanRes.storyArc?.trim()) {
-              scanStoryArc = scanRes.storyArc.trim();
+            const nextArc = scanRes.storyArc?.trim() || '';
+            if (nextArc && (!scanStoryArc || nextArc.length > scanStoryArc.length)) {
+              scanStoryArc = nextArc;
             }
-            if (!scanCaption && scanRes.suggestedCaption?.trim()) {
-              scanCaption = scanRes.suggestedCaption.trim();
+            const nextCaption = scanRes.suggestedCaption?.trim() || '';
+            if (nextCaption && (!scanCaption || nextCaption.length > scanCaption.length)) {
+              scanCaption = nextCaption;
             }
-            if (!scanDirectionRaw && scanRes.editDirection) {
-              scanDirectionRaw = scanRes.editDirection;
+            if (scanRes.editDirection) {
+              const incomingNoteLen = String((scanRes.editDirection as Record<string, unknown>).directorNote ?? '').length;
+              const currentNoteLen = scanDirectionRaw
+                ? String((scanDirectionRaw as Record<string, unknown>).directorNote ?? '').length
+                : -1;
+              if (!scanDirectionRaw || incomingNoteLen > currentNoteLen) {
+                scanDirectionRaw = scanRes.editDirection;
+              }
             }
           } catch (err) {
             if (err instanceof Error && err.name === 'AbortError') throw err;
@@ -893,12 +910,12 @@ export async function runAutonomousProduction(
       for (let i = 0; i < updatedClips.length; i++) {
         throwIfAborted(input.signal, 'editing');
         const clip = updatedClips[i];
-        if (clip.category === 'bumper') continue;
+        if (clip.category === 'bumper' || clip.fitMode === 'fit-blur') continue;
         const asset = updatedAssets.find((a) => a.id === clip.assetId);
         if (!asset || asset.kind !== 'video') continue;
         try {
           const tracked = await trackSubjectKeyframesInClip(asset.objectUrl, clip.startTime, clip.endTime);
-          if (tracked && tracked.confidence >= 0.45) {
+          if (tracked && tracked.confidence >= 0.52) {
             updatedClips[i] = {
               ...clip,
               focusX: tracked.focusX,
@@ -951,18 +968,31 @@ export async function runAutonomousProduction(
             );
             const durAfter = buildSequenceSlots(snapped.clips).reduce((m, s) => Math.max(m, s.seqEnd), 0);
             if (durAfter <= briefSpec.constraints.maxDurationSec + 0.3) {
-              workingProject = { ...workingProject, clips: snapped.clips };
               const nextItems = recalcEDLSequenceTimes(
                 masterEDL.items.map((it) => {
                   const sc = snapped.clips.find((c) => c.id === it.edlItemId);
                   return sc ? { ...it, sourceStart: sc.startTime, sourceEnd: sc.endTime } : it;
                 })
               );
-              masterEDL = {
+              const snappedEDL = {
                 ...masterEDL,
                 items: nextItems.items,
                 totalDurationSec: nextItems.totalDurationSec,
                 bodyDurationSec: nextItems.bodyDurationSec,
+              };
+              const resyncedSubs = mergeSubtitleRowsForEDL(
+                snappedEDL,
+                analysisMap,
+                briefSpec.constraints.bannedWords
+              );
+              masterEDL = {
+                ...snappedEDL,
+                subtitles: resyncedSubs.length > 0 ? resyncedSubs : snappedEDL.subtitles,
+              };
+              workingProject = {
+                ...workingProject,
+                clips: snapped.clips,
+                subtitles: masterEDL.subtitles,
               };
             }
           }

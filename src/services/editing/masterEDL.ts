@@ -181,11 +181,24 @@ export function buildMasterEDL(input: {
   const assetMap = new Map(assets.map((a) => [a.id, a]));
   const rawItems: EDLItem[] = [];
 
+  const targetRatio =
+    spec.constraints.aspectRatio === '9:16'
+      ? 9 / 16
+      : spec.constraints.aspectRatio === '4:5'
+        ? 4 / 5
+        : spec.constraints.aspectRatio === '1:1'
+          ? 1
+          : 16 / 9;
+  const allowKenBurns =
+    spec.detectedGenre !== 'webinar' &&
+    spec.detectedGenre !== 'education' &&
+    spec.detectedGenre !== 'gaming';
+
   storyPlan.selected.moments.forEach((moment, idx) => {
     const asset = assetMap.get(moment.assetId);
     if (!asset) return;
     const isBumper = moment.narrativeRole === 'bumper' || asset.category === 'bumper';
-    const fitMode = resolveSafeFitMode(asset, isBumper);
+    const fitMode = resolveSafeFitMode(asset, isBumper, targetRatio);
     const baseZoom =
       isBumper
         ? 1
@@ -216,7 +229,13 @@ export function buildMasterEDL(input: {
       fitMode,
       focusStart: { x: 0.5, y: 0.35 },
       zoom: Number(baseZoom.toFixed(2)),
-      kenBurnsZoom: !isBumper && (moment.narrativeRole === 'setup' || moment.narrativeRole === 'climax') ? 0.04 : 0,
+      kenBurnsZoom:
+        !isBumper &&
+        allowKenBurns &&
+        fitMode === 'fill' &&
+        (moment.narrativeRole === 'setup' || moment.narrativeRole === 'climax')
+          ? 0.04
+          : 0,
       transitionIn: isBumper ? 'none' : direction.transitionStrategy,
       colorGrade: isBumper ? 'none' : direction.colorTreatment.grade,
       subtitleIds: [],
@@ -592,7 +611,12 @@ export function generateTimelineProject(
     subtitleFont: edl.direction.subtitleTreatment.font,
     subtitleUppercase: edl.direction.subtitleTreatment.uppercase,
     subtitleAutoEmoji: edl.direction.subtitleTreatment.autoEmoji,
-    subtitlePositionY: edl.direction.subtitleTreatment.positionY,
+    subtitlePositionY:
+      typeof baseProject.subtitlePositionY === 'number' &&
+      baseProject.subtitlePositionY >= 0.15 &&
+      baseProject.subtitlePositionY <= 0.9
+        ? baseProject.subtitlePositionY
+        : edl.direction.subtitleTreatment.positionY,
     hookText: edl.hookText,
     hookStyle: edl.direction.hookTreatment.style,
     hookFont: edl.direction.hookTreatment.font,

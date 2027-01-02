@@ -66,9 +66,10 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
   brief_parsing: {
     task: 'brief_parsing',
     primaryModel: FAST_MODEL,
-    fallbackModel: undefined,
+    fallbackModel: PRO_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 24_000,
+    timeoutMs: 18_000,
+    fallbackTimeoutMs: 18_000,
     thinkingLevel: 'low',
     description: 'Ekstraksi aturan, larangan, konsep, dan batasan dari brief pengguna.',
   },
@@ -77,8 +78,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: TRANSCRIBE_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'audio_transcript',
-    timeoutMs: 32_000,
-    fallbackTimeoutMs: 22_000,
+    timeoutMs: 10_000,
+    fallbackTimeoutMs: 14_000,
     thinkingLevel: 'low',
     description: 'Transkripsi audio ucapan asli dengan timestamp per frasa.',
   },
@@ -87,8 +88,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'storyboard_vision',
-    timeoutMs: 65_000,
-    fallbackTimeoutMs: 30_000,
+    timeoutMs: 32_000,
+    fallbackTimeoutMs: 14_000,
     thinkingLevel: 'low',
     description: 'Analisa storyboard contact sheet ber-timestamp dan konteks dialog untuk memilih momen.',
   },
@@ -97,8 +98,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 30_000,
-    fallbackTimeoutMs: 18_000,
+    timeoutMs: 26_000,
+    fallbackTimeoutMs: 14_000,
     thinkingLevel: 'low',
     description: 'Penyusunan alur cerita dan urutan adegan sesuai karakter materi.',
   },
@@ -107,18 +108,19 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 24_000,
-    fallbackTimeoutMs: 15_000,
+    timeoutMs: 22_000,
+    fallbackTimeoutMs: 12_000,
     thinkingLevel: 'low',
     description: 'Penentuan pacing, transisi, warna, subtitle, dan audio berdasarkan konteks konten.',
   },
   copy_generation: {
     task: 'copy_generation',
-    primaryModel: FAST_MODEL,
-    fallbackModel: undefined,
+    primaryModel: PRO_MODEL,
+    fallbackModel: FAST_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 20_000,
-    thinkingLevel: 'minimal',
+    timeoutMs: 26_000,
+    fallbackTimeoutMs: 14_000,
+    thinkingLevel: 'low',
     description: 'Pembuatan hook pembuka, judul, caption, dan hashtag sesuai brief.',
   },
   trend_research: {
@@ -126,17 +128,18 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'web_grounded_search',
-    timeoutMs: 36_000,
-    fallbackTimeoutMs: 18_000,
+    timeoutMs: 28_000,
+    fallbackTimeoutMs: 14_000,
     thinkingLevel: 'minimal',
     description: 'Riset tren opsional berbasis pencarian web real-time (hanya saat diminta pengguna).',
   },
   render_critique: {
     task: 'render_critique',
     primaryModel: FAST_MODEL,
-    fallbackModel: undefined,
+    fallbackModel: PRO_MODEL,
     method: 'keyframe_vision',
-    timeoutMs: 25_000,
+    timeoutMs: 24_000,
+    fallbackTimeoutMs: 16_000,
     thinkingLevel: 'low',
     description: 'Inspeksi visual sampel keyframe hasil render akhir.',
   },
@@ -258,11 +261,17 @@ export function getPublicRoutingSnapshot(): {
 
 export function classifyAIError(err: unknown): NonNullable<AIUsageTelemetry['errorKind']> {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('AI_TIMEOUT') || raw.toLowerCase().includes('timeout')) return 'timeout';
-  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) return 'rate_limit';
-  if (raw.includes('API_KEY') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) return 'auth';
+  const statusObj = err as { status?: unknown; code?: unknown } | null;
+  const errStatus = Number(statusObj?.status ?? statusObj?.code);
+  if (raw.includes('AI_TIMEOUT') || raw.toLowerCase().includes('timeout') || raw.toLowerCase().includes('deadline exceeded') || errStatus === 504) {
+    return 'timeout';
+  }
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED') || errStatus === 429) return 'rate_limit';
+  if (raw.includes('API_KEY') || raw.includes('PERMISSION_DENIED') || raw.includes('403') || errStatus === 401 || errStatus === 403) {
+    return 'auth';
+  }
   if (raw.includes('EMPTY')) return 'empty';
-  if (raw.includes('JSON') || raw.includes('Unexpected token')) return 'invalid_json';
+  if (raw.includes('INVALID_JSON') || raw.includes('JSON') || raw.includes('Unexpected token')) return 'invalid_json';
   return 'provider_error';
 }
 
@@ -412,8 +421,8 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
   if (route.fallbackModel && route.fallbackModel !== route.primaryModel) {
     candidates.push({
       model: route.fallbackModel,
-      thinking: opts.fallbackThinkingLevel ?? 'medium',
-      timeout: opts.fallbackTimeoutMs ?? Math.round((opts.timeoutMs ?? route.timeoutMs) * 0.6),
+      thinking: opts.fallbackThinkingLevel ?? 'minimal',
+      timeout: opts.fallbackTimeoutMs ?? route.fallbackTimeoutMs ?? Math.round((opts.timeoutMs ?? route.timeoutMs) * 0.5),
       isFallback: true,
     });
   }

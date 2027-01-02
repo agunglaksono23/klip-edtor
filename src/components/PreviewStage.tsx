@@ -1405,7 +1405,7 @@ export function PreviewStage({
                       }
                     }}
                     className={`video-hw-layer absolute inset-0 h-full w-full ${
-                      deckClip?.fitMode === 'fit-blur' || deckIsBumper ? 'object-contain' : 'object-cover'
+                      deckClip?.fitMode === 'fit-blur' ? 'object-contain' : 'object-cover'
                     } ${isActive ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'}`}
                     style={{
                       objectPosition: deckClip
@@ -1719,7 +1719,7 @@ export function PreviewStage({
               <div
                 className="pointer-events-none absolute inset-x-3 z-20 flex -translate-y-1/2 justify-center text-center"
                 style={{
-                  top: `${Math.round(
+                  top: `${(
                     resolveSubtitleRenderY(project.subtitlePositionY, {
                       fitMode: activeClip?.fitMode,
                       isBumper: isBumperClip,
@@ -1728,7 +1728,7 @@ export function PreviewStage({
                       sourceWidth: activeAsset?.width,
                       sourceHeight: activeAsset?.height,
                     }) * 100
-                  )}%`,
+                  ).toFixed(2)}%`,
                 }}
               >
                 {project.captionStyle === 'box-highlight' ? (
@@ -1744,6 +1744,10 @@ export function PreviewStage({
                     }}
                   >
                     {activeSub.text}
+                    {project.subtitleAutoEmoji && (() => {
+                      const emoji = pickViralEmojiForText(activeSub.text);
+                      return emoji ? ` ${emoji}` : '';
+                    })()}
                   </p>
                 ) : project.captionStyle === 'clean-editorial' ? (
                   <p
@@ -1761,6 +1765,10 @@ export function PreviewStage({
                     }}
                   >
                     {activeSub.text}
+                    {project.subtitleAutoEmoji && (() => {
+                      const emoji = pickViralEmojiForText(activeSub.text);
+                      return emoji ? ` ${emoji}` : '';
+                    })()}
                   </p>
                 ) : (
                   <p
@@ -1831,7 +1839,13 @@ export function PreviewStage({
             {showCtaNow && (
               <div
                 className={`pointer-events-none absolute inset-x-3 z-20 flex justify-center ${
-                  effectiveLetterbox ? 'bottom-[11%]' : 'bottom-[6%]'
+                  project.aspectRatio === '9:16'
+                    ? effectiveLetterbox
+                      ? 'bottom-[20%]'
+                      : 'bottom-[18%]'
+                    : effectiveLetterbox
+                      ? 'bottom-[11%]'
+                      : 'bottom-[7%]'
                 }`}
               >
                 <div className="max-w-[92%] rounded-xl border border-[#FF5A1F]/65 bg-[#0B0C0E]/88 px-3 py-2 text-center leading-snug">

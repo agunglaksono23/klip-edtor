@@ -158,6 +158,10 @@ export function buildCreativeDirection(
     rationale.push('Standar brief meminta tampilan bersih: transisi diubah ke crossfade lembut.');
   }
 
+  const noOverlayRequested = /tanpa\s*(?:teks|hook|banner|overlay)|no\s*(?:text|overlay|banner)/.test(standardsText);
+  const faceCentricGenre =
+    genre !== 'webinar' && genre !== 'education' && genre !== 'gaming' && genre !== 'event';
+
   const rhythm = resolveCuttingRhythm(mode, genre);
   return {
     styleId: safeAi?.viralStylePreset ?? basePreset.id,
@@ -167,15 +171,15 @@ export function buildCreativeDirection(
       style: safeAi?.hookStyle ?? basePreset.hookStyle,
       font: safeAi?.hookFont ?? basePreset.hookFont,
       durationSec: Math.min(4.5, Math.max(2.2, safeAi?.hookDurationSec ?? 3.5)),
-      enableBanner: true,
+      enableBanner: !noOverlayRequested,
     },
     cuttingRhythm: rhythm,
     transitionStrategy: transition,
     colorTreatment: {
       grade: safeAi?.colorGrade ?? basePreset.colorGrade,
       brightness: 1,
-      contrast: genre === 'film' || genre === 'storytelling' ? 1.04 : 1,
-      saturation: genre === 'podcast' || genre === 'webinar' || genre === 'news' ? 1 : 1.04,
+      contrast: 1,
+      saturation: 1,
       vignetteIntensity: safeAi?.vignetteIntensity ?? Math.min(0.24, basePreset.vignetteIntensity ?? 0.12),
       letterboxBars,
       filmGrain,
@@ -200,7 +204,7 @@ export function buildCreativeDirection(
     framingStrategy: {
       defaultPunchZoom: punchZoom,
       cutShake,
-      enableFaceTracking: true,
+      enableFaceTracking: faceCentricGenre,
       enableBeatSync: genre === 'gaming' || genre === 'event' || genre === 'film',
     },
     motionGraphics: {

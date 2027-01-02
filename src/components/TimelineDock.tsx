@@ -812,7 +812,9 @@ export const TimelineDock = memo(function TimelineDock({
             {totalDuration > 0 &&
               project.subtitles.map((seg) => {
                 const l = (seg.start / totalDuration) * 100;
-                const w = Math.max(2.4, ((seg.end - seg.start) / totalDuration) * 100);
+                const rawW = ((seg.end - seg.start) / totalDuration) * 100;
+                const w = Math.max(1.2, rawW);
+                const isNarrow = w < 4.5;
                 const isSubSelected = selectedSubtitleId === seg.id;
                 return (
                   <div
@@ -823,10 +825,14 @@ export const TimelineDock = memo(function TimelineDock({
                     onPointerMove={handleSubPointerMove}
                     onPointerUp={handleSubPointerUp}
                     onPointerCancel={handleSubPointerUp}
-                    className={`group absolute inset-y-0.5 z-10 flex cursor-pointer items-center overflow-hidden rounded-sm border px-1.5 text-[9px] active:cursor-grabbing ${
+                    className={`group absolute inset-y-0.5 z-10 flex cursor-pointer items-center overflow-hidden rounded-sm border text-[9px] active:cursor-grabbing ${
+                      isNarrow ? 'px-0.5' : 'px-1.5'
+                    } ${
                       isSubSelected
                         ? 'border-[#FF5A1F] bg-[#3A241A] text-[#FFD7C7] z-20'
-                        : 'border-transparent bg-[#2A2F3A] text-[#E2E8F0] hover:border-[#FF5A1F]/70 hover:bg-[#323947]'
+                        : isNarrow
+                          ? 'border-[#3A4150] bg-[#313847] text-[#E2E8F0] hover:border-[#FF5A1F]/80 hover:bg-[#3A4254]'
+                          : 'border-transparent bg-[#2A2F3A] text-[#E2E8F0] hover:border-[#FF5A1F]/70 hover:bg-[#323947]'
                     }`}
                   >
                     <div
@@ -836,7 +842,7 @@ export const TimelineDock = memo(function TimelineDock({
                       onPointerCancel={handleSubPointerUp}
                       className="absolute inset-y-0 left-0 w-1.5 cursor-col-resize opacity-0 hover:bg-[#FF5A1F] group-hover:opacity-90"
                     />
-                    <span className="truncate select-none">{seg.text}</span>
+                    {!isNarrow && <span className="truncate select-none">{seg.text}</span>}
                     <div
                       onPointerDown={(e) => handleSubPointerDown(e, seg.id, seg.start, seg.end, 'right')}
                       onPointerMove={handleSubPointerMove}

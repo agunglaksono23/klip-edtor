@@ -103,6 +103,13 @@ import { trackSubjectKeyframesInClip } from './utils/faceTracker';
 const STORAGE_BRIEFS_KEY = 'klipsiap_custom_briefs_v3';
 const STORAGE_QUEUE_KEY = 'klipsiap_sequence_queue_v3';
 
+function aspectRatioToNumber(ratio: string): number {
+  if (ratio === '16:9') return 16 / 9;
+  if (ratio === '4:5') return 4 / 5;
+  if (ratio === '1:1') return 1;
+  return 9 / 16;
+}
+
 function sanitizeAiSubtitleRows(raw: unknown): RawTimedSubtitle[] {
   if (!Array.isArray(raw)) return [];
   const rows: RawTimedSubtitle[] = [];
@@ -678,6 +685,7 @@ export default function App() {
       if (newVideos.length > 0) {
         setProject((prev) => {
           recordHistory(prev);
+          const targetRatio = aspectRatioToNumber(prev.aspectRatio);
           const addedClips: TimelineClip[] = newVideos.map((v) => ({
             id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             assetId: v.id,
@@ -685,7 +693,7 @@ export default function App() {
             category: v.category,
             startTime: 0,
             endTime: Number(v.duration.toFixed(1)),
-            fitMode: resolveSafeFitMode(v, v.category === 'bumper'),
+            fitMode: resolveSafeFitMode(v, v.category === 'bumper', targetRatio),
             focusX: 0.5,
             focusY: v.category === 'bumper' ? 0.5 : 0.4,
             zoom: 1,
@@ -739,22 +747,25 @@ export default function App() {
 
   const handleAddAssetToTimeline = useCallback(
     (asset: MediaAsset) => {
-      const clip: TimelineClip = {
-        id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        assetId: asset.id,
-        title: asset.name.replace(/\.[^/.]+$/, '').slice(0, 42),
-        category: asset.category,
-        startTime: 0,
-        endTime: Number(asset.duration.toFixed(1)),
-        fitMode: resolveSafeFitMode(asset, asset.category === 'bumper'),
-        focusX: 0.5,
-        focusY: asset.category === 'bumper' ? 0.5 : 0.4,
-        zoom: 1,
-        speed: 1,
-        volume: 1,
-      };
+      let createdId = '';
       setProject((prev) => {
         recordHistory(prev);
+        const targetRatio = aspectRatioToNumber(prev.aspectRatio);
+        const clip: TimelineClip = {
+          id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          assetId: asset.id,
+          title: asset.name.replace(/\.[^/.]+$/, '').slice(0, 42),
+          category: asset.category,
+          startTime: 0,
+          endTime: Number(asset.duration.toFixed(1)),
+          fitMode: resolveSafeFitMode(asset, asset.category === 'bumper', targetRatio),
+          focusX: 0.5,
+          focusY: asset.category === 'bumper' ? 0.5 : 0.4,
+          zoom: 1,
+          speed: 1,
+          volume: 1,
+        };
+        createdId = clip.id;
         const next = [...prev.clips, clip];
         if (clip.category !== 'bumper') {
           const lastIdx = next.findIndex((c) => c.category === 'bumper');
@@ -765,7 +776,7 @@ export default function App() {
         }
         return { ...prev, clips: next };
       });
-      setSelectedClipId(clip.id);
+      if (createdId) setSelectedClipId(createdId);
     },
     [recordHistory]
   );
@@ -856,22 +867,25 @@ export default function App() {
 
   const handleInsertAssetAt = useCallback(
     (asset: MediaAsset, insertIndex?: number) => {
-      const clip: TimelineClip = {
-        id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        assetId: asset.id,
-        title: asset.name.replace(/\.[^/.]+$/, '').slice(0, 42),
-        category: asset.category,
-        startTime: 0,
-        endTime: Number(asset.duration.toFixed(1)),
-        fitMode: resolveSafeFitMode(asset, asset.category === 'bumper'),
-        focusX: 0.5,
-        focusY: asset.category === 'bumper' ? 0.5 : 0.4,
-        zoom: 1,
-        speed: 1,
-        volume: 1,
-      };
+      let createdId = '';
       setProject((prev) => {
         recordHistory(prev);
+        const targetRatio = aspectRatioToNumber(prev.aspectRatio);
+        const clip: TimelineClip = {
+          id: `tclip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          assetId: asset.id,
+          title: asset.name.replace(/\.[^/.]+$/, '').slice(0, 42),
+          category: asset.category,
+          startTime: 0,
+          endTime: Number(asset.duration.toFixed(1)),
+          fitMode: resolveSafeFitMode(asset, asset.category === 'bumper', targetRatio),
+          focusX: 0.5,
+          focusY: asset.category === 'bumper' ? 0.5 : 0.4,
+          zoom: 1,
+          speed: 1,
+          volume: 1,
+        };
+        createdId = clip.id;
         const next = [...prev.clips];
         if (typeof insertIndex === 'number' && insertIndex >= 0 && insertIndex <= next.length) {
           next.splice(insertIndex, 0, clip);
@@ -887,7 +901,7 @@ export default function App() {
         }
         return { ...prev, clips: next };
       });
-      setSelectedClipId(clip.id);
+      if (createdId) setSelectedClipId(createdId);
     },
     [recordHistory]
   );
@@ -1053,121 +1067,131 @@ export default function App() {
       cueSheet: CueSheetItem[];
       latencyMs?: number;
     }> => {
-      const videos = targetAssets.filter((a) => a.kind === 'video').slice(0, 12);
-      if (videos.length === 0) {
+      const allVideos = targetAssets.filter((a) => a.kind === 'video');
+      if (allVideos.length === 0) {
         throw new Error('Upload minimal 1 video untuk dianalisa AI.');
       }
 
       setAiScanError(null);
-      const payloadAssets: Array<{
-        id: string;
-        name: string;
-        duration: number;
-        width?: number;
-        height?: number;
-        storyboard?: string;
-        frameTimestamps?: number[];
-        frames?: string[];
-        audioPeaks?: Array<{ start: number; end: number; score: number }>;
-      }> = [];
 
-      // Richer storyboard density + audio RMS peaks so Vision Director spots punchlines & key reactions
-      const videoCount = videos.length;
-      const adaptiveFrames = videoCount >= 6 ? 6 : videoCount >= 4 ? 9 : 12;
-      const adaptiveQuality = videoCount >= 6 ? 0.64 : videoCount >= 4 ? 0.72 : 0.78;
-      const MAX_STORYBOARD_BYTES = 3_600_000;
-      let totalB64Bytes = 0;
-
-      for (const v of videos) {
-        const audioPeaks =
-          v.category !== 'bumper' &&
-          !v.name.toLowerCase().includes('bumper') &&
-          v.sizeBytes <= 95 * 1024 * 1024 &&
-          v.duration >= 3
-            ? await findPeakMomentsInAsset(v.file, 0, v.duration, 4, 5).catch(() => [])
-            : [];
-        const remainingBudget = MAX_STORYBOARD_BYTES - totalB64Bytes;
-        if (remainingBudget < 90_000) {
-          payloadAssets.push({
-            id: v.id,
-            name: v.name,
-            duration: v.duration,
-            width: v.width,
-            height: v.height,
-            audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
-          });
-          continue;
-        }
-        const compactFallback = remainingBudget < 450_000;
-        const peakMidpoints = audioPeaks.map((p) => Number(((p.start + p.end) / 2).toFixed(1)));
-        const board = await captureTimestampedStoryboard(
-          v.objectUrl,
-          v.duration,
-          compactFallback ? 4 : adaptiveFrames,
-          compactFallback ? 0.5 : adaptiveQuality,
-          peakMidpoints
-        );
-        if (board && board.base64) {
-          totalB64Bytes += board.base64.length;
-          payloadAssets.push({
-            id: v.id,
-            name: v.name,
-            duration: v.duration,
-            width: v.width,
-            height: v.height,
-            storyboard: board.base64,
-            frameTimestamps: board.frameTimestamps,
-            audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
-          });
-        } else {
-          const frames = await captureSampleFramesForAi(v.objectUrl, v.duration, 3);
-          totalB64Bytes += frames.reduce((sum, f) => sum + f.length, 0);
-          payloadAssets.push({
-            id: v.id,
-            name: v.name,
-            duration: v.duration,
-            width: v.width,
-            height: v.height,
-            frames,
-            audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
-          });
-        }
+      // Keep each /api/scan-assets call well below Vercel's 4.5 MB body limit and 60s timeout.
+      // When >8 videos are uploaded, batch in chunks of 8 and merge results cleanly.
+      const MAX_STORYBOARD_BYTES = 2_800_000;
+      const BATCH_SIZE = 8;
+      const videoBatches: MediaAsset[][] = [];
+      for (let i = 0; i < allVideos.length; i += BATCH_SIZE) {
+        videoBatches.push(allVideos.slice(i, i + BATCH_SIZE));
       }
 
-      const response = await fetch('/api/scan-assets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          brief: {
-            title: targetBrief.title,
-            mode: targetBrief.mode,
-            objective: targetBrief.objective,
-            rawBrief: targetBrief.rawBrief,
-            minDuration: targetBrief.minDuration,
-            maxDuration: targetBrief.maxDuration,
-            maxHookPercent: targetBrief.maxHookPercent,
-            castList: targetBrief.castList.map((c) =>
-              c.role ? `${c.name} (${c.role})` : c.name
-            ),
-            requiredCta: targetBrief.requiredCta,
-            requiredPromoMessage: targetBrief.requiredPromoMessage,
-            requiredHookKeywords: targetBrief.requiredHookKeywords,
-            editorialConcepts: targetBrief.editorialConcepts,
-            prohibitedRules: targetBrief.prohibitedRules,
-            editingStandards: targetBrief.editingStandards,
-            endingOrder: targetBrief.endingOrder,
-            requiredHashtags: targetBrief.requiredHashtags,
-            bannedWords: targetBrief.bannedWords,
-          },
-          assets: payloadAssets,
-          transcriptHint: [extraTrendContext?.trim() || '', transcript.trim()]
-            .filter(Boolean)
-            .join('\n\n')
-            .slice(0, 4200) || undefined,
-        }),
-      });
+      const buildPayloadForBatch = async (videos: MediaAsset[]) => {
+        const payloadAssets: Array<{
+          id: string;
+          name: string;
+          duration: number;
+          width?: number;
+          height?: number;
+          storyboard?: string;
+          frameTimestamps?: number[];
+          frames?: string[];
+          audioPeaks?: Array<{ start: number; end: number; score: number }>;
+        }> = [];
 
-      const parsed = await readJsonSafe<{
+        const videoCount = videos.length;
+        const adaptiveFrames = videoCount >= 6 ? 6 : videoCount >= 4 ? 9 : 12;
+        const adaptiveQuality = videoCount >= 6 ? 0.58 : videoCount >= 4 ? 0.68 : 0.74;
+        let totalB64Bytes = 0;
+
+        for (const v of videos) {
+          const audioPeaks =
+            v.category !== 'bumper' &&
+            !v.name.toLowerCase().includes('bumper') &&
+            v.sizeBytes <= 95 * 1024 * 1024 &&
+            v.duration >= 3
+              ? await findPeakMomentsInAsset(v.file, 0, v.duration, 4, 5).catch(() => [])
+              : [];
+          const remainingBudget = MAX_STORYBOARD_BYTES - totalB64Bytes;
+          if (remainingBudget < 90_000) {
+            payloadAssets.push({
+              id: v.id,
+              name: v.name,
+              duration: v.duration,
+              width: v.width,
+              height: v.height,
+              audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
+            });
+            continue;
+          }
+          const compactFallback = remainingBudget < 450_000;
+          const peakMidpoints = audioPeaks.map((p) => Number(((p.start + p.end) / 2).toFixed(1)));
+          const isPortrait = (v.height ?? 0) > (v.width ?? 0);
+          const board = await captureTimestampedStoryboard(
+            v.objectUrl,
+            v.duration,
+            compactFallback ? 4 : adaptiveFrames,
+            compactFallback ? 0.48 : adaptiveQuality,
+            peakMidpoints,
+            isPortrait
+          );
+          if (board && board.base64) {
+            totalB64Bytes += board.base64.length;
+            payloadAssets.push({
+              id: v.id,
+              name: v.name,
+              duration: v.duration,
+              width: v.width,
+              height: v.height,
+              storyboard: board.base64,
+              frameTimestamps: board.frameTimestamps,
+              audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
+            });
+          } else {
+            const frames = await captureSampleFramesForAi(v.objectUrl, v.duration, 3);
+            totalB64Bytes += frames.reduce((sum, f) => sum + f.length, 0);
+            payloadAssets.push({
+              id: v.id,
+              name: v.name,
+              duration: v.duration,
+              width: v.width,
+              height: v.height,
+              frames,
+              audioPeaks: audioPeaks.length > 0 ? audioPeaks : undefined,
+            });
+          }
+        }
+        return payloadAssets;
+      };
+
+      const briefPayload = {
+        title: targetBrief.title,
+        mode: targetBrief.mode,
+        aspectRatio: targetBrief.aspectRatio,
+        objective: targetBrief.objective,
+        rawBrief: targetBrief.rawBrief,
+        minDuration: targetBrief.minDuration,
+        maxDuration: targetBrief.maxDuration,
+        maxHookPercent: targetBrief.maxHookPercent,
+        requireBumperEnding: Boolean(targetBrief.requireBumperEnding),
+        requireReactionFootage: Boolean(targetBrief.requireReactionFootage),
+        requireMixingAsset: Boolean(targetBrief.requireMixingAsset),
+        castList: targetBrief.castList.map((c) =>
+          c.role ? `${c.name} (${c.role})` : c.name
+        ),
+        requiredCta: targetBrief.requiredCta,
+        requiredPromoMessage: targetBrief.requiredPromoMessage,
+        requiredHookKeywords: targetBrief.requiredHookKeywords,
+        editorialConcepts: targetBrief.editorialConcepts,
+        prohibitedRules: targetBrief.prohibitedRules,
+        editingStandards: targetBrief.editingStandards,
+        endingOrder: targetBrief.endingOrder,
+        requiredHashtags: targetBrief.requiredHashtags,
+        bannedWords: targetBrief.bannedWords,
+      };
+      const transcriptHintPayload = [extraTrendContext?.trim() || '', transcript.trim()]
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, 4200) || undefined;
+
+      type ScanRespPayload = {
         selectedConcept?: string;
         storyArc?: string;
         briefCompliance?: Array<{ rule?: string; status?: string; note?: string }>;
@@ -1190,11 +1214,67 @@ export default function App() {
           matchesBrief: boolean;
           briefNote?: string;
         }>;
-      }>(response);
+      };
 
-      if (!parsed.ok || !parsed.data) {
-        throw new Error(parsed.error || 'Gagal menganalisa isi video.');
+      const callScanBatch = async (batchVideos: MediaAsset[]) => {
+        const payloadAssets = await buildPayloadForBatch(batchVideos);
+        const response = await fetch('/api/scan-assets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            brief: briefPayload,
+            assets: payloadAssets,
+            transcriptHint: transcriptHintPayload,
+          }),
+        });
+        const res = await readJsonSafe<ScanRespPayload>(response);
+        if (!res.ok || !res.data) {
+          throw new Error(res.error || 'Gagal menganalisa isi video.');
+        }
+        return res.data;
+      };
+
+      const mergedAssetResults: NonNullable<ScanRespPayload['assets']> = [];
+      let primaryCueSheet: unknown[] = [];
+      let primaryData: ScanRespPayload | null = null;
+      let totalLatency = 0;
+
+      for (let b = 0; b < videoBatches.length; b++) {
+        const batchData = await callScanBatch(videoBatches[b]);
+        totalLatency += Number(batchData.latencyMs) || 0;
+        if (Array.isArray(batchData.assets)) {
+          mergedAssetResults.push(...batchData.assets);
+        }
+        if (b === 0) {
+          primaryData = batchData;
+          primaryCueSheet = Array.isArray(batchData.cueSheet) ? [...batchData.cueSheet] : [];
+        } else if (primaryData && Array.isArray(batchData.cueSheet)) {
+          // Retain bumper additions from later batches without replacing the primary narrative
+          const existingIds = new Set(
+            primaryCueSheet.map((item) => String((item as { assetId?: unknown })?.assetId ?? ''))
+          );
+          const extraCuts = batchData.cueSheet.filter((item) => {
+            const o = item as { assetId?: unknown; role?: unknown };
+            return o?.role === 'bumper' && !existingIds.has(String(o?.assetId ?? ''));
+          });
+          if (extraCuts.length > 0) {
+            primaryCueSheet.push(...extraCuts);
+          }
+        }
       }
+
+      if (!primaryData) {
+        throw new Error('Gagal menganalisa isi video.');
+      }
+      const parsed = {
+        ok: true,
+        data: {
+          ...primaryData,
+          cueSheet: primaryCueSheet,
+          assets: mergedAssetResults,
+          latencyMs: totalLatency,
+        },
+      };
 
       const resultMap = new Map((parsed.data.assets ?? []).map((item) => [item.id, item]));
       const updatedAssets = targetAssets.map((asset) => {
@@ -2225,14 +2305,15 @@ export default function App() {
       let scanBriefCompliance: Array<{ rule: string; status: 'met' | 'warning'; note: string }> | undefined;
       let aiDirection: AiEditDirection | null = null;
       let scanErrorMessage = '';
+      const trendStale = Boolean(project.trendResearch) && !cachedTrendMatches;
       const needsScan =
         videoAssets.some((v) => !v.aiScanned) ||
         !project.cueSheet?.length ||
         needsBriefParse ||
         trendRefreshed ||
-        !cachedTrendMatches;
+        trendStale;
 
-      // 2a) Audio-First pass: pre-transcribe up to 6 non-bumper video assets with full context
+      // 2a) Audio-First pass: pre-transcribe up to 6 non-bumper video assets with chunking past 50s
       let audioTranscriptHint = '';
       if (needsScan && aiConfigured === true && !transcript.trim()) {
         const categoryPriority = (cat: AssetCategory) =>
@@ -2261,40 +2342,76 @@ export default function App() {
           setFullAutoStageText(
             `2/5 Audio-First: mendengar dialog klip ${i + 1}/${preCandidates.length} (${cand.name.slice(0, 24)})...`
           );
-          try {
-            const clipWav = await extractSingleClipAudioWavBase64(cand.file, 0, Math.min(cand.duration, 50), 50);
-            const preRes = await fetch('/api/analyze-brief', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                brief: effectiveBrief,
-                audioBase64: clipWav.base64,
-                audioMimeType: clipWav.mimeType,
-                durationSeconds: clipWav.durationSec,
-                niche: effectiveBrief.mode,
-                sourceTitle: cand.name,
-                subtitleOnly: true,
-              }),
-            });
-            const preParsed = await readJsonSafe<{
-              subtitles?: Array<Record<string, unknown>>;
-              clips?: Array<Record<string, unknown>>;
-            }>(preRes);
-            const firstPre = preParsed.ok && Array.isArray(preParsed.data?.clips) ? preParsed.data.clips[0] : null;
-            const rawSubs =
-              preParsed.ok && Array.isArray(preParsed.data?.subtitles)
+          const chunks = planAudioTranscriptionChunks(cand.duration, 45, 2, 2);
+          const collectedForAsset: RawTimedSubtitle[] = [];
+          let fatalPrePassError = false;
+          for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+            const chunk = chunks[cIdx];
+            try {
+              const clipWav = await extractSingleClipAudioWavBase64(
+                cand.file,
+                chunk.start,
+                chunk.end,
+                46
+              );
+              const preRes = await fetch('/api/analyze-brief', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  brief: effectiveBrief,
+                  audioBase64: clipWav.base64,
+                  audioMimeType: clipWav.mimeType,
+                  durationSeconds: clipWav.durationSec,
+                  niche: effectiveBrief.mode,
+                  sourceTitle: cand.name,
+                  subtitleOnly: true,
+                }),
+              });
+              const preParsed = await readJsonSafe<{
+                subtitles?: Array<Record<string, unknown>>;
+                clips?: Array<Record<string, unknown>>;
+              }>(preRes);
+              if (!preParsed.ok) {
+                if ([401, 403, 503].includes(preParsed.status)) {
+                  fatalPrePassError = true;
+                  break;
+                }
+                continue;
+              }
+              const firstPre = Array.isArray(preParsed.data?.clips) ? preParsed.data.clips[0] : null;
+              const rawSubs = Array.isArray(preParsed.data?.subtitles)
                 ? preParsed.data.subtitles
                 : Array.isArray(firstPre?.subtitles)
                   ? firstPre.subtitles
                   : [];
-            const cleanedRows: RawTimedSubtitle[] = sanitizeAiSubtitleRows(rawSubs);
-            if (cleanedRows.length > 0) {
-              perClipTranscriptRef.current.set(cand.id, cleanedRows);
-              hintEntries.push({ assetName: cand.name, rows: cleanedRows });
+              const cleanedRows = offsetSubtitleSegments(
+                sanitizeAiSubtitleRows(rawSubs),
+                chunk.start,
+                chunk.end
+              );
+              if (cleanedRows.length > 0) {
+                collectedForAsset.push(...cleanedRows);
+              }
+            } catch {
+              // Best-effort Audio-First pre-pass: continue cleanly to next chunk / Vision scan
             }
-          } catch {
-            // Best-effort Audio-First pre-pass: continue to Vision scan cleanly
           }
+          if (collectedForAsset.length > 0) {
+            const dedupedForAsset = cleanSequentialDuplicateSubtitles(
+              collectedForAsset
+                .sort((a, b) => a.start - b.start)
+                .map((r, idx) => ({
+                  id: `pre-${cand.id}-${idx}`,
+                  start: r.start,
+                  end: r.end,
+                  text: r.text,
+                  highlightWord: r.highlightWord,
+                }))
+            ).map(({ start, end, text, highlightWord }) => ({ start, end, text, highlightWord }));
+            perClipTranscriptRef.current.set(cand.id, dedupedForAsset);
+            hintEntries.push({ assetName: cand.name, rows: dedupedForAsset });
+          }
+          if (fatalPrePassError) break;
         }
         audioTranscriptHint = formatTranscriptHintFromSubtitles(hintEntries, 1900);
       }
@@ -2394,7 +2511,8 @@ export default function App() {
       const cueClips = cueSheetToTimelineClips(
         finalCueSheet,
         workingAssets,
-        usedFallbackHeuristic ? 1 : finalDirection.punchZoom
+        usedFallbackHeuristic ? 1 : finalDirection.punchZoom,
+        aspectRatioToNumber(effectiveBrief.aspectRatio || project.aspectRatio)
       );
 
       // Skip silence jump-cutting on fallback mode and film/comedy clips so comedic pauses stay natural!
@@ -2594,10 +2712,12 @@ export default function App() {
         );
         let rawCollected: RawTimedSubtitle[] = [];
 
-        // Reuse Audio-First cache ONLY when cleanly sliced & covering the clip (no pre-cut drift!)
+        // Reuse Audio-First cache whenever it covers the clip start (no artificial 50s cutoff!)
         for (const slot of bodySlots) {
           const cached = perClipTranscriptRef.current.get(slot.clip.assetId);
-          if (!cached || cached.length === 0 || slot.clip.endTime > 50) continue;
+          if (!cached || cached.length === 0) continue;
+          const cachedMaxEnd = cached[cached.length - 1].end;
+          if (slot.clip.startTime >= cachedMaxEnd + 1.5) continue;
           const sliced = sliceAndOffsetSubtitles(
             cached,
             slot.clip.startTime,
@@ -2709,8 +2829,12 @@ export default function App() {
                       ? firstClip.subtitles
                       : [];
                   clipRows = sanitizeAiSubtitleRows(aiSubs);
-                } else if (!subParsed.ok && attempt === 1) {
+                  // Server succeeded with explicit [] (no speech / music only) — do not waste another call
+                  if (clipRows.length === 0) break;
+                } else if (!subParsed.ok) {
                   subtitleAiErrorMsg = subParsed.error || 'Sebagian subtitle klip gagal diproses.';
+                  // Stop retrying on fatal auth/payload/timeout/config errors
+                  if ([400, 401, 403, 413, 503, 504].includes(subParsed.status)) break;
                 }
               }
             } catch (err) {

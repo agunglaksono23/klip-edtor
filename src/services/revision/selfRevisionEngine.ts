@@ -78,11 +78,18 @@ export function planRevisionActions(
         break;
       default:
         if (f.category === 'visual_framing') {
+          const fillBodyIds = edl.items
+            .filter((i) => i.category !== 'bumper' && i.fitMode === 'fill')
+            .map((i) => i.edlItemId);
+          const fallbackIds =
+            fillBodyIds.length > 0
+              ? fillBodyIds
+              : edl.items.filter((i) => i.category !== 'bumper').map((i) => i.edlItemId);
           add(
             f,
             'switch_fit_blur',
             'Ubah bingkai klip terdampak menjadi fit-blur agar wajah/subjek tidak terpotong.',
-            f.affectedEDLItems.length > 0 ? f.affectedEDLItems : edl.items.filter((i) => i.category !== 'bumper').slice(0, 1).map((i) => i.edlItemId)
+            f.affectedEDLItems.length > 0 ? f.affectedEDLItems : fallbackIds
           );
         }
         break;

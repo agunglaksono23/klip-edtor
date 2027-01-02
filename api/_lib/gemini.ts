@@ -99,14 +99,16 @@ export function mapGeminiError(
   context = 'memproses permintaan AI'
 ): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
+  const statusObj = err as { status?: unknown; code?: unknown } | null;
+  const errStatus = Number(statusObj?.status ?? statusObj?.code);
   if (raw.includes('GEMINI_API_KEY_MISSING')) {
     return {
       status: 503,
       message:
-        'GEMINI_API_KEY belum tersedia di environment server ini. Pastikan sudah terpasang di Settings > Secrets atau Vercel Environment Variables.',
+        'GEMINI_API_KEY belum tersedia di environment server ini. Pastikan sudah terpasang di Settings > Secrets atau Vercel Environment Variables (Production & Preview) lalu Redeploy.',
     };
   }
-  if (raw.includes('AI_TIMEOUT')) {
+  if (raw.includes('AI_TIMEOUT') || raw.toLowerCase().includes('deadline exceeded') || errStatus === 504) {
     return {
       status: 504,
       message: `Waktu proses Gemini habis saat ${context}. Coba ulangi atau kurangi jumlah/durasi klip.`,
@@ -119,23 +121,47 @@ export function mapGeminiError(
         'Hasil pencarian tren live kosong untuk kata kunci ini. Coba tambahkan nama tokoh/film/topik yang lebih spesifik.',
     };
   }
-  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
+  if (raw.includes('INVALID_JSON') || raw.includes('AI_RESPONSE_EMPTY') || raw.includes('Unexpected token')) {
+    return {
+      status: 502,
+      message: `Respons Gemini tidak valid/kosong saat ${context}. Silakan ulangi proses ini.`,
+    };
+  }
+  if (
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('PERMISSION_DENIED') ||
+    raw.includes('403') ||
+    errStatus === 401 ||
+    errStatus === 403
+  ) {
     return {
       status: 403,
       message:
-        'GEMINI_API_KEY tidak valid atau tidak memiliki izin. Periksa kembali kunci API Anda.',
+        'GEMINI_API_KEY tidak valid atau tidak memiliki izin. Periksa kunci API di Vercel Environment Variables lalu Redeploy.',
     };
   }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+  if (raw.includes('NOT_FOUND') || raw.includes('404') || errStatus === 404) {
+    return {
+      status: 404,
+      message: `Model Gemini tidak ditemukan saat ${context}. Pastikan API key memiliki akses ke model yang dikonfigurasi.`,
+    };
+  }
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429') || errStatus === 429) {
     return {
       status: 429,
       message: 'Kuota Gemini API sedang penuh (rate limit). Tunggu beberapa detik lalu ulangi.',
     };
   }
-  if (raw.includes('PAYLOAD_TOO_LARGE') || raw.includes('413')) {
+  if (raw.includes('PAYLOAD_TOO_LARGE') || raw.includes('413') || errStatus === 413) {
     return {
       status: 413,
-      message: 'Ukuran data audio/storyboard terlalu besar untuk server. Kurangi durasi atau jumlah klip.',
+      message: 'Ukuran data audio/storyboard terlalu besar untuk server Vercel (maks 4.5 MB). Kurangi durasi atau jumlah klip.',
+    };
+  }
+  if (raw.includes('INVALID_ARGUMENT') || errStatus === 400) {
+    return {
+      status: 400,
+      message: `Permintaan ke Gemini ditolak (parameter/media tidak valid) saat ${context}: ${raw.slice(0, 140)}`,
     };
   }
   return {
@@ -647,9 +673,9 @@ export function ensureSubtitlePhraseQuality(
     (r) => r.text.trim().split(/\s+/).filter(Boolean).length === 1
   ).length;
 
-  const droppedTooMany = cleanWords.length >= 6 && alignedWordsCount < cleanWords.length * 0.78;
+  const droppedTooMany = cleanWords.length >= 6 && alignedWordsCount < cleanWords.length * 0.45;
   const shreddedToSingles =
-    aligned.length >= 4 && cleanWords.length >= 8 && singleWordRows / aligned.length > 0.5;
+    aligned.length >= 4 && cleanWords.length >= 8 && singleWordRows / aligned.length > 0.6;
 
   if (aligned.length > 0 && !droppedTooMany && !shreddedToSingles) {
     return { rows: aligned, usedFallback: false };

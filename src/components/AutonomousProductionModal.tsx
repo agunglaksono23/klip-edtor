@@ -277,11 +277,22 @@ export function AutonomousProductionModal({
                         {aiConfigured === true
                           ? 'Aktif (Gemini)'
                           : aiConfigured === false
-                            ? 'Mode Lokal Deterministik'
+                            ? 'Nonaktif (Mode Lokal Deterministik)'
                             : 'Memeriksa...'}
                       </strong>
                     </span>
                   </div>
+                  {aiConfigured === false && (
+                    <div
+                      role="alert"
+                      className="mt-1.5 flex items-start gap-2 rounded-md border border-[#F59E0B]/45 bg-[#2A1D0A] px-2.5 py-1.5 text-[11px] leading-snug text-[#FDE68A]"
+                    >
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F59E0B]" aria-hidden="true" />
+                      <span>
+                        <strong>GEMINI_API_KEY belum aktif di server.</strong> Tanpa API key, aplikasi tidak bisa membuat transkrip/subtitle, analisa visual, maupun penyutradaraan AI — potongan hanya memakai puncak volume audio lokal.
+                      </span>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-3 pt-1 text-[11.5px] text-[#9CA3B0]">
                     <label className="inline-flex cursor-pointer items-center gap-1.5">
                       <input

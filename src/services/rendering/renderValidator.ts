@@ -172,17 +172,17 @@ export async function inspectRenderedVideoBlob(
 
       // Sample real rendered frames across duration
       const targetDur = inspection.measuredDurationSec ?? opts.expectedDurationSec;
-      const frameCount = Math.max(3, Math.min(opts.maxSampledFrames ?? 6, Math.ceil(targetDur / 5)));
-      const probeW = 128;
-      const probeH = Math.max(72, Math.round((probeW * video.videoHeight) / video.videoWidth));
+      const frameCount = Math.max(4, Math.min(opts.maxSampledFrames ?? 10, Math.ceil(targetDur / 3.5)));
+      const probeW = 160;
+      const probeH = Math.max(90, Math.round((probeW * video.videoHeight) / video.videoWidth));
       const probeCanvas = document.createElement('canvas');
       probeCanvas.width = probeW;
       probeCanvas.height = probeH;
       const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
 
       const aiCanvas = opts.sampleFramesForAi ? document.createElement('canvas') : null;
-      const aiW = 360;
-      const aiH = Math.max(200, Math.round((aiW * video.videoHeight) / video.videoWidth));
+      const aiW = 480;
+      const aiH = Math.max(270, Math.round((aiW * video.videoHeight) / video.videoWidth));
       if (aiCanvas) {
         aiCanvas.width = aiW;
         aiCanvas.height = aiH;
@@ -225,7 +225,7 @@ export async function inspectRenderedVideoBlob(
           prevPixels = new Uint8ClampedArray(img.data);
           inspection.sampledFrameCount++;
 
-          if (aiCanvas && aiCtx && sampledB64.length < 6) {
+          if (aiCanvas && aiCtx && sampledB64.length < 8) {
             aiCtx.drawImage(video, 0, 0, aiW, aiH);
             const dataUrl = aiCanvas.toDataURL('image/jpeg', 0.68);
             const b64 = dataUrl.split(',')[1];

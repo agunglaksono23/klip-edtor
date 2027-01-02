@@ -511,31 +511,35 @@ export function drawOverlays(
       const activeExtraPad = project.captionStyle === 'bold-pop' ? fontSize * 0.08 : 0;
       const strokeWidth = Math.max(3.5, Math.round(fontSize * 0.16));
 
+      const autoEmojiGap = autoEmoji ? baseWordGap * 0.75 : 0;
+      const autoEmojiW = autoEmoji ? ctx.measureText(autoEmoji).width : 0;
+      const safeRightPad = Math.max(12, Math.round(width * 0.04));
+
       const wordWidths = words.map((w) => ctx.measureText(w).width);
       const lines: Array<Array<{ word: string; idx: number; w: number }>> = [];
       let currentLine: Array<{ word: string; idx: number; w: number }> = [];
       let currentW = 0;
+      const reservePad = activeExtraPad * 2;
+      const wrapBudget = Math.max(width * 0.5, maxLineW - reservePad);
 
       words.forEach((word, idx) => {
         const w = wordWidths[idx];
-        const needed = currentLine.length === 0 ? w : baseWordGap + w;
-        if (currentW + needed > maxLineW && currentLine.length > 0) {
+        const isLastWord = idx === words.length - 1;
+        const extraEmoji = isLastWord && autoEmoji ? autoEmojiGap + autoEmojiW : 0;
+        const needed = currentLine.length === 0 ? w + extraEmoji : baseWordGap + w + extraEmoji;
+        if (currentW + needed > wrapBudget && currentLine.length > 0) {
           lines.push(currentLine);
           currentLine = [{ word, idx, w }];
           currentW = w;
         } else {
           currentLine.push({ word, idx, w });
-          currentW += needed;
+          currentW += currentLine.length === 1 ? w : baseWordGap + w;
         }
       });
       if (currentLine.length > 0) lines.push(currentLine);
 
       const lineH = fontSize * 1.24;
       const startY = baseY - ((lines.length - 1) * lineH) / 2;
-
-      const autoEmojiGap = autoEmoji ? baseWordGap * 0.75 : 0;
-      const autoEmojiW = autoEmoji ? ctx.measureText(autoEmoji).width : 0;
-      const safeRightPad = Math.max(12, Math.round(width * 0.04));
 
       lines.forEach((line, lIdx) => {
         const isLastLine = lIdx === lines.length - 1;
@@ -865,6 +869,7 @@ export async function exportSequenceToVideo({
   const decks: Array<{
     el: VideoWithRVFC;
     gain: GainNode;
+    flatGain: GainNode;
     assetId: string | null;
   }> = [0, 1].map(() => {
     const el = document.createElement('video') as VideoWithRVFC;
@@ -875,9 +880,13 @@ export async function exportSequenceToVideo({
     const srcNode = audioCtx.createMediaElementSource(el);
     const gain = audioCtx.createGain();
     gain.gain.value = 0;
+    const flatGain = audioCtx.createGain();
+    flatGain.gain.value = 0;
     srcNode.connect(gain);
+    srcNode.connect(flatGain);
     gain.connect(vocalHp);
-    return { el, gain, assetId: null };
+    flatGain.connect(masterLimiter);
+    return { el, gain, flatGain, assetId: null };
   });
 
   let bgmEl: HTMLAudioElement | null = null;
@@ -1050,15 +1059,25 @@ export async function exportSequenceToVideo({
 
       standbyDeck.el.pause();
       standbyDeck.gain.gain.value = 0;
+      standbyDeck.flatGain.gain.value = 0;
 
       // Ensure active deck has current clip loaded & seeked accurately
       await preloadDeck(activeDeck, asset, clip.startTime);
 
-      const loudGain = normalizeLoudness
-        ? await measureClipLoudnessGain(asset.file, clip.startTime, clip.endTime, -14)
-        : 1;
-      activeDeck.el.playbackRate = clip.speed || 1;
-      activeDeck.gain.gain.value = Math.max(0, Math.min(2.4, clip.volume * loudGain));
+      const isBumperAudio = clip.category === 'bumper' || asset.category === 'bumper';
+      const loudGain =
+        normalizeLoudness && !isBumperAudio
+          ? await measureClipLoudnessGain(asset.file, clip.startTime, clip.endTime, -14)
+          : 1;
+      activeDeck.el.playbackRate = isBumperAudio ? 1 : clip.speed || 1;
+      const targetVol = Math.max(0, Math.min(2.4, clip.volume * loudGain));
+      if (isBumperAudio) {
+        activeDeck.gain.gain.value = 0;
+        activeDeck.flatGain.gain.value = Math.max(0, Math.min(1, clip.volume));
+      } else {
+        activeDeck.flatGain.gain.value = 0;
+        activeDeck.gain.gain.value = targetVol;
+      }
 
       // Kick off silent background preload of NEXT clip while this clip plays!
       const nextSlot = i + 1 < slots.length ? slots[i + 1] : null;
@@ -1285,7 +1304,7 @@ export async function exportSequenceToVideo({
               if (!isBumperClip && activeFilterString !== 'none') {
                 ctx.filter = activeFilterString;
               }
-              const maxHFactor = isBumperClip ? 1 : 0.94;
+              const maxHFactor = 1;
               const zoomFactor = isBumperClip ? 1 : Math.min(1.6, effZoom);
               const scale =
                 Math.min(
@@ -1294,27 +1313,9 @@ export async function exportSequenceToVideo({
                 ) * zoomFactor;
               const fw = videoEl.videoWidth * scale;
               const fh = videoEl.videoHeight * scale;
-              const fxPos = (dims.width - fw) * (zoomFactor > 1.01 ? dynPose.focusX : 0.5);
-              const fyPos = (dims.height - fh) * (zoomFactor > 1.01 ? dynPose.focusY : 0.5);
-              if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
-                ctx.save();
-                ctx.filter = 'none';
-                ctx.shadowColor = 'rgba(0,0,0,0.55)';
-                ctx.shadowBlur = Math.round(dims.width * 0.035);
-                ctx.shadowOffsetY = Math.round(dims.height * 0.008);
-                ctx.fillStyle = '#000000';
-                ctx.fillRect(fxPos, fyPos, fw, fh);
-                ctx.restore();
-              }
+              const fxPos = (dims.width - fw) * (zoomFactor > 1.01 && fw > dims.width ? dynPose.focusX : 0.5);
+              const fyPos = (dims.height - fh) * (zoomFactor > 1.01 && fh > dims.height ? dynPose.focusY : 0.5);
               ctx.drawImage(videoEl, fxPos, fyPos, fw, fh);
-              if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
-                ctx.save();
-                ctx.filter = 'none';
-                ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-                ctx.lineWidth = Math.max(1.5, Math.round(dims.width * 0.002));
-                ctx.strokeRect(fxPos, fyPos, fw, fh);
-                ctx.restore();
-              }
             } else {
               drawCover(
                 ctx,
@@ -1460,6 +1461,7 @@ export async function exportSequenceToVideo({
 
       videoEl.pause();
       activeDeck.gain.gain.value = 0;
+      activeDeck.flatGain.gain.value = 0;
       seqTimeBase = slot.seqEnd;
 
       // Flip active deck for the next preloaded clip!

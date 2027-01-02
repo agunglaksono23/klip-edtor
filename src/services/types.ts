@@ -344,6 +344,8 @@ export interface AssetAnalysisResult {
   provenance: ProcessingProvenance;
   status: 'analyzed' | 'partial' | 'skipped' | 'failed';
   errorMessage?: string;
+  warnings?: string[];
+  briefContextKey?: string;
 }
 
 // ============================================================================

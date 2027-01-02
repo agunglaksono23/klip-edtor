@@ -644,10 +644,12 @@ export async function readJsonSafe<T = Record<string, unknown>>(
       data: null,
       error:
         response.status === 413
-          ? 'Ukuran audio/data terlalu besar untuk server (maks 4 MB). Potong klip lebih pendek.'
+          ? 'Ukuran audio/storyboard terlalu besar untuk batas Vercel (maks 4.5 MB). Potong klip atau kurangi jumlah video.'
           : response.status === 504
-            ? 'Waktu proses AI habis (timeout). Coba ulangi dengan klip lebih singkat.'
-            : `Respons server kosong (HTTP ${response.status}).`,
+            ? 'Waktu proses serverless habis (HTTP 504). Coba ulangi dengan durasi/jumlah klip lebih ringkas.'
+            : response.status === 503
+              ? 'Layanan AI belum aktif (HTTP 503). Pastikan GEMINI_API_KEY aktif di Vercel Production & Preview lalu Redeploy.'
+              : `Respons server kosong (HTTP ${response.status}).`,
     };
   }
   try {
@@ -668,10 +670,12 @@ export async function readJsonSafe<T = Record<string, unknown>>(
       data: null,
       error:
         response.status === 413
-          ? 'Audio terlalu besar (batas upload server 4.5 MB). Potong durasi klip terlebih dahulu.'
-          : response.status >= 500
-            ? `Server sedang bermasalah (HTTP ${response.status}). Coba lagi dalam beberapa detik.`
-            : 'Respons server bukan format JSON valid. Pastikan API sudah aktif.',
+          ? 'Data audio/storyboard terlalu besar (batas upload Vercel 4.5 MB). Potong durasi atau kurangi jumlah klip.'
+          : response.status === 504
+            ? 'Waktu proses server habis (HTTP 504). Coba ulangi proses dengan klip lebih singkat.'
+            : response.status >= 500
+              ? `Server AI mengembalikan error non-JSON (HTTP ${response.status}). Cek log Vercel Functions dan pastikan GEMINI_API_KEY sudah di-Redeploy.`
+              : 'Respons server bukan format JSON valid. Pastikan endpoint /api sudah aktif.',
     };
   }
 }

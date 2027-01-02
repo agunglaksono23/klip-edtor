@@ -1000,7 +1000,7 @@ export function analyzeMaterialReadiness(
   const slots: MaterialSlotStatus[] = effectiveSlots.map((slot) => {
     const durMatch = slot.label.match(/(\d{1,3})\s*(?:detik|dtk|s)\b/i);
     const expectedDur = durMatch ? Number(durMatch[1]) : null;
-    const isNumberedClipSlot = /\bklip\s*(\d+)\b/i.exec(slot.label);
+    const isNumberedClipSlot = /\b(?:klip|clip|video|scene|bagian|part)\s*(\d+)\b/i.exec(slot.label);
     const clipNum = isNumberedClipSlot ? isNumberedClipSlot[1] : null;
     const isSpecificClipSlot =
       slot.category !== 'bumper' &&
@@ -1014,11 +1014,20 @@ export function analyzeMaterialReadiness(
       if (isSpecificClipSlot) {
         if (a.category === 'bumper') return false;
         const durOk =
-          expectedDur !== null && Math.abs(a.duration - expectedDur) <= 3.0;
+          expectedDur !== null && Math.abs(a.duration - expectedDur) <= 3.5;
+        const numPattern =
+          clipNum !== null
+            ? new RegExp(`(?:^|[^0-9])0*${clipNum}(?:[^0-9]|$)`)
+            : null;
+        const prefixPattern =
+          clipNum !== null
+            ? new RegExp(`^\\s*0*${clipNum}\\s*[._\\-\\s]`)
+            : null;
         const nameMatch =
-          clipNum !== null &&
-          new RegExp(`(?:^|[^0-9])${clipNum}(?:[^0-9]|$)`).test(a.name) &&
-          /klip|clip/i.test(a.name);
+          numPattern !== null &&
+          prefixPattern !== null &&
+          (prefixPattern.test(a.name) ||
+            (numPattern.test(a.name) && /klip|clip|vid|video|scene|part|bagian/i.test(a.name)));
         return durOk || nameMatch;
       }
 

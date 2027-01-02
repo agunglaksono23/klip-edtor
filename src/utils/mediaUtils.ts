@@ -266,7 +266,8 @@ export function captureTimestampedStoryboard(
   durationHint: number,
   maxFrames?: number,
   jpegQuality = 0.78,
-  peakTimestamps?: number[]
+  peakTimestamps?: number[],
+  isPortrait = false
 ): Promise<StoryboardCapture | null> {
   return new Promise((resolve) => {
     const safeDur = Number.isFinite(durationHint) && durationHint > 0.6 ? durationHint : 4;
@@ -310,8 +311,12 @@ export function captureTimestampedStoryboard(
     }
     const targets = merged.sort((a, b) => a - b).slice(0, count);
 
-    const tileW = cols === 4 ? 340 : cols === 3 ? 400 : 440;
-    const tileH = cols === 4 ? 212 : cols === 3 ? 240 : 264;
+    const tileW = isPortrait
+      ? cols === 4 ? 236 : cols === 3 ? 276 : 316
+      : cols === 4 ? 360 : cols === 3 ? 420 : 460;
+    const tileH = isPortrait
+      ? cols === 4 ? 380 : cols === 3 ? 432 : 480
+      : cols === 4 ? 224 : cols === 3 ? 252 : 276;
     const sheet = document.createElement('canvas');
     sheet.width = cols * tileW;
     sheet.height = rows * tileH;

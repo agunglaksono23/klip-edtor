@@ -299,3 +299,93 @@ test('Fase 1 P0-4b: optimizeEDL and planBestStory preserve spoken sentence bound
     `Expected trim to snap cleanly to sentence end ~11.48, got ${mainEnd}`
   );
 });
+
+test('Audit: analyzeMaterialReadiness matches numbered clip slots to 1. KLIP MSB.mp4 and 01_opening.mp4', async () => {
+  const { analyzeMaterialReadiness } = await import('../utils/briefEngine');
+  const brief = makeBrief({
+    materialSlots: [
+      { category: 'trailer', label: 'Klip 1 (45 detik)', required: true },
+      { category: 'trailer', label: 'Klip 2 (30 detik)', required: true },
+      { category: 'reaksi', label: 'Video 3 reaksi', required: true },
+    ],
+  });
+  const assets: MediaAsset[] = [
+    makeAsset({ id: 'a1', name: '1. KLIP MSB.mp4', duration: 92, category: 'trailer' }),
+    makeAsset({ id: 'a2', name: '2. KLIP MSB.mp4', duration: 84, category: 'trailer' }),
+    makeAsset({ id: 'a3', name: '03_opening.mp4', duration: 15, category: 'other' }),
+  ];
+  const readiness = analyzeMaterialReadiness(brief, assets);
+  assert.equal(readiness.missingRequired.length, 0, JSON.stringify(readiness.missingRequired));
+  assert.equal(readiness.canAutoEdit, true);
+});
+
+test('Audit: videoCritic CTA check validates full phrase or >=60% tokens instead of 12-char prefix', async () => {
+  const { critiqueRenderedVideo } = await import('./quality/videoCritic');
+  const brief = makeBrief({ requiredCta: 'Tonton sekarang di bioskop kesayangan 25 Mei' });
+  const asset = makeAsset({ duration: 20 });
+  const spec = await parseMasterBrief(brief, { aiEnabled: false, assets: [asset] });
+  const analysis = makeAnalysis(asset, [{ start: 0, end: 5, text: 'Halo dunia' }]);
+  const idx = buildSemanticAssetIndex(
+    [asset],
+    [analysis],
+    [
+      {
+        id: 'c1',
+        assetId: asset.id,
+        assetName: asset.name,
+        startTime: 0,
+        endTime: 12,
+        role: 'hook',
+        label: 'Main',
+        reason: 'OK',
+        energy: 4,
+        zoom: 1,
+      },
+    ],
+    spec.normalizedBrief,
+    'hybrid'
+  );
+  const plan = planBestStory({
+    spec,
+    semanticIndex: idx,
+    assets: [asset],
+    assetAnalyses: [analysis],
+    aiOrderedMomentIds: idx.moments.map((m) => m.momentId),
+  });
+  const edl = buildMasterEDL({
+    projectId: 'p-cta',
+    spec,
+    storyPlan: plan,
+    direction: buildCreativeDirection(spec, null),
+    assets: [asset],
+  });
+  edl.ctaBannerText = 'Tonton sekarang di bioskop kesayangan 25 Mei';
+  edl.direction.motionGraphics.showCtaEndCard = true;
+
+  // Fake 12-char prefix ("tonton sekar") MUST fail!
+  edl.caption = 'Tonton sekarang yuk!';
+  const fakeRes = await critiqueRenderedVideo({
+    spec,
+    edl,
+    renderResult: null,
+    revisionIndex: 0,
+  });
+  assert.ok(
+    fakeRes.findings.some((f) => f.issueId === 'qc-cta-missing'),
+    'Expected qc-cta-missing for partial 12-char prefix match'
+  );
+
+  // Real CTA caption MUST pass CTA check!
+  edl.caption = 'Jangan lewatkan! Tonton sekarang di bioskop kesayangan 25 Mei.';
+  const realRes = await critiqueRenderedVideo({
+    spec,
+    edl,
+    renderResult: null,
+    revisionIndex: 0,
+  });
+  assert.ok(
+    !realRes.findings.some((f) => f.issueId === 'qc-cta-missing'),
+    'Did not expect qc-cta-missing when full CTA is present'
+  );
+});
+

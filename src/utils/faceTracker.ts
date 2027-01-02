@@ -93,9 +93,10 @@ export function computeWeightedSubjectCentroid(
   const cy = Math.max(0.18, Math.min(0.68, sumY / sumW));
   const skinRatio = totalSampled > 0 ? skinPixels / totalSampled : 0;
   const motionRatio = totalSampled > 0 ? motionPixels / totalSampled : 0;
-  const confidence = Number(
-    Math.max(0.18, Math.min(0.95, skinRatio * 7.5 + motionRatio * 1.6)).toFixed(2)
-  );
+  // Require both plausible skin cluster and some live motion; cap heuristic confidence conservatively
+  const hasRealCluster = skinRatio >= 0.025 && skinRatio <= 0.45;
+  const rawConf = hasRealCluster ? skinRatio * 4.2 + motionRatio * 1.9 : motionRatio * 1.2;
+  const confidence = Number(Math.max(0.15, Math.min(0.62, rawConf)).toFixed(2));
 
   return {
     x: Number(cx.toFixed(3)),

@@ -180,66 +180,82 @@ export function buildFallbackHighlightCueSheet(
       zoom: hookStart > 0 ? 1.08 : 1,
     });
 
-    // 2) Continue sequentially without repeating or overlapping the same moment!
-    let remainBudget = Math.max(0, bodyBudget - hookLen);
+    // 2) Continue sequentially without repeating or overlapping the hook footage!
+    let remainBudget = Math.max(0, bodyBudget - (hookEnd - hookStart));
     const maxPerClip = activePool.length === 1 ? remainBudget : Math.max(5, remainBudget / activePool.length);
 
     for (let i = 0; i < activePool.length && remainBudget >= 1.5; i++) {
       const asset = activePool[i];
-      const start = i === 0 ? hookLen : 0;
-      const avail = Math.max(0, asset.duration - start);
-      if (avail < 1.5) continue;
+      // For the hook source asset, exclude the exact [hookStart, hookEnd] window so footage never duplicates
+      const spans: Array<{ start: number; end: number }> =
+        i === 0
+          ? hookStart > 0.2
+            ? [
+                { start: 0, end: Math.max(0, hookStart - 0.1) },
+                { start: Math.min(asset.duration, hookEnd + 0.1), end: asset.duration },
+              ].filter((sp) => sp.end - sp.start >= 1.5)
+            : [{ start: Math.min(asset.duration, hookEnd), end: asset.duration }].filter(
+                (sp) => sp.end - sp.start >= 1.5
+              )
+          : [{ start: 0, end: asset.duration }];
 
-      const sliceLen = Math.min(avail, remainBudget, clamp(maxPerClip, 4.0, 14.0));
-      if (sliceLen < 1.5) continue;
+      for (const sp of spans) {
+        if (remainBudget < 1.5) break;
+        const avail = Math.max(0, sp.end - sp.start);
+        if (avail < 1.5) continue;
+        const sliceLen = Math.min(avail, remainBudget, clamp(maxPerClip, 4.0, 18.0));
+        if (sliceLen < 1.5) continue;
 
-      const end = Math.min(asset.duration, start + sliceLen);
-      remainBudget -= end - start;
+        const end = Math.min(sp.end, sp.start + sliceLen);
+        remainBudget -= end - sp.start;
 
-      const role: CueRole =
-        asset.category === 'reaksi'
-          ? 'reaction'
-          : i === activePool.length - 1
-            ? 'climax'
-            : 'setup';
+        const role: CueRole =
+          asset.category === 'reaksi'
+            ? 'reaction'
+            : i === activePool.length - 1
+              ? 'climax'
+              : 'setup';
 
-      items.push({
-        id: `cue-fb-${idx++}`,
-        assetId: asset.id,
-        assetName: asset.name,
-        startTime: round1(start),
-        endTime: round1(end),
-        role,
-        label:
-          role === 'reaction'
-            ? 'Momen Reaksi'
-            : role === 'climax'
-              ? 'Adegan Puncak'
-              : `Adegan Utama #${i + 1}`,
-        reason:
-          role === 'reaction'
-            ? 'Potongan reaksi berurutan menjaga konteks ekspresi pemain.'
-            : 'Kelanjutan adegan utuh agar cerita mudah diikuti.',
-        energy: role === 'climax' || role === 'reaction' ? 4 : 3,
-        zoom: 1,
-      });
+        items.push({
+          id: `cue-fb-${idx++}`,
+          assetId: asset.id,
+          assetName: asset.name,
+          startTime: round1(sp.start),
+          endTime: round1(end),
+          role,
+          label:
+            role === 'reaction'
+              ? 'Momen Reaksi'
+              : role === 'climax'
+                ? 'Adegan Puncak'
+                : `Adegan Utama #${i + 1}`,
+          reason:
+            role === 'reaction'
+              ? 'Potongan reaksi berurutan menjaga konteks ekspresi pemain.'
+              : 'Kelanjutan adegan utuh agar cerita mudah diikuti tanpa mengulang hook.',
+          energy: role === 'climax' || role === 'reaction' ? 4 : 3,
+          zoom: 1,
+        });
+      }
     }
   }
 
-  // Always place required bumper ending strictly last (clean, untouched full duration)
-  for (const b of bumpers.slice(0, 1)) {
-    items.push({
-      id: `cue-fb-${idx++}`,
-      assetId: b.id,
-      assetName: b.name,
-      startTime: 0,
-      endTime: round1(Math.max(0.5, b.duration)),
-      role: 'bumper',
-      label: 'Official Bumper',
-      reason: 'Penutup wajib campaign diputar utuh di paling akhir.',
-      energy: 2,
-      zoom: 1,
-    });
+  // Only append bumper automatically when the brief requires a bumper ending
+  if (brief.requireBumperEnding) {
+    for (const b of bumpers.slice(0, 1)) {
+      items.push({
+        id: `cue-fb-${idx++}`,
+        assetId: b.id,
+        assetName: b.name,
+        startTime: 0,
+        endTime: round1(Math.max(0.5, b.duration)),
+        role: 'bumper',
+        label: 'Official Bumper',
+        reason: 'Penutup wajib campaign diputar utuh di paling akhir.',
+        energy: 2,
+        zoom: 1,
+      });
+    }
   }
 
   return enforceCueSheetBudget(items, brief);
@@ -365,9 +381,10 @@ export function sanitizeAiCueSheet(
     } else {
       startTime = clamp(startTime, 0, Math.max(0, maxSrc - 0.8));
       endTime = clamp(endTime, startTime + 0.8, maxSrc);
-      // Cap single body cut at 14s so edits stay tight and engaging!
-      if (endTime - startTime > 14) {
-        endTime = startTime + 14;
+      // Allow longer coherent scenes up to 24s (capped relative to brief maxDuration)
+      const maxSingleCut = Math.min(24, Math.max(14, (brief.maxDuration || 60) * 0.45));
+      if (endTime - startTime > maxSingleCut) {
+        endTime = startTime + maxSingleCut;
       }
     }
 
@@ -414,8 +431,10 @@ export function sanitizeAiCueSheet(
     }
   }
 
-  // Always guarantee required bumper ending exists at the end if user uploaded one
-  const hasBumperAsset = assets.find((a) => a.kind === 'video' && a.category === 'bumper');
+  // Append ending bumper automatically ONLY when the brief requires it
+  const hasBumperAsset = brief.requireBumperEnding
+    ? assets.find((a) => a.kind === 'video' && a.category === 'bumper')
+    : undefined;
   if (hasBumperAsset && !deduped.some((p) => p.role === 'bumper')) {
     deduped.push({
       id: `cue-ai-bumper-${hasBumperAsset.id.slice(-4)}`,
@@ -615,7 +634,12 @@ export function resolveSafeFitMode(
     const aspect = w / h;
     return Math.abs(aspect - targetRatio) <= 0.06 ? 'fill' : 'fit-blur';
   }
-  return w > 0 && h > 0 && w > h ? 'fit-blur' : 'fill';
+  if (!w || !h) return 'fill';
+  const aspect = w / h;
+  // Same orientation (e.g., 16:9 inside 16:9, or 9:16 inside 9:16) fills cleanly without blur bars
+  if (Math.abs(aspect - targetRatio) <= 0.25) return 'fill';
+  if (targetRatio >= 1.1 && aspect >= 1.1) return 'fill';
+  return aspect > targetRatio + 0.25 ? 'fit-blur' : 'fill';
 }
 
 /**
@@ -624,7 +648,8 @@ export function resolveSafeFitMode(
 export function cueSheetToTimelineClips(
   cueSheet: CueSheetItem[],
   assets: MediaAsset[],
-  defaultPunchZoom = 1.06
+  defaultPunchZoom = 1.06,
+  targetRatio = 9 / 16
 ): TimelineClip[] {
   const assetMap = new Map(assets.map((a) => [a.id, a]));
   return cueSheet.map((cue, idx) => {
@@ -644,7 +669,7 @@ export function cueSheetToTimelineClips(
       category: isBumper ? 'bumper' : cue.role === 'hook' ? 'hook' : asset?.category ?? 'trailer',
       startTime: cue.startTime,
       endTime: cue.endTime,
-      fitMode: resolveSafeFitMode(asset, isBumper),
+      fitMode: resolveSafeFitMode(asset, isBumper, targetRatio),
       focusX: 0.5,
       focusY: isBumper ? 0.5 : 0.4,
       zoom,

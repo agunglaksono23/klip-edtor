@@ -438,43 +438,30 @@ export function detectContentGenre(brief: CampaignBrief): ContentGenre {
   if (brief.mode === 'affiliate') return 'promo';
 
   const text = `${brief.title} ${brief.objective} ${brief.rawBrief}`.toLowerCase();
-  if (/\b(podcast|obrolan|ngobrol|episode)\b/i.test(text)) {
-    return 'podcast';
-  }
-  if (/\b(webinar|seminar|kuliah|lecture|workshop|presentasi|keynote|kelas)\b/i.test(text)) {
-    return 'webinar';
-  }
-  if (/\b(wawancara|interview|q\s*&\s*a|tanya jawab|narasumber|talkshow)\b/i.test(text)) {
-    return 'interview';
-  }
-  if (/\b(berita|news|diskusi aktual|isu terkini|opini|analisis berita|jurnalistik)\b/i.test(text)) {
-    return 'news';
-  }
-  if (/\b(dokumentasi|event|acara|konser|festival|liputan|recap acara|gathering|launching)\b/i.test(text)) {
-    return 'event';
-  }
-  if (/\b(vlog|daily|keseharian|travel|jalan-jalan|kreator|behind the scenes)\b/i.test(text)) {
-    return 'vlog';
-  }
-  if (/\b(storytelling|motivasi|kisah|cerita inspiratif|pengalaman pribadi|refleksi)\b/i.test(text)) {
-    return 'storytelling';
-  }
-  if (/\b(promosi|promo|produk|bisnis|umkm|brand|affiliate|diskon|jual|review produk|ugc)\b/i.test(text)) {
-    return 'promo';
-  }
-  if (/\b(tutorial|edukasi|belajar|tips|panduan|how to|education|materi|penjelasan|cara )\b/i.test(text)) {
-    return 'education';
-  }
-  if (/\b(film|drama|series|sinetron|trailer|bioskop|adegan)\b/i.test(text)) {
-    return 'film';
-  }
-  if (/\b(gaming|game|esport|match|clutch|stream)\b/i.test(text)) {
-    return 'gaming';
-  }
-  if (/\b(reaksi|reaction|react|komedi|lucu)\b/i.test(text)) {
-    return 'reaction';
-  }
-  return 'universal';
+  const titleText = `${brief.title} ${brief.objective}`.toLowerCase();
+  const matchScore = (re: RegExp) => {
+    let score = 0;
+    const tHits = text.match(new RegExp(re.source, 'gi'))?.length ?? 0;
+    const hHits = titleText.match(new RegExp(re.source, 'gi'))?.length ?? 0;
+    score += tHits + hHits * 2;
+    return score;
+  };
+  const candidates: Array<{ genre: ContentGenre; score: number }> = [
+    { genre: 'podcast', score: matchScore(/\b(podcast|ngobrol bareng|episode podcast|host dan tamu)\b/) },
+    { genre: 'webinar', score: matchScore(/\b(webinar|seminar|kuliah umum|workshop|keynote|presentasi slide)\b/) },
+    { genre: 'interview', score: matchScore(/\b(wawancara|interview|q\s*&\s*a|tanya jawab|narasumber|talkshow)\b/) },
+    { genre: 'news', score: matchScore(/\b(berita terkini|breaking news|liputan berita|analisis berita|jurnalistik|isu terkini)\b/) },
+    { genre: 'event', score: matchScore(/\b(dokumentasi event|recap acara|aftermovie|konser|festival musik|gathering|launching produk)\b/) },
+    { genre: 'vlog', score: matchScore(/\b(vlog|daily vlog|a day in my life|travel vlog|behind the scenes)\b/) },
+    { genre: 'storytelling', score: matchScore(/\b(storytelling|kisah nyata|cerita inspiratif|pengalaman pribadi|refleksi hidup)\b/) },
+    { genre: 'promo', score: matchScore(/\b(promo|diskon|keranjang kuning|tiktok shop|shopee video|affiliate|review produk|checkout)\b/) },
+    { genre: 'education', score: matchScore(/\b(tutorial|edukasi|panduan lengkap|step by step|how to|pembelajaran)\b/) },
+    { genre: 'film', score: matchScore(/\b(bioskop|trailer film|teaser film|official bumper|pemeran film|sinetron|tayang di bioskop)\b/) },
+    { genre: 'gaming', score: matchScore(/\b(gameplay|gaming|esport|turnamen game|clutch|mabar|live stream game)\b/) },
+    { genre: 'reaction', score: matchScore(/\b(reaksi penonton|reaction video|react to|testimoni penonton|komedi sketsa)\b/) },
+  ];
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0] && candidates[0].score > 0 ? candidates[0].genre : 'universal';
 }
 
 /**

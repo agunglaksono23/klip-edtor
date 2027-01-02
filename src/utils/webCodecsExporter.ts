@@ -322,11 +322,16 @@ async function renderMixedOfflineAudio(
         bgmGain.gain.linearRampToValueAtTime(baseVol * 0.72, fadeInEnd);
 
         if (project.bgmDucking) {
-          // Compute adaptive speech threshold from 35th percentile of active energy
+          // Compute adaptive speech threshold & detect continuous music beds so BGM isn't crushed permanently
           const nonzero = Array.from(speechEnergyEnv).filter((v) => v > 0.006).sort((a, b) => a - b);
-          const speechThresh = nonzero.length > 0
-            ? Math.max(0.018, nonzero[Math.floor(nonzero.length * 0.35)] * 0.85)
-            : 0.025;
+          const p35 = nonzero.length > 0 ? nonzero[Math.floor(nonzero.length * 0.35)] : 0.025;
+          const p65 = nonzero.length > 0 ? nonzero[Math.floor(nonzero.length * 0.65)] : 0.04;
+          const p90 = nonzero.length > 0 ? nonzero[Math.floor(nonzero.length * 0.9)] : 0.06;
+          const hasContinuousBed = nonzero.length >= 6 && p90 > 0 && p35 / p90 > 0.65;
+          const speechThresh = hasContinuousBed
+            ? Math.max(0.022, p65 * 0.95)
+            : Math.max(0.018, p35 * 0.85);
+          const duckMult = hasContinuousBed ? 0.52 : 0.28;
           for (let b = 0; b < envLen; b++) {
             const t = b * envBucketSec;
             // Preserve smooth fade-in ramp at start and smooth fade-out ramp at end
@@ -334,8 +339,8 @@ async function renderMixedOfflineAudio(
             const slot = slots.find((s) => t >= s.seqStart && t < s.seqEnd);
             const isBumper = slot?.clip.category === 'bumper';
             const isSpeaking = !isBumper && speechEnergyEnv[b] >= speechThresh;
-            // Swell smoothly during pauses/b-roll (0.76x) & bumper (1.0x); duck firmly under speech (0.28x)
-            const mult = isBumper ? 1.0 : isSpeaking ? 0.28 : 0.76;
+            // Swell smoothly during pauses/b-roll (0.76x) & bumper (1.0x); duck proportionally under speech
+            const mult = isBumper ? 1.0 : isSpeaking ? duckMult : 0.76;
             const timeConstant = isSpeaking ? 0.06 : 0.22;
             bgmGain.gain.setTargetAtTime(baseVol * mult, t, timeConstant);
           }
@@ -596,7 +601,7 @@ export async function exportSequenceWebCodecsMp4({
           } catch {
             // Ignore seek edge error
           }
-          await waitVideoEvent(videoEl, 'seeked', 2200);
+          await waitVideoEvent(videoEl, 'seeked', 3500);
         }
       }
 
@@ -672,35 +677,17 @@ export async function exportSequenceWebCodecsMp4({
             }
           }
           if (!isBumperClip && activeFilterString !== 'none') ctx.filter = activeFilterString;
-          const maxHFactor = isBumperClip ? 1 : 0.94;
+          const maxHFactor = 1;
           const zoomFactor = isBumperClip ? 1 : Math.min(1.6, effZoom);
           const scale =
             Math.min(dims.width / videoEl.videoWidth, (dims.height * maxHFactor) / videoEl.videoHeight) *
             zoomFactor;
           const fw = videoEl.videoWidth * scale;
           const fh = videoEl.videoHeight * scale;
-          // Respect face-tracking focusX/focusY when zoomed on fit-blur clips
-          const fxPos = (dims.width - fw) * (zoomFactor > 1.01 ? dynPose.focusX : 0.5);
-          const fyPos = (dims.height - fh) * (zoomFactor > 1.01 ? dynPose.focusY : 0.5);
-          if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
-            ctx.save();
-            ctx.filter = 'none';
-            ctx.shadowColor = 'rgba(0,0,0,0.55)';
-            ctx.shadowBlur = Math.round(dims.width * 0.035);
-            ctx.shadowOffsetY = Math.round(dims.height * 0.008);
-            ctx.fillStyle = '#000000';
-            ctx.fillRect(fxPos, fyPos, fw, fh);
-            ctx.restore();
-          }
+          // Respect face-tracking focusX/focusY when zoomed on fit-blur clips (matches PreviewStage 1:1)
+          const fxPos = (dims.width - fw) * (zoomFactor > 1.01 && fw > dims.width ? dynPose.focusX : 0.5);
+          const fyPos = (dims.height - fh) * (zoomFactor > 1.01 && fh > dims.height ? dynPose.focusY : 0.5);
           ctx.drawImage(videoEl, fxPos, fyPos, fw, fh);
-          if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
-            ctx.save();
-            ctx.filter = 'none';
-            ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-            ctx.lineWidth = Math.max(1.5, Math.round(dims.width * 0.002));
-            ctx.strokeRect(fxPos, fyPos, fw, fh);
-            ctx.restore();
-          }
         } else {
           drawCover(
             ctx,

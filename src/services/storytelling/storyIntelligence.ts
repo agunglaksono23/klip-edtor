@@ -84,23 +84,28 @@ function trimCandidateMomentsToBudget(
     for (const { idx } of order) {
       if (excess <= 0.08) break;
       const m = mutable[idx];
-      const floorDur = m.narrativeRole === 'hook' || m.narrativeRole === 'climax' ? 2.6 : 1.5;
+      const floorDur = m.narrativeRole === 'hook' || m.narrativeRole === 'climax' ? 2.8 : 2.0;
       const curDur = Math.max(0.2, m.sourceEnd - m.sourceStart);
       const room = Math.max(0, curDur - floorDur);
       if (room <= 0.05) continue;
 
       const rawTargetEnd = m.sourceEnd - Math.min(room, excess);
       const analysis = analysisMap?.get(m.assetId);
-      const snappedEnd = snapEndToSafeBoundary({
-        sourceStart: m.sourceStart,
-        targetEnd: rawTargetEnd,
-        minEnd: m.sourceStart + floorDur,
-        maxEnd: m.sourceEnd,
-        transcriptRows: analysis?.transcriptRows,
-        silenceIntervals: analysis?.audio?.silenceIntervals,
-        searchBackSec: 2.0,
-        searchForwardSec: 0.75,
-      });
+      const hasBoundaries =
+        (analysis?.transcriptRows?.length ?? 0) > 0 ||
+        (analysis?.audio?.silenceIntervals?.length ?? 0) > 0;
+      const snappedEnd = hasBoundaries
+        ? snapEndToSafeBoundary({
+            sourceStart: m.sourceStart,
+            targetEnd: rawTargetEnd,
+            minEnd: m.sourceStart + floorDur,
+            maxEnd: m.sourceEnd,
+            transcriptRows: analysis?.transcriptRows,
+            silenceIntervals: analysis?.audio?.silenceIntervals,
+            searchBackSec: 2.0,
+            searchForwardSec: 0.75,
+          })
+        : Math.max(m.sourceStart + floorDur, rawTargetEnd);
       const reduced = Math.max(0, m.sourceEnd - snappedEnd);
       if (reduced > 0.05) {
         m.sourceEnd = Number(snappedEnd.toFixed(2));
@@ -160,10 +165,14 @@ function scoreStoryCandidate(
   if (roles.has('climax') || roles.has('reaction')) coherence += 14;
   if (body.length === 1) coherence -= 10;
 
-  // Dialogue completeness (prefers moments carrying real transcript lines)
-  const withTranscript = body.filter((m) => m.transcript.trim().length >= 8).length;
+  // Dialogue completeness (requires meaningful sentence length; penalizes untranscribed moments honestly)
+  const withTranscript = body.filter((m) => m.transcript.trim().split(/\s+/).filter(Boolean).length >= 3).length;
   const dialogueCompleteness =
-    body.length === 0 ? 30 : Math.round(Math.min(98, 52 + (withTranscript / body.length) * 46));
+    body.length === 0
+      ? 20
+      : withTranscript === 0
+        ? 30
+        : Math.round(Math.min(96, 32 + (withTranscript / body.length) * 64));
 
   // Context preservation (bonus when setup precedes climax/reaction)
   const setupIdx = body.findIndex((m) => m.narrativeRole === 'setup');
@@ -392,8 +401,12 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
 
   // Candidate 3: Chronological Narrative (preserves full natural conversational order)
   if (bodyPool.length > 0) {
+    const assetNameMap = new Map<string, string>();
+    analysisMap?.forEach((a, id) => assetNameMap.set(id, a.name));
     const chronological = [...bodyPool].sort((a, b) => {
-      const assetCmp = a.assetId.localeCompare(b.assetId);
+      const nameA = (assetNameMap.get(a.assetId) ?? a.assetId).toLowerCase();
+      const nameB = (assetNameMap.get(b.assetId) ?? b.assetId).toLowerCase();
+      const assetCmp = nameA.localeCompare(nameB, undefined, { numeric: true });
       return assetCmp !== 0 ? assetCmp : a.sourceStart - b.sourceStart;
     });
     const rawChrono = dedupeOverlappingMoments([...chronological.slice(0, 6), ...requiredBumperPool]);

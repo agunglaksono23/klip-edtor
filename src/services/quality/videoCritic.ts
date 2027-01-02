@@ -222,9 +222,16 @@ export async function critiqueRenderedVideo(
     }
   }
 
-  // 5. CTA & Hook keyword check
+  // 5. CTA & Hook keyword check (full phrase OR >=60% key-token overlap, matching briefEngine)
   if (constraints.requiredCta.trim()) {
-    const hasCtaText = fullCaption.toLowerCase().includes(constraints.requiredCta.toLowerCase().slice(0, 12));
+    const captionLower = fullCaption.toLowerCase();
+    const ctaTarget = constraints.requiredCta.trim().toLowerCase();
+    const ctaTokens = ctaTarget.split(/\s+/).filter((t) => t.length > 3);
+    const hasCtaText =
+      captionLower.includes(ctaTarget) ||
+      (ctaTokens.length > 0 &&
+        ctaTokens.filter((t) => captionLower.includes(t)).length >=
+          Math.max(2, Math.ceil(ctaTokens.length * 0.6)));
     const hasCtaCard = edl.direction.motionGraphics.showCtaEndCard && Boolean(edl.ctaBannerText.trim());
     if (!hasCtaText || !hasCtaCard) {
       findings.push(
@@ -533,7 +540,7 @@ export async function critiqueRenderedVideo(
         hookText: edl.hookText,
         caption: fullCaption,
         durationSec: effectiveDur,
-        framesBase64: renderResult.inspection.sampledFramesBase64.slice(0, 5),
+        framesBase64: renderResult.inspection.sampledFramesBase64.slice(0, 8),
       });
       if (aiFindings.length > 0) {
         criticProvenance = 'ai';
@@ -555,8 +562,22 @@ export async function critiqueRenderedVideo(
           });
         });
       }
-    } catch {
-      // Keep honest deterministic QC without claiming AI critique succeeded
+    } catch (criticErr) {
+      findings.push({
+        issueId: 'qc-ai-critic-unavailable',
+        status: 'WARNING',
+        severity: 'minor',
+        category: 'technical_integrity',
+        timestamp: null,
+        evidence: criticErr instanceof Error ? criticErr.message.slice(0, 120) : 'Endpoint kritik AI gagal merespons.',
+        explanation: 'Kritik visual AI tidak tersedia pada proses ini — penilaian memakai inspeksi teknis & aturan lokal saja.',
+        suggestedCorrection: 'Periksa koneksi atau konfigurasi GEMINI_API_KEY lalu ulangi QC bila diperlukan.',
+        affectedEDLItems: [],
+        confidence: 0.9,
+        mandatory: false,
+        source: 'deterministic',
+      });
+      criticProvenance = 'fallback';
     }
   }
 
@@ -580,6 +601,10 @@ export async function critiqueRenderedVideo(
 
   const bodyItems = edl.items.filter((i) => i.category !== 'bumper');
   const lastBodyItem = bodyItems[bodyItems.length - 1];
+  const hasHookRole = bodyItems.some((i) => i.narrativeRole === 'hook');
+  const hasSetupRole = bodyItems.some((i) => i.narrativeRole === 'setup');
+  const hasPayoffRole = bodyItems.some((i) => i.narrativeRole === 'reaction' || i.narrativeRole === 'climax');
+  const roleVarietyCount = (hasHookRole ? 1 : 0) + (hasSetupRole ? 1 : 0) + (hasPayoffRole ? 1 : 0);
   const hasCleanEnding =
     Boolean(lastBodyItem) &&
     (lastBodyItem.narrativeRole === 'climax' ||
@@ -589,16 +614,32 @@ export async function critiqueRenderedVideo(
   const endingScore = constraints.requireBumperEnding
     ? bumperIsLast
       ? 92
-      : 45
+      : 35
     : bumperIsLast || hasCleanEnding
-      ? 86
-      : 78;
+      ? 84
+      : 58;
+  const subRatio =
+    bodyItems.length === 0
+      ? 0
+      : Math.min(1, edl.subtitles.length / Math.max(2, Math.ceil(effectiveDur / 4)));
+  const durDeltaRatio =
+    constraints.idealDurationSec > 0
+      ? Math.abs(effectiveDur - constraints.idealDurationSec) / constraints.idealDurationSec
+      : 0;
   const creativeBreakdown = {
-    hook: hookScore,
-    storytelling: bodyItems.length >= 2 ? 82 : 68,
-    pacing: effectiveDur <= constraints.idealDurationSec + 8 ? 84 : 70,
-    emotionalEngagement: bodyItems.some((i) => i.narrativeRole === 'reaction' || i.narrativeRole === 'climax') ? 82 : 68,
-    clarity: edl.subtitles.length > 0 && overflowSubs.length === 0 ? 85 : edl.subtitles.length > 0 ? 72 : 65,
+    hook: edl.hookText.trim().length > 0 ? hookScore : Math.min(hookScore, 42),
+    storytelling:
+      bodyItems.length === 0
+        ? 0
+        : Math.min(92, 34 + roleVarietyCount * 16 + (bodyItems.length >= 2 ? 10 : 0)),
+    pacing: Math.max(35, Math.min(92, Math.round(90 - durDeltaRatio * 55))),
+    emotionalEngagement: hasPayoffRole ? 78 : bodyItems.length >= 2 ? 56 : 42,
+    clarity:
+      edl.subtitles.length === 0
+        ? 38
+        : overflowSubs.length === 0
+          ? Math.round(52 + subRatio * 40)
+          : Math.round(44 + subRatio * 26),
     ending: endingScore,
   };
   const creativeQualityScore = Math.round(

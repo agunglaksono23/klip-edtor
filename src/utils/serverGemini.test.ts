@@ -229,3 +229,54 @@ test('sanitizeScanResponse preserves scrubbed storyArc and briefCompliance entri
   assert.equal(comp[1].note, 'Cek ulang kalimat akhir');
   assert.equal(comp[2].status, 'met');
 });
+
+test('Audit: all AI_TASK_ROUTES fit inside Vercel 60s budget (primary + fallback <= 48s) and have fallbacks', async () => {
+  const { AI_TASK_ROUTES } = await import('../../api/_lib/aiProviderManager');
+  for (const [task, route] of Object.entries(AI_TASK_ROUTES)) {
+    assert.ok(route.fallbackModel, `Task ${task} should define a fallbackModel`);
+    const totalBudget = route.timeoutMs + (route.fallbackTimeoutMs ?? 0);
+    assert.ok(
+      totalBudget <= 48_000,
+      `Task ${task} combined timeout ${totalBudget}ms exceeds safe 48s Vercel budget`
+    );
+  }
+});
+
+test('Audit: mapGeminiError and classifyAIError map 404, 400, INVALID_JSON, and SDK status cleanly', async () => {
+  const { mapGeminiError } = await import('../../api/_lib/gemini');
+  const { classifyAIError } = await import('../../api/_lib/aiProviderManager');
+
+  assert.equal(mapGeminiError({ status: 404, message: 'NOT_FOUND model' }).status, 404);
+  assert.equal(mapGeminiError({ status: 400, message: 'INVALID_ARGUMENT' }).status, 400);
+  assert.equal(mapGeminiError(new Error('INVALID_JSON: unexpected')).status, 502);
+  assert.equal(mapGeminiError(new Error('AI_RESPONSE_EMPTY')).status, 502);
+  assert.equal(mapGeminiError(new Error('GEMINI_API_KEY_MISSING')).status, 503);
+  assert.equal(classifyAIError({ status: 429, message: 'busy' }), 'rate_limit');
+  assert.equal(classifyAIError({ status: 403, message: 'denied' }), 'auth');
+  assert.equal(classifyAIError(new Error('INVALID_JSON: bad')), 'invalid_json');
+});
+
+test('Audit: handlers reject oversized payloads cleanly with JSON 413 under Vercel 4.5MB limit', async () => {
+  const { handleScanAssets, handleAnalyzeBrief, handleCritiqueRender } = await import(
+    '../../api/_lib/handlers'
+  );
+
+  const bigScan = await handleScanAssets({
+    brief: { title: 'Test' },
+    assets: [{ id: 'a1', name: 'v.mp4', duration: 10, storyboard: 'A'.repeat(4_000_000) }],
+  });
+  assert.equal(bigScan.status, 413);
+
+  const bigAudio = await handleAnalyzeBrief({
+    brief: { title: 'Test' },
+    audioBase64: 'A'.repeat(3_900_000),
+    subtitleOnly: true,
+  });
+  assert.equal(bigAudio.status, 413);
+
+  const bigCritique = await handleCritiqueRender({
+    framesBase64: ['A'.repeat(4_000_000)],
+  });
+  assert.equal(bigCritique.status, 413);
+});
+

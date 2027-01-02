@@ -235,10 +235,17 @@ export async function analyzeAllAssets(
     async (asset): Promise<AssetAnalysisResult> => {
       throwIfAborted(opts.signal, 'analyzing_assets');
       const fingerprint = computeAssetFingerprint(asset);
+      const briefContextKey = `${(opts.brief.castList ?? []).map((c) => c.name).join(',')}|${(opts.brief.bannedWords ?? []).join(',')}`;
       const cached = getCachedAssetAnalysis(fingerprint);
       const cachedTranscript = opts.transcriptCache?.get(asset.id);
+      const cacheContextOk = !cached?.briefContextKey || cached.briefContextKey === briefContextKey;
 
-      if (cached && cached.status === 'analyzed' && (!opts.aiEnabled || cached.transcriptRows.length > 0 || cached.inferredCategory === 'bumper' || asset.kind === 'audio')) {
+      if (
+        cached &&
+        cacheContextOk &&
+        cached.status === 'analyzed' &&
+        (!opts.aiEnabled || cached.transcriptRows.length > 0 || cached.inferredCategory === 'bumper' || asset.kind === 'audio')
+      ) {
         doneCount++;
         opts.onProgress?.(doneCount, assets.length, asset.name, `Memakai cache analisa: ${asset.name}`, cached.provenance);
         return {
@@ -275,7 +282,10 @@ export async function analyzeAllAssets(
             : 'ai'
           : 'deterministic';
 
-      // Chunked Audio-First AI transcription (no 55s silent cutoff; skips bumpers & BGM)
+      const assetWarnings: string[] = [];
+      let failedChunks = 0;
+      let lastChunkErrMsg = '';
+      // Chunked Audio-First AI transcription (skips bumpers & BGM; reports truncation & errors honestly)
       if (
         opts.aiEnabled &&
         opts.transcribeClip &&
@@ -286,12 +296,19 @@ export async function analyzeAllAssets(
         transcriptRows.length === 0 &&
         typeof window !== 'undefined'
       ) {
+        const maxChunks = opts.maxAudioChunks ?? 8;
         const chunks = planAudioTranscriptionChunks(
           asset.duration,
           45,
           0.5,
-          opts.maxAudioChunks ?? 8
+          maxChunks
         );
+        const lastCoveredSec = chunks.length > 0 ? chunks[chunks.length - 1].end : 0;
+        if (asset.duration > lastCoveredSec + 5) {
+          assetWarnings.push(
+            `Transkripsi "${asset.name}" dibatasi hingga ~${Math.round(lastCoveredSec)} dtk dari total ${Math.round(asset.duration)} dtk.`
+          );
+        }
         const collected: RawTimedSubtitle[] = [];
         for (let ci = 0; ci < chunks.length; ci++) {
           throwIfAborted(opts.signal, 'analyzing_assets');
@@ -338,8 +355,14 @@ export async function analyzeAllAssets(
             }
           } catch (err) {
             if (err instanceof Error && err.name === 'AbortError') throw err;
-            // Partial chunk resilience: keep other chunks if one fails
+            failedChunks++;
+            lastChunkErrMsg = err instanceof Error ? err.message : 'kesalahan jaringan/server';
           }
+        }
+        if (failedChunks > 0) {
+          assetWarnings.push(
+            `Transkrip audio "${asset.name}" gagal pada ${failedChunks}/${chunks.length} segmen (${lastChunkErrMsg}).`
+          );
         }
 
         if (collected.length > 0) {
@@ -394,7 +417,9 @@ export async function analyzeAllAssets(
         transcriptSource,
         analyzedAt: Date.now(),
         provenance,
-        status: 'analyzed',
+        status: failedChunks > 0 && transcriptRows.length === 0 ? 'partial' : 'analyzed',
+        ...(assetWarnings.length > 0 ? { warnings: assetWarnings } : {}),
+        briefContextKey,
       };
 
       setCachedAssetAnalysis(result);
@@ -471,13 +496,15 @@ export async function prepareStoryboardBatchPayload(
     }
 
     const compact = remaining < 450_000;
+    const isPortrait = Boolean(v.width && v.height && v.height > v.width * 1.05);
     const peakMidpoints = peaks.map((p) => Number(((p.start + p.end) / 2).toFixed(1)));
     const board = await captureTimestampedStoryboard(
       v.objectUrl,
       v.duration,
       compact ? 4 : baseFrames,
-      compact ? 0.5 : baseQuality,
-      peakMidpoints
+      compact ? 0.55 : baseQuality,
+      peakMidpoints,
+      isPortrait
     );
 
     if (board && board.base64) {
