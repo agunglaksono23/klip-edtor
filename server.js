@@ -1411,7 +1411,7 @@ PANDUAN KLASIFIKASI ASSET:
 ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK \u2014 BERLAKU UNTUK SEMUA NICHE!):
 1. Baca timestamp kuning pada setiap tile contact sheet${transcriptHint ? " DAN timestamp dialog asli di atas" : ""}! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
 2. Buat 2\u20137 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep & SATU cerita utuh (isi field "selectedConcept" dan "storyArc"):
-   - Cut #1 WAJIB role="hook" durasi 2.5\u20134.5 detik! Ambil dari MOMEN PALING PANAS / ekspresi puncak / pertanyaan atau konflik utama. Pastikan kalimat pembuka UTUH!
+   - Cut #1 WAJIB role="hook" durasi 2.5\u20134.5 detik! WAJIB bandingkan SELURUH puncak_energi_audio DAN ekspresi visual di storyboard \u2014 JANGAN malas mengambil detik 0.0 jika ada konflik/tawa/teriakan/punchline yang lebih kuat di tengah atau akhir video! Gunakan teknik cold-open: lempar momen paling bikin penasaran di awal, dengan kalimat pembuka yang UTUH!
    - KOHERENSI VISUAL, RASIO & CERITA (WAJIB!):
      \u2022 KONSISTENSI ORIENTASI & TULANG PUNGGUNG: Jika satu asset utama sudah memuat alur cerita/dialog utuh >= 10\u201312 detik, JADIKAN SATU asset itu sebagai tulang punggung utama! JANGAN menyelipkan potongan 2 detik dari video berbeda orientasi (mis. 9:16 vertical teaser disambung mendadak ke 16:9 widescreen dialog) kecuali brief secara eksplisit meminta montage/reaksi terpisah!
      \u2022 JANGAN PERNAH melompat-lompat zig-zag antar adegan yang tidak nyambung (contoh SALAH: Lokasi A -> Lokasi B -> balik lagi ke Lokasi A!).
@@ -1434,7 +1434,11 @@ ATURAN WAJIB HOOK (anti bias & patuh brief!):
 
 PENTING LAINNYA:
 - Deteksi "hasBakedSubtitles" = true HANYA bila terlihat **subtitle dialog terbakar yang berganti-ganti mengikuti ucapan** di bagian tengah/bawah video. JANGAN tandai true hanya karena judul film, kartu promo, logo, tanggal tayang, atau watermark!
-- "editDirection": tentukan paket visual & audio paling pas dengan mood frame asli:
+- "editDirection": WAJIB selaraskan sound design (sfxPack & sfxVolume) serta transisi dengan ENERGI & MOOD AUDIO ASLI (bukan asal ramai!):
+  \u2022 Jika dialog padat/emosional/serius, turunkan sfxVolume ke 0.38\u20130.55 & pilih sfxPack "subtle" atau "podcast" agar suara pembicara tidak tertimpa SFX.
+  \u2022 Jika komedi/reaksi/viral cepat, gunakan "comedy" atau "hype" (sfxVolume 0.58\u20130.72) dan pastikan "bgmDucking": true.
+  \u2022 Jika ada adegan aksi/trailer gelap/horor, pakai "cinema" (sfxVolume 0.68\u20130.8).
+  \u2022 Panduan paket visual & audio:
   \u2022 Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", sfxVolume 0.8, letterboxBars true, cutShake true, vignetteIntensity 0.28, hookStyle "cinema-stack", hookFont "bebas".
   \u2022 Film komedi / keluarga / drama hangat / promosi bioskop -> preset "cinema-film", grade "cinema", transisi "film-burn" atau "crossfade", sfxPack "comedy" (jika komedi/lucu) atau "cinema", sfxVolume 0.72, letterboxBars false, cutShake false, vignetteIntensity 0.12, hookStyle "cinema-stack", hookFont "bebas".
   \u2022 Trailer aksi/epik gelap -> preset "cinema-film", grade "cinema", transisi "zoom-blur" atau "crossfade", sfxPack "cinema", sfxVolume 0.82, letterboxBars false, cutShake false, vignetteIntensity 0.18, hookStyle "cinema-stack", hookFont "bebas".
@@ -1661,7 +1665,7 @@ puncak_energi_audio: ${peaksText}`
         store: false,
         response_format: scanResponseFormat
       }),
-      55e3
+      65e3
     );
     rawText = proInteraction.output_text ?? "";
   } catch (err) {

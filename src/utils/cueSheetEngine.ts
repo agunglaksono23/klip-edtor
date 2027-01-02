@@ -153,21 +153,31 @@ export function buildFallbackHighlightCueSheet(
   let idx = 0;
 
   if (activePool.length > 0) {
-    // 1) Opening 3.5s HOOK segment starting cleanly at 0 (no jarring mid-word cut!)
+    // 1) Opening 3.5s HOOK segment — prefer highest-energy audio peak window when available, otherwise clean start at 0
     const hookSrc = activePool[0];
     const hookLen = Math.min(hookSrc.duration, Math.min(3.5, Math.max(2.0, bodyBudget * 0.16)));
+    const maybePeaks = (hookSrc as MediaAsset & { audioPeaks?: Array<{ start: number; end: number; score: number }> }).audioPeaks;
+    const bestPeak = Array.isArray(maybePeaks) && maybePeaks.length > 0
+      ? [...maybePeaks].sort((a, b) => (b.score || 0) - (a.score || 0))[0]
+      : null;
+    const hookStart = bestPeak && bestPeak.score >= 0.72 && hookSrc.duration > hookLen + 4
+      ? round1(Math.max(0, Math.min(hookSrc.duration - hookLen, bestPeak.start)))
+      : 0;
+    const hookEnd = round1(Math.min(hookSrc.duration, hookStart + hookLen));
 
     items.push({
       id: `cue-fb-${idx++}`,
       assetId: hookSrc.id,
       assetName: hookSrc.name,
-      startTime: 0,
-      endTime: round1(hookLen),
+      startTime: hookStart,
+      endTime: hookEnd,
       role: 'hook',
       label: 'Hook Pembuka',
-      reason: 'Opening bersih dari awal adegan dengan headline brief agar alur tidak terpotong.',
-      energy: 4,
-      zoom: 1,
+      reason: hookStart > 0
+        ? 'Dipilih otomatis dari puncak energi audio tertinggi sebagai cold-open hook.'
+        : 'Opening bersih dari awal adegan dengan headline brief agar alur tidak terpotong.',
+      energy: hookStart > 0 ? 5 : 4,
+      zoom: hookStart > 0 ? 1.08 : 1,
     });
 
     // 2) Continue sequentially without repeating or overlapping the same moment!
@@ -258,14 +268,53 @@ export function enforceCueSheetBudget(
     .filter((c) => c.role === 'bumper')
     .reduce((acc, c) => acc + Math.max(0.2, c.endTime - c.startTime), 0);
   const bodyItems = ordered.filter((c) => c.role !== 'bumper');
-  const bodyDur = Math.max(0.5, bodyItems.reduce((acc, c) => acc + Math.max(0.2, c.endTime - c.startTime), 0));
   const availBody = Math.max(2, maxD - bumperDur - 0.3);
-  const scale = Math.min(1, availBody / bodyDur);
 
-  return ordered.map((item) => {
+  // Compute mutable durations and trim lower-priority setup/other/low-energy cuts FIRST
+  // so hook and climax punchlines stay intact whenever budget allows.
+  const durs = ordered.map((item) => Math.max(0.6, item.endTime - item.startTime));
+  const totalBodyDur = () =>
+    ordered.reduce((acc, item, idx) => (item.role === 'bumper' ? acc : acc + durs[idx]), 0);
+
+  let excess = totalBodyDur() - availBody;
+  if (excess > 0.05) {
+    const rolePriority = (item: CueSheetItem) => {
+      if (item.role === 'setup') return 0;
+      if (item.role === 'reaction') return 1;
+      if (item.role === 'cta') return 2;
+      if (item.role === 'climax') return 3;
+      if (item.role === 'hook') return 4;
+      return 0;
+    };
+    const minLenFor = (item: CueSheetItem) => {
+      if (item.role === 'hook' || item.role === 'climax') return Math.min(durs[ordered.indexOf(item)], 2.8);
+      if (item.role === 'reaction' || item.role === 'cta') return Math.min(durs[ordered.indexOf(item)], 2.4);
+      return Math.min(durs[ordered.indexOf(item)], 2.0);
+    };
+
+    const candidates = bodyItems
+      .map((item) => ({ item, idx: ordered.indexOf(item) }))
+      .sort((a, b) => rolePriority(a.item) - rolePriority(b.item) || a.item.energy - b.item.energy);
+
+    for (const { item, idx } of candidates) {
+      if (excess <= 0.05) break;
+      const floor = minLenFor(item);
+      const room = Math.max(0, durs[idx] - floor);
+      if (room > 0) {
+        const take = Math.min(room, excess);
+        durs[idx] -= take;
+        excess -= take;
+      }
+    }
+  }
+
+  // Fallback proportional scale only if still over budget after trimming down to minimums
+  const remainingBody = totalBodyDur();
+  const scale = remainingBody > availBody + 0.05 ? Math.min(1, availBody / Math.max(0.5, remainingBody)) : 1;
+
+  return ordered.map((item, idx) => {
     if (item.role === 'bumper') return item;
-    const rawLen = Math.max(0.6, item.endTime - item.startTime);
-    const nextLen = Math.max(1.2, rawLen * scale);
+    const nextLen = Math.max(1.2, durs[idx] * scale);
     return {
       ...item,
       endTime: round1(item.startTime + nextLen),
@@ -383,7 +432,20 @@ export function sanitizeAiCueSheet(
   }
 
   // Group non-bumper cuts from the same source video together chronologically (anti-zigzag continuity!)
-  const continuous = enforceSceneContinuity(deduped);
+  // while protecting an intentional flash-forward cold-open hook at slot 0 (jumps forward from later peak).
+  const firstNonBumper = deduped.find((c) => c.role !== 'bumper');
+  const isFlashForwardHook =
+    firstNonBumper?.role === 'hook' &&
+    deduped.some(
+      (c) =>
+        c.id !== firstNonBumper.id &&
+        c.role !== 'bumper' &&
+        c.assetId === firstNonBumper.assetId &&
+        c.endTime < firstNonBumper.startTime
+    );
+  const continuous = isFlashForwardHook && firstNonBumper
+    ? [firstNonBumper, ...enforceSceneContinuity(deduped.filter((c) => c.id !== firstNonBumper.id))]
+    : enforceSceneContinuity(deduped);
 
   // Drop tiny orphan body slivers (< 1.8s) when we already have a rich multi-cut story (>= 12s body)
   const bodyAll = continuous.filter((c) => c.role !== 'bumper');
@@ -522,6 +584,17 @@ export function snapCueSheetToTranscriptBoundaries(
       endTime: round1(nextEnd),
     };
   });
+
+  // Prevent duplicate/echoing audio frames if transcript snapping pushed two adjacent cuts from same asset to overlap
+  for (let i = 1; i < snapped.length; i++) {
+    const prev = snapped[i - 1];
+    const cur = snapped[i];
+    if (prev.role !== 'bumper' && cur.role !== 'bumper' && prev.assetId === cur.assetId) {
+      if (cur.startTime < prev.endTime && cur.endTime > prev.endTime + 0.8) {
+        snapped[i] = { ...cur, startTime: round1(Math.min(cur.endTime - 0.8, prev.endTime)) };
+      }
+    }
+  }
 
   return enforceCueSheetBudget(snapped, brief);
 }

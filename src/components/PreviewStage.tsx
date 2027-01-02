@@ -57,7 +57,7 @@ import {
   playLiveSfx,
   resolveClimaxSfx,
   resolveCtaSfx,
-  resolveCutSfx,
+  resolveSmartCueSfx,
   unlockSfxAudio,
 } from '../utils/sfxEngine';
 import { sampleUniformEdgeColor } from '../utils/videoExporter';
@@ -421,7 +421,7 @@ export function PreviewStage({
 
       const sameSrc = v.getAttribute('data-src') === srcUrl;
       const applyTarget = () => {
-        if (typeof opts.speed === 'number') v.playbackRate = opts.speed || 1;
+        if (typeof opts.speed === 'number') { v.playbackRate = opts.speed || 1; (v as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true; }
         if (typeof opts.muted === 'boolean') v.muted = opts.muted;
         if (typeof opts.volume === 'number') v.volume = Math.max(0, Math.min(1, opts.volume));
 
@@ -520,7 +520,7 @@ export function PreviewStage({
     if (!v || !activeClip) return;
     v.muted = isMuted;
     v.volume = Math.max(0, Math.min(1, activeClip.volume));
-    v.playbackRate = activeClip.speed || 1;
+    v.playbackRate = activeClip.speed || 1; (v as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
   }, [isMuted, activeClip?.volume, activeClip?.speed, activeDeck]);
 
   useEffect(() => {
@@ -567,7 +567,7 @@ export function PreviewStage({
 
       if (curVid && curVid.getAttribute('data-src') === targetAsset.objectUrl) {
         // Same source file already loaded on active deck -> seek directly!
-        curVid.playbackRate = res.slot.clip.speed || 1;
+        curVid.playbackRate = res.slot.clip.speed || 1; (curVid as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
         curVid.muted = s.isMuted;
         curVid.volume = Math.max(0, Math.min(1, res.slot.clip.volume));
 
@@ -594,7 +594,7 @@ export function PreviewStage({
           curVid?.pause();
           standbyVid.muted = s.isMuted;
           standbyVid.volume = Math.max(0, Math.min(1, res.slot.clip.volume));
-          standbyVid.playbackRate = res.slot.clip.speed || 1;
+          standbyVid.playbackRate = res.slot.clip.speed || 1; (standbyVid as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
           try {
             standbyVid.currentTime = res.sourceTime;
           } catch {
@@ -742,7 +742,7 @@ export function PreviewStage({
             const isClimax = clip.category !== 'bumper' && clip.cueRole === 'climax' && cur.index > 0;
             const cutSfx = isClimax
               ? resolveClimaxSfx(s.project.sfxPack)
-              : resolveCutSfx(s.project.sfxPack, cur.index, clip.category === 'bumper');
+              : resolveSmartCueSfx(s.project.sfxPack, clip.cueRole, cur.index, clip.category === 'bumper');
             if (cutSfx) {
               playLiveSfx(cutSfx, s.project.sfxVolume ?? 0.72);
             }
@@ -791,7 +791,12 @@ export function PreviewStage({
             ? Math.max(0, Math.min(1, localOffset / cur.slot.effectiveDuration))
             : 0;
         const dynPose = resolveClipFocusAndZoomAtProgress(clip, clipProgress);
+        const isFitBlurBody = clip.fitMode === 'fit-blur' && clip.category !== 'bumper';
         vid.style.objectPosition = `${(dynPose.focusX * 100).toFixed(1)}% ${(dynPose.focusY * 100).toFixed(1)}%`;
+        vid.style.transformOrigin =
+          isFitBlurBody && dynPose.zoom > 1.01
+            ? `${(dynPose.focusX * 100).toFixed(1)}% ${(dynPose.focusY * 100).toFixed(1)}%`
+            : '50% 50%';
         const sx = clip.flipX ? -dynPose.zoom : dynPose.zoom;
         vid.style.transform =
           dynPose.zoom > 1.002 || clip.flipX
@@ -829,7 +834,7 @@ export function PreviewStage({
               vid.pause();
               standbyV.muted = s.isMuted;
               standbyV.volume = Math.max(0, Math.min(1, nextS.clip.volume));
-              standbyV.playbackRate = nextS.clip.speed || 1;
+              standbyV.playbackRate = nextS.clip.speed || 1; (standbyV as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
               if (Math.abs(standbyV.currentTime - nextS.clip.startTime) > 0.2) {
                 try {
                   standbyV.currentTime = nextS.clip.startTime;
@@ -1407,6 +1412,10 @@ export function PreviewStage({
                         ? `${Math.round(deckClip.focusX * 100)}% ${Math.round(deckClip.focusY * 100)}%`
                         : '50% 50%',
                       filter: deckIsBumper ? 'none' : activeFilterString,
+                      transformOrigin:
+                        !deckIsBumper && deckClip?.fitMode === 'fit-blur' && (deckClip.zoom ?? 1) > 1.01
+                          ? `${Math.round(deckClip.focusX * 100)}% ${Math.round(deckClip.focusY * 100)}%`
+                          : '50% 50%',
                       transform:
                         !deckIsBumper && deckClip && (deckClip.zoom > 1 || deckClip.flipX)
                           ? `translateZ(0) scale(${deckClip.flipX ? -deckClip.zoom : deckClip.zoom}, ${deckClip.zoom})`

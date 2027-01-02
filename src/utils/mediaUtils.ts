@@ -263,20 +263,20 @@ export function captureTimestampedStoryboard(
   url: string,
   durationHint: number,
   maxFrames?: number,
-  jpegQuality = 0.72,
+  jpegQuality = 0.78,
   peakTimestamps?: number[]
 ): Promise<StoryboardCapture | null> {
   return new Promise((resolve) => {
     const safeDur = Number.isFinite(durationHint) && durationHint > 0.6 ? durationHint : 4;
     const count = maxFrames
-      ? Math.max(2, Math.min(12, maxFrames))
-      : safeDur >= 65
-        ? 12
-        : safeDur >= 35
-          ? 9
-          : safeDur >= 15
-            ? 6
-            : 4;
+      ? Math.max(2, Math.min(16, maxFrames))
+      : safeDur >= 50
+        ? 16
+        : safeDur >= 30
+          ? 12
+          : safeDur >= 12
+            ? 9
+            : 6;
     const cols = count >= 10 ? 4 : count >= 6 ? 3 : 2;
     const rows = Math.ceil(count / cols);
 
@@ -308,8 +308,8 @@ export function captureTimestampedStoryboard(
     }
     const targets = merged.sort((a, b) => a - b).slice(0, count);
 
-    const tileW = cols === 4 ? 260 : cols === 3 ? 280 : 320;
-    const tileH = 176;
+    const tileW = cols === 4 ? 340 : cols === 3 ? 400 : 440;
+    const tileH = cols === 4 ? 212 : cols === 3 ? 240 : 264;
     const sheet = document.createElement('canvas');
     sheet.width = cols * tileW;
     sheet.height = rows * tileH;
@@ -345,7 +345,7 @@ export function captureTimestampedStoryboard(
         return;
       }
       try {
-        const clampedQ = Math.max(0.4, Math.min(0.85, jpegQuality));
+        const clampedQ = Math.max(0.45, Math.min(0.88, jpegQuality));
         const dataUrl = sheet.toDataURL('image/jpeg', clampedQ);
         const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
         resolve(
@@ -395,14 +395,17 @@ export function captureTimestampedStoryboard(
           sctx.strokeRect(x + 0.5, y + 0.5, tileW - 1, tileH - 1);
 
           const stamp = fmtShortStamp(targets[idx]);
-          sctx.font = 'bold 14px monospace';
+          sctx.font = 'bold 13px monospace';
           const tw = sctx.measureText(stamp).width;
-          sctx.fillStyle = 'rgba(0,0,0,0.84)';
-          sctx.fillRect(x + 6, y + 6, tw + 12, 22);
+          // Place timestamp pill in bottom-right corner so faces/logos at top stay unobstructed
+          const px = x + tileW - tw - 16;
+          const py = y + tileH - 26;
+          sctx.fillStyle = 'rgba(0,0,0,0.78)';
+          sctx.fillRect(px, py, tw + 10, 20);
           sctx.fillStyle = '#FFD93D';
           sctx.textAlign = 'left';
           sctx.textBaseline = 'middle';
-          sctx.fillText(stamp, x + 12, y + 17);
+          sctx.fillText(stamp, px + 5, py + 10);
           captured++;
         }
       } catch {

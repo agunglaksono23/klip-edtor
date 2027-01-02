@@ -8,20 +8,21 @@ import {
   resolvePreBumperCtaWindow,
 } from './briefEngine';
 import {
-  computeBgmDuckMultiplier,
   computeColorFilterString,
   computeTransitionFrameFx,
 } from './viralStyles';
 import {
   resolveClimaxSfx,
   resolveCtaSfx,
-  resolveCutSfx,
+  resolveSmartCueSfx,
   triggerSfxOnContext,
 } from './sfxEngine';
 import { computeLoudnessMakeupGain } from './audioTools';
 import {
   drawCover,
+  drawFilmGrainOverlay,
   drawOverlays,
+  drawRealGlitchOverlay,
   sampleUniformEdgeColor,
   type ExportProgress,
   type ExportResult,
@@ -29,8 +30,9 @@ import {
 
 const SAMPLE_RATE = 48000;
 const CHANNELS = 2;
+const AUDIO_BITRATE = 192_000;
 
-export async function isWebCodecsMp4Supported(width = 720, height = 1280): Promise<boolean> {
+export async function isWebCodecsMp4Supported(width = 1080, height = 1920): Promise<boolean> {
   if (
     typeof VideoEncoder === 'undefined' ||
     typeof AudioEncoder === 'undefined' ||
@@ -41,13 +43,13 @@ export async function isWebCodecsMp4Supported(width = 720, height = 1280): Promi
     return false;
   }
   try {
-    const vSupport = await pickVideoEncoderConfig(width, height, 30, 4_000_000);
+    const vSupport = await pickVideoEncoderConfig(width, height, 30, 10_000_000);
     if (!vSupport) return false;
     const aSupport = await AudioEncoder.isConfigSupported({
       codec: 'mp4a.40.2',
       sampleRate: SAMPLE_RATE,
       numberOfChannels: CHANNELS,
-      bitrate: 128_000,
+      bitrate: AUDIO_BITRATE,
     });
     return Boolean(aSupport.supported);
   } catch {
@@ -61,21 +63,37 @@ async function pickVideoEncoderConfig(
   framerate: number,
   bitrate: number
 ): Promise<VideoEncoderConfig | null> {
+  // Prefer High Profile Level 4.2/4.0 for crisp 1080p60/30 with CABAC & B-frames
   const candidates = ['avc1.64002a', 'avc1.640028', 'avc1.4d002a', 'avc1.4d0028', 'avc1.42001f'];
   for (const codec of candidates) {
-    try {
-      const cfg: VideoEncoderConfig = {
+    // Try quality-focused VBR config first, then basic config if browser rejects hints
+    const variants: VideoEncoderConfig[] = [
+      {
+        codec,
+        width,
+        height,
+        framerate,
+        bitrate,
+        bitrateMode: 'variable',
+        latencyMode: 'quality',
+        avc: { format: 'avc' },
+      },
+      {
         codec,
         width,
         height,
         framerate,
         bitrate,
         avc: { format: 'avc' },
-      };
-      const res = await VideoEncoder.isConfigSupported(cfg);
-      if (res.supported) return res.config ?? cfg;
-    } catch {
-      // Try next profile
+      },
+    ];
+    for (const cfg of variants) {
+      try {
+        const res = await VideoEncoder.isConfigSupported(cfg);
+        if (res.supported) return res.config ?? cfg;
+      } catch {
+        // Try next variant
+      }
     }
   }
   return null;
@@ -107,15 +125,49 @@ async function renderMixedOfflineAudio(
   const frameCount = Math.max(1, Math.ceil(totalDuration * SAMPLE_RATE));
   const offline = new OfflineAudioContext(CHANNELS, frameCount, SAMPLE_RATE);
 
+  // True-peak brickwall-like master limiter (prevents distortion on loud yells + bass hits)
   const masterLimiter = offline.createDynamicsCompressor();
-  masterLimiter.threshold.value = -6;
-  masterLimiter.knee.value = 12;
-  masterLimiter.ratio.value = 6;
-  masterLimiter.attack.value = 0.005;
-  masterLimiter.release.value = 0.12;
+  masterLimiter.threshold.value = -2.0;
+  masterLimiter.knee.value = 0;
+  masterLimiter.ratio.value = 20;
+  masterLimiter.attack.value = 0.002;
+  masterLimiter.release.value = 0.08;
   masterLimiter.connect(offline.destination);
+
+  // Broadcast vocal clarity chain for spoken body clips:
+  // highpass 95Hz (cut rumble) -> low-mid cut -1.5dB @ 280Hz (cut mud) ->
+  // presence +2.5dB @ 2.8kHz (crisp Indonesian consonants) -> gentle vocal leveling compressor
+  const vocalHp = offline.createBiquadFilter();
+  vocalHp.type = 'highpass';
+  vocalHp.frequency.value = 95;
+  vocalHp.Q.value = 0.7;
+
+  const vocalMudCut = offline.createBiquadFilter();
+  vocalMudCut.type = 'peaking';
+  vocalMudCut.frequency.value = 280;
+  vocalMudCut.Q.value = 1.0;
+  vocalMudCut.gain.value = -1.5;
+
+  const vocalPresence = offline.createBiquadFilter();
+  vocalPresence.type = 'peaking';
+  vocalPresence.frequency.value = 2800;
+  vocalPresence.Q.value = 0.9;
+  vocalPresence.gain.value = 2.5;
+
+  const vocalComp = offline.createDynamicsCompressor();
+  vocalComp.threshold.value = -16;
+  vocalComp.knee.value = 8;
+  vocalComp.ratio.value = 2.8;
+  vocalComp.attack.value = 0.008;
+  vocalComp.release.value = 0.14;
+
+  vocalHp.connect(vocalMudCut);
+  vocalMudCut.connect(vocalPresence);
+  vocalPresence.connect(vocalComp);
+  vocalComp.connect(masterLimiter);
+
   const sfxBus = offline.createGain();
-  sfxBus.gain.value = 1.25;
+  sfxBus.gain.value = 1.05;
   sfxBus.connect(masterLimiter);
 
   const decodedCache = new Map<string, AudioBuffer | null>();
@@ -132,10 +184,16 @@ async function renderMixedOfflineAudio(
     }
   };
 
+  // Track 100ms speech activity buckets across sequence timeline for real sidechain BGM ducking
+  const envBucketSec = 0.1;
+  const envLen = Math.max(1, Math.ceil(totalDuration / envBucketSec));
+  const speechEnergyEnv = new Float32Array(envLen);
+
   // Clip audio slices
   for (let i = 0; i < slots.length; i++) {
     const slot = slots[i];
     const clip = slot.clip;
+    const isBumper = clip.category === 'bumper';
     const asset = assetMap.get(clip.assetId);
     if (!asset || clip.volume <= 0.001) continue;
     const buf = await getDecoded(asset);
@@ -145,45 +203,63 @@ async function renderMixedOfflineAudio(
     const srcDur = Math.max(0, Math.min(buf.duration - srcStart, clip.endTime - clip.startTime));
     if (srcDur < 0.05) continue;
 
+    const chCount = Math.max(1, buf.numberOfChannels);
+    const channels: Float32Array[] = [];
+    for (let c = 0; c < chCount; c++) {
+      channels.push(buf.getChannelData(c));
+    }
+
     let loudGain = 1;
-    if (normalizeLoudness) {
-      const chCount = Math.max(1, buf.numberOfChannels);
-      const channels: Float32Array[] = [];
-      for (let c = 0; c < chCount; c++) {
-        channels.push(buf.getChannelData(c));
-      }
-      const sIdx = Math.floor(srcStart * buf.sampleRate);
-      const eIdx = Math.min(channels[0].length, Math.floor((srcStart + srcDur) * buf.sampleRate));
-      const win = Math.max(1, Math.floor(buf.sampleRate * 0.1));
-      const rmsList: number[] = [];
-      for (let p = sIdx; p < eIdx; p += win) {
-        let sum = 0;
-        let cnt = 0;
-        const lim = Math.min(eIdx, p + win);
-        for (let k = p; k < lim; k += 4) {
-          let sample = 0;
-          for (let c = 0; c < chCount; c++) {
-            sample += channels[c][k];
-          }
-          sample /= chCount;
-          sum += sample * sample;
-          cnt++;
+    const sIdx = Math.floor(srcStart * buf.sampleRate);
+    const eIdx = Math.min(channels[0].length, Math.floor((srcStart + srcDur) * buf.sampleRate));
+    const win = Math.max(1, Math.floor(buf.sampleRate * envBucketSec));
+    const rmsList: number[] = [];
+    let clipPeak = 0.001;
+    const speed = clip.speed || 1;
+    for (let p = sIdx; p < eIdx; p += win) {
+      let sum = 0;
+      let cnt = 0;
+      const lim = Math.min(eIdx, p + win);
+      for (let k = p; k < lim; k += 4) {
+        let sample = 0;
+        for (let c = 0; c < chCount; c++) {
+          sample += channels[c][k];
         }
-        if (cnt > 0) rmsList.push(Math.sqrt(sum / cnt));
+        sample /= chCount;
+        const absS = Math.abs(sample);
+        if (absS > clipPeak) clipPeak = absS;
+        sum += sample * sample;
+        cnt++;
       }
-      loudGain = computeLoudnessMakeupGain(rmsList, -14);
+      if (cnt > 0) {
+        const rms = Math.sqrt(sum / cnt);
+        rmsList.push(rms);
+        if (!isBumper) {
+          const srcOffsetSec = (p - sIdx) / buf.sampleRate;
+          const seqPos = slot.seqStart + srcOffsetSec / speed;
+          const bucket = Math.min(envLen - 1, Math.max(0, Math.floor(seqPos / envBucketSec)));
+          if (rms > speechEnergyEnv[bucket]) speechEnergyEnv[bucket] = rms;
+        }
+      }
+    }
+
+    if (normalizeLoudness) {
+      // Relative-gated target near -14 dBFS with peak headroom safety so loud laughs never smash limiter
+      const rawGain = computeLoudnessMakeupGain(rmsList, -14, 2.2, 0.45);
+      const peakSafeMax = 0.94 / clipPeak;
+      loudGain = Math.min(rawGain, Math.max(0.5, peakSafeMax));
     }
 
     const srcNode = offline.createBufferSource();
     srcNode.buffer = buf;
-    srcNode.playbackRate.value = clip.speed || 1;
+    srcNode.playbackRate.value = speed;
     const gain = offline.createGain();
-    const targetGain = Math.max(0, Math.min(2.4, clip.volume * loudGain));
-    const fadeIn = Math.min(0.025, slot.effectiveDuration * 0.15);
-    const fadeOut = Math.min(0.032, slot.effectiveDuration * 0.18);
+    const targetGain = Math.max(0, Math.min(2.2, clip.volume * loudGain));
+    const fadeIn = Math.min(0.032, slot.effectiveDuration * 0.16);
+    const fadeOut = Math.min(0.04, slot.effectiveDuration * 0.2);
     const segStart = Math.max(0, slot.seqStart);
     const segEnd = segStart + slot.effectiveDuration;
-    if (slot.effectiveDuration > 0.12) {
+    if (slot.effectiveDuration > 0.14) {
       gain.gain.setValueAtTime(0.0001, segStart);
       gain.gain.linearRampToValueAtTime(targetGain, segStart + fadeIn);
       gain.gain.setValueAtTime(targetGain, Math.max(segStart + fadeIn, segEnd - fadeOut));
@@ -192,14 +268,15 @@ async function renderMixedOfflineAudio(
       gain.gain.setValueAtTime(targetGain, segStart);
     }
     srcNode.connect(gain);
-    gain.connect(masterLimiter);
+    // Route dialogue through vocal polish chain; keep official bumpers untouched/flat
+    gain.connect(isBumper ? masterLimiter : vocalHp);
     srcNode.start(segStart, srcStart, srcDur);
 
-    // Cut SFX scheduled at exact cut boundary
-    const isClimax = clip.category !== 'bumper' && clip.cueRole === 'climax' && i > 0;
+    // Intelligent role-based & varied SFX scheduled precisely at cut boundary
+    const isClimax = !isBumper && clip.cueRole === 'climax' && i > 0;
     const cutSfx = isClimax
       ? resolveClimaxSfx(project.sfxPack)
-      : resolveCutSfx(project.sfxPack, i, clip.category === 'bumper');
+      : resolveSmartCueSfx(project.sfxPack, clip.cueRole, i, isBumper);
     if (cutSfx && (project.sfxVolume ?? 0.72) > 0.01) {
       try {
         triggerSfxOnContext(offline, sfxBus, cutSfx, project.sfxVolume ?? 0.72, slot.seqStart);
@@ -228,7 +305,7 @@ async function renderMixedOfflineAudio(
     }
   }
 
-  // BGM bed with ducking envelope + smooth ending fade-out
+  // BGM bed with REAL speech-activity dynamic sidechain ducking + smooth ending fade-out
   if (project.bgmAssetId && project.bgmVolume > 0.001) {
     const bgmAsset = assetMap.get(project.bgmAssetId);
     if (bgmAsset) {
@@ -239,14 +316,35 @@ async function renderMixedOfflineAudio(
         bgmSrc.loop = true;
         const bgmGain = offline.createGain();
         const baseVol = Math.max(0, Math.min(1, project.bgmVolume));
+        const fadeInEnd = Math.min(0.32, totalDuration * 0.2);
+        const fadeOutStart = totalDuration > 1.2 ? Math.max(fadeInEnd + 0.1, totalDuration - 0.9) : totalDuration;
         bgmGain.gain.setValueAtTime(0.0001, 0);
-        bgmGain.gain.linearRampToValueAtTime(baseVol, Math.min(0.35, totalDuration * 0.2));
-        slots.forEach((slot) => {
-          const mult = computeBgmDuckMultiplier(project.bgmDucking, slot.clip.category === 'bumper');
-          bgmGain.gain.setTargetAtTime(baseVol * mult, Math.max(0, slot.seqStart), 0.12);
-        });
+        bgmGain.gain.linearRampToValueAtTime(baseVol * 0.72, fadeInEnd);
+
+        if (project.bgmDucking) {
+          // Compute adaptive speech threshold from 35th percentile of active energy
+          const nonzero = Array.from(speechEnergyEnv).filter((v) => v > 0.006).sort((a, b) => a - b);
+          const speechThresh = nonzero.length > 0
+            ? Math.max(0.018, nonzero[Math.floor(nonzero.length * 0.35)] * 0.85)
+            : 0.025;
+          for (let b = 0; b < envLen; b++) {
+            const t = b * envBucketSec;
+            // Preserve smooth fade-in ramp at start and smooth fade-out ramp at end
+            if (t < fadeInEnd || t >= fadeOutStart) continue;
+            const slot = slots.find((s) => t >= s.seqStart && t < s.seqEnd);
+            const isBumper = slot?.clip.category === 'bumper';
+            const isSpeaking = !isBumper && speechEnergyEnv[b] >= speechThresh;
+            // Swell smoothly during pauses/b-roll (0.76x) & bumper (1.0x); duck firmly under speech (0.28x)
+            const mult = isBumper ? 1.0 : isSpeaking ? 0.28 : 0.76;
+            const timeConstant = isSpeaking ? 0.06 : 0.22;
+            bgmGain.gain.setTargetAtTime(baseVol * mult, t, timeConstant);
+          }
+        } else {
+          bgmGain.gain.setValueAtTime(baseVol, fadeInEnd);
+        }
+
         if (totalDuration > 1.2) {
-          bgmGain.gain.setValueAtTime(baseVol * 0.6, Math.max(0.4, totalDuration - 0.8));
+          bgmGain.gain.setTargetAtTime(baseVol * 0.45, fadeOutStart, 0.15);
           bgmGain.gain.linearRampToValueAtTime(0.0001, totalDuration);
         }
         bgmSrc.connect(bgmGain);
@@ -265,13 +363,15 @@ async function renderMixedOfflineAudio(
 
 /**
  * Deterministic frame-by-frame WebCodecs H.264 + AAC MP4 exporter via mp4-muxer.
- * Yields crisp constant-framerate MP4 with faststart metadata and sample-accurate
- * normalized audio, independent of browser MediaRecorder quirks.
+ * Yields crisp constant-framerate MP4 (30 or 60 fps, up to 16 Mbps H.264 High Profile,
+ * 192 kbps AAC) with broadcast vocal polish, real dynamic sidechain BGM ducking,
+ * and faststart metadata.
  */
 export async function exportSequenceWebCodecsMp4({
   project,
   assets,
   resolution,
+  fps = 30,
   normalizeLoudness = true,
   previewCanvas,
   shouldCancel,
@@ -280,6 +380,7 @@ export async function exportSequenceWebCodecsMp4({
   project: SequenceProject;
   assets: MediaAsset[];
   resolution: 720 | 1080;
+  fps?: 30 | 60;
   normalizeLoudness?: boolean;
   previewCanvas?: HTMLCanvasElement | null;
   shouldCancel: () => boolean;
@@ -290,9 +391,15 @@ export async function exportSequenceWebCodecsMp4({
   }
 
   const dims = getCanvasDimensions(project.aspectRatio, resolution);
-  const fps = 30;
   const totalDuration = getSequenceDuration(project.clips);
-  const bitrate = resolution === 1080 ? 6_500_000 : 3_800_000;
+  const bitrate =
+    resolution === 1080
+      ? fps === 60
+        ? 16_000_000
+        : 12_000_000
+      : fps === 60
+        ? 8_000_000
+        : 6_000_000;
 
   const videoConfig = await pickVideoEncoderConfig(dims.width, dims.height, fps, bitrate);
   if (!videoConfig) {
@@ -302,7 +409,7 @@ export async function exportSequenceWebCodecsMp4({
     codec: 'mp4a.40.2',
     sampleRate: SAMPLE_RATE,
     numberOfChannels: CHANNELS,
-    bitrate: 128_000,
+    bitrate: AUDIO_BITRATE,
   });
   if (!aCheck.supported) {
     throw new Error('WEBCODECS_UNSUPPORTED');
@@ -337,7 +444,7 @@ export async function exportSequenceWebCodecsMp4({
     codec: 'mp4a.40.2',
     sampleRate: SAMPLE_RATE,
     numberOfChannels: CHANNELS,
-    bitrate: 128_000,
+    bitrate: AUDIO_BITRATE,
   });
 
   const safeCloseEncoders = () => {
@@ -353,7 +460,7 @@ export async function exportSequenceWebCodecsMp4({
     }
   };
 
-  // 1. Offline mix & normalize audio first (super fast, sample-accurate!)
+  // 1. Offline mix, vocal polish, dynamic ducking & true-peak limit first
   const mixedAudio = await renderMixedOfflineAudio(project, assets, totalDuration, normalizeLoudness);
   const chunkFrames = 1024;
   for (let offset = 0; offset < mixedAudio.length; offset += chunkFrames) {
@@ -381,6 +488,11 @@ export async function exportSequenceWebCodecsMp4({
     });
     audioEncoder.encode(audioData);
     audioData.close();
+
+    // Audio encoder backpressure guard for long videos
+    while (audioEncoder.encodeQueueSize > 16 && !shouldCancel()) {
+      await new Promise((r) => setTimeout(r, 4));
+    }
   }
 
   // 2. Deterministic frame-by-frame canvas render
@@ -389,11 +501,15 @@ export async function exportSequenceWebCodecsMp4({
   canvas.height = dims.height;
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Gagal membuat canvas export.');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   const blurCanvas = document.createElement('canvas');
   blurCanvas.width = 160;
   blurCanvas.height = Math.max(90, Math.round((160 * dims.height) / dims.width));
   const blurCtx = blurCanvas.getContext('2d');
+
+  const glitchScratch = document.createElement('canvas');
 
   const prevFrameCanvas = document.createElement('canvas');
   prevFrameCanvas.width = dims.width;
@@ -461,23 +577,26 @@ export async function exportSequenceWebCodecsMp4({
       const isBumperClip = clip.category === 'bumper';
 
       if (asset) {
+        let justLoaded = false;
         if (loadedAssetId !== asset.id) {
           videoEl.src = asset.objectUrl;
           videoEl.load();
           await waitVideoEvent(videoEl, 'loadeddata', 6000);
           loadedAssetId = asset.id;
+          justLoaded = true;
         }
         const targetSrcTime = Math.max(
           0,
           Math.min(Math.max(0, asset.duration - 0.04), clip.startTime + localOffset * (clip.speed || 1))
         );
-        if (Math.abs(videoEl.currentTime - targetSrcTime) > 0.015) {
+        const seekTol = Math.max(0.004, (clip.speed || 1) / (fps * 3));
+        if (justLoaded || Math.abs(videoEl.currentTime - targetSrcTime) > seekTol) {
           try {
             videoEl.currentTime = targetSrcTime;
           } catch {
             // Ignore seek edge error
           }
-          await waitVideoEvent(videoEl, 'seeked', 1500);
+          await waitVideoEvent(videoEl, 'seeked', 2200);
         }
       }
 
@@ -560,8 +679,9 @@ export async function exportSequenceWebCodecsMp4({
             zoomFactor;
           const fw = videoEl.videoWidth * scale;
           const fh = videoEl.videoHeight * scale;
-          const fxPos = (dims.width - fw) / 2;
-          const fyPos = (dims.height - fh) / 2;
+          // Respect face-tracking focusX/focusY when zoomed on fit-blur clips
+          const fxPos = (dims.width - fw) * (zoomFactor > 1.01 ? dynPose.focusX : 0.5);
+          const fyPos = (dims.height - fh) * (zoomFactor > 1.01 ? dynPose.focusY : 0.5);
           if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
             ctx.save();
             ctx.filter = 'none';
@@ -596,11 +716,21 @@ export async function exportSequenceWebCodecsMp4({
         ctx.filter = 'none';
       }
 
+      // Crossfade previous CLEAN frame BEFORE vignette/letterbox/grain/glitch/burn (zero double-grading!)
       if (hasPrevFrame && fx.crossfadeAlpha > 0.01) {
         ctx.save();
         ctx.globalAlpha = fx.crossfadeAlpha;
         ctx.drawImage(prevFrameCanvas, 0, 0, dims.width, dims.height);
         ctx.restore();
+      }
+
+      const nextSeqTime = (f + 1) / fps;
+      const isSlotBoundary =
+        f === totalFrames - 1 ||
+        slots.findIndex((s) => nextSeqTime >= s.seqStart && nextSeqTime < s.seqEnd) !== slotIdx;
+      if (prevFrameCtx && (isSlotBoundary || localOffset >= Math.max(0, slot.effectiveDuration - 0.08))) {
+        prevFrameCtx.drawImage(canvas, 0, 0);
+        hasPrevFrame = true;
       }
 
       if (!isBumperClip && cachedVignette) {
@@ -615,42 +745,14 @@ export async function exportSequenceWebCodecsMp4({
         ctx.fillRect(0, dims.height - barH, dims.width, barH);
       }
 
-      // Subtle procedural film grain overlay (matches PreviewStage & videoExporter)
+      // Authentic soft tileable monochrome film grain overlay (matches PreviewStage)
       if (!isBumperClip && filmGrainAlpha > 0.01) {
-        ctx.save();
-        ctx.globalAlpha = filmGrainAlpha * 0.45;
-        ctx.fillStyle = '#FFFFFF';
-        const step = Math.max(4, Math.round(dims.width / 120));
-        const seed = Math.floor(seqTime * 24);
-        for (let gy = 0; gy < dims.height; gy += step * 2) {
-          for (let gx = (seed * 7 + gy) % step; gx < dims.width; gx += step * 3) {
-            if (((gx * 13 + gy * 31 + seed * 17) & 7) === 0) {
-              ctx.fillRect(gx, gy, 2, 2);
-            }
-          }
-        }
-        ctx.restore();
+        drawFilmGrainOverlay(ctx, dims.width, dims.height, filmGrainAlpha, seqTime);
       }
 
-      // Realistic RGB chromatic split + scanline glitch on cut (matches videoExporter.ts)
+      // Real horizontal slice displacement + chromatic fringe glitch on cut
       if (fx.glitchStrength > 0.02) {
-        ctx.save();
-        ctx.globalCompositeOperation = 'screen';
-        ctx.globalAlpha = Math.min(0.68, fx.glitchStrength * 0.72);
-        const sliceShift = Math.round(fx.glitchStrength * dims.width * 0.022);
-        const bands = [
-          { y: 0.18, h: 0.026, color: '#22D3EE', dx: sliceShift },
-          { y: 0.21, h: 0.008, color: '#FFFFFF', dx: -sliceShift },
-          { y: 0.44, h: 0.018, color: '#FF3B6B', dx: sliceShift * 0.7 },
-          { y: 0.63, h: 0.030, color: '#EF4444', dx: -sliceShift },
-          { y: 0.79, h: 0.014, color: '#22D3EE', dx: sliceShift * 0.5 },
-        ];
-        for (const b of bands) {
-          ctx.fillStyle = b.color;
-          const by = Math.round(dims.height * (b.y + ((fx.glitchStrength * 0.07) % 0.05)));
-          ctx.fillRect(b.dx, by, dims.width, Math.max(2, Math.round(dims.height * b.h)));
-        }
-        ctx.restore();
+        drawRealGlitchOverlay(ctx, canvas, glitchScratch, dims.width, dims.height, fx.glitchStrength);
       }
 
       // Warm amber/orange Film Burn light-leak transition
@@ -673,15 +775,6 @@ export async function exportSequenceWebCodecsMp4({
         ctx.fillStyle = burnGrad;
         ctx.fillRect(0, 0, dims.width, dims.height);
         ctx.restore();
-      }
-
-      const nextSeqTime = (f + 1) / fps;
-      const isSlotBoundary =
-        f === totalFrames - 1 ||
-        slots.findIndex((s) => nextSeqTime >= s.seqStart && nextSeqTime < s.seqEnd) !== slotIdx;
-      if (prevFrameCtx && (isSlotBoundary || localOffset >= Math.max(0, slot.effectiveDuration - 0.08))) {
-        prevFrameCtx.drawImage(canvas, 0, 0);
-        hasPrevFrame = true;
       }
 
       drawOverlays(ctx, dims.width, dims.height, project, clip, seqTime, totalDuration, {
@@ -720,7 +813,7 @@ export async function exportSequenceWebCodecsMp4({
       frame.close();
       renderedFrames++;
 
-      // Backpressure guard so memory stays flat on long 1080p renders
+      // Backpressure guard so memory stays flat on long 1080p60 renders
       while (videoEncoder.encodeQueueSize > 8 && !shouldCancel()) {
         await new Promise((r) => setTimeout(r, 8));
       }

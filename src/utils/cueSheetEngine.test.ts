@@ -307,3 +307,43 @@ test('snapCueSheetToTranscriptBoundaries extends mid-sentence end cuts to finish
   assert.equal(snapped[0].endTime, 7.7);
 });
 
+test('enforceCueSheetBudget trims lower-priority setup cuts before shortening hook or climax punchlines', () => {
+  const budgetBrief = { ...BASE_BRIEF, maxDuration: 18 };
+  const trimmed = enforceCueSheetBudget(
+    [
+      { id: 'c1', assetId: 'v1', assetName: 'a.mp4', startTime: 10, endTime: 14, role: 'hook', label: 'H', reason: '', energy: 5, zoom: 1.1 },
+      { id: 'c2', assetId: 'v1', assetName: 'a.mp4', startTime: 0, endTime: 9, role: 'setup', label: 'S', reason: '', energy: 2, zoom: 1 },
+      { id: 'c3', assetId: 'v2', assetName: 'b.mp4', startTime: 5, endTime: 10, role: 'climax', label: 'C', reason: '', energy: 5, zoom: 1.08 },
+      { id: 'cb', assetId: 'b1', assetName: 'end.mp4', startTime: 0, endTime: 5, role: 'bumper', label: 'E', reason: '', energy: 2, zoom: 1 },
+    ],
+    budgetBrief
+  );
+  const hook = trimmed.find((c) => c.id === 'c1')!;
+  const setup = trimmed.find((c) => c.id === 'c2')!;
+  const climax = trimmed.find((c) => c.id === 'c3')!;
+  const bumper = trimmed.find((c) => c.id === 'cb')!;
+  assert.equal(hook.endTime - hook.startTime, 4, 'Hook punchline should remain intact');
+  assert.equal(climax.endTime - climax.startTime, 5, 'Climax punchline should remain intact');
+  assert.ok(setup.endTime - setup.startTime < 4, 'Setup clip should absorb the trim first');
+  assert.equal(bumper.endTime - bumper.startTime, 5, 'Bumper duration must stay intact');
+});
+
+test('sanitizeAiCueSheet keeps an intentional flash-forward cold-open hook at slot 0', () => {
+  const assets = [
+    makeAsset({ id: 'a1', name: 'Dinner.mp4', duration: 30 }),
+    makeAsset({ id: 'a2', name: 'Office.mp4', duration: 20 }),
+    makeAsset({ id: 'b1', name: 'Bumper.mp4', duration: 6, category: 'bumper' }),
+  ];
+  const cues = sanitizeAiCueSheet(
+    [
+      { assetId: 'a1', startTime: 18, endTime: 22, role: 'hook', label: 'ColdOpenPeak', reason: 'Peak', energy: 5 },
+      { assetId: 'a2', startTime: 0, endTime: 5, role: 'setup', label: 'OfficeSetup', reason: 'Setup', energy: 3 },
+      { assetId: 'a1', startTime: 2, endTime: 9, role: 'setup', label: 'DinnerBuild', reason: 'Build', energy: 3 },
+      { assetId: 'b1', startTime: 0, endTime: 6, role: 'bumper', label: 'Ending', reason: 'Wajib', energy: 2 },
+    ],
+    assets,
+    BASE_BRIEF
+  );
+  assert.equal(cues[0].label, 'ColdOpenPeak', 'Flash-forward hook must stay at slot 0');
+  assert.equal(cues[cues.length - 1].role, 'bumper', 'Bumper must stay strictly last');
+});

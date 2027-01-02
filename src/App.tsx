@@ -1052,9 +1052,9 @@ export default function App() {
 
       // Richer storyboard density + audio RMS peaks so Vision Director spots punchlines & key reactions
       const videoCount = videos.length;
-      const adaptiveFrames = videoCount >= 6 ? 6 : videoCount >= 4 ? 7 : 9;
-      const adaptiveQuality = videoCount >= 6 ? 0.6 : 0.68;
-      const MAX_STORYBOARD_BYTES = 2_700_000;
+      const adaptiveFrames = videoCount >= 6 ? 6 : videoCount >= 4 ? 9 : 12;
+      const adaptiveQuality = videoCount >= 6 ? 0.64 : videoCount >= 4 ? 0.72 : 0.78;
+      const MAX_STORYBOARD_BYTES = 3_600_000;
       let totalB64Bytes = 0;
 
       for (const v of videos) {
@@ -1065,7 +1065,8 @@ export default function App() {
           v.duration >= 3
             ? await findPeakMomentsInAsset(v.file, 0, v.duration, 4, 5).catch(() => [])
             : [];
-        if (totalB64Bytes >= MAX_STORYBOARD_BYTES) {
+        const remainingBudget = MAX_STORYBOARD_BYTES - totalB64Bytes;
+        if (remainingBudget < 90_000) {
           payloadAssets.push({
             id: v.id,
             name: v.name,
@@ -1076,13 +1077,13 @@ export default function App() {
           });
           continue;
         }
-        const remainingBudget = MAX_STORYBOARD_BYTES - totalB64Bytes;
+        const compactFallback = remainingBudget < 450_000;
         const peakMidpoints = audioPeaks.map((p) => Number(((p.start + p.end) / 2).toFixed(1)));
         const board = await captureTimestampedStoryboard(
           v.objectUrl,
           v.duration,
-          remainingBudget < 320_000 ? 4 : adaptiveFrames,
-          remainingBudget < 320_000 ? 0.54 : adaptiveQuality,
+          compactFallback ? 4 : adaptiveFrames,
+          compactFallback ? 0.5 : adaptiveQuality,
           peakMidpoints
         );
         if (board && board.base64) {
@@ -2482,8 +2483,8 @@ export default function App() {
       for (const c of zoomed) {
         if (
           c.category === 'bumper' ||
-          c.fitMode !== 'fill' ||
-          trackedCount >= 5 ||
+          (c.fitMode !== 'fill' && (c.zoom || 1) <= 1.02) ||
+          trackedCount >= 8 ||
           c.endTime - c.startTime < 1.2
         ) {
           framedClips.push(c);
@@ -2499,7 +2500,7 @@ export default function App() {
             asset.objectUrl,
             c.startTime,
             c.endTime,
-            3
+            6
           );
           trackedCount++;
           if (tracked.confidence >= 0.25) {

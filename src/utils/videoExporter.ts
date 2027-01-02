@@ -25,7 +25,7 @@ import {
 import {
   resolveClimaxSfx,
   resolveCtaSfx,
-  resolveCutSfx,
+  resolveSmartCueSfx,
   triggerSfxOnContext,
 } from './sfxEngine';
 import { measureClipLoudnessGain } from './audioTools';
@@ -135,7 +135,108 @@ export function drawCover(
   drawH /= z;
   const sx = Math.max(0, srcW - drawW) * Math.max(0, Math.min(1, focusX));
   const sy = Math.max(0, srcH - drawH) * Math.max(0, Math.min(1, focusY));
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(source, sx, sy, drawW, drawH, 0, 0, dstW, dstH);
+}
+
+let cachedGrainCanvas: HTMLCanvasElement | null = null;
+
+/**
+ * Generates a tileable soft monochrome film-grain texture (192x192) once per session
+ * so exports get authentic organic grain matching PreviewStage without 2x2 white pixel confetti.
+ */
+export function getFilmGrainTile(): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (cachedGrainCanvas) return cachedGrainCanvas;
+  const size = 192;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const g = c.getContext('2d');
+  if (!g) return null;
+  const img = g.createImageData(size, size);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    // Soft bell-like noise centered at mid-gray (128) for overlay blend
+    const n = (Math.random() + Math.random() - 1) * 44;
+    const v = Math.max(0, Math.min(255, Math.round(128 + n)));
+    d[i] = v;
+    d[i + 1] = v;
+    d[i + 2] = v;
+    d[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  cachedGrainCanvas = c;
+  return c;
+}
+
+export function drawFilmGrainOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  alpha: number,
+  seqTime: number
+) {
+  const tile = getFilmGrainTile();
+  if (!tile || alpha <= 0.01) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'overlay';
+  ctx.globalAlpha = Math.min(0.45, alpha * 0.65);
+  const frameSeed = Math.floor(seqTime * 24);
+  const ox = ((frameSeed * 53) % tile.width) - tile.width;
+  const oy = ((frameSeed * 97) % tile.height) - tile.height;
+  const pat = ctx.createPattern(tile, 'repeat');
+  if (pat) {
+    ctx.translate(ox, oy);
+    ctx.fillStyle = pat;
+    ctx.fillRect(-ox, -oy, width, height);
+  }
+  ctx.restore();
+}
+
+/**
+ * Real horizontal slice-displacement glitch + subtle chromatic fringe sampled from
+ * the current frame (replaces flat colored rectangles over the video).
+ */
+export function drawRealGlitchOverlay(
+  ctx: CanvasRenderingContext2D,
+  canvas: HTMLCanvasElement,
+  scratchCanvas: HTMLCanvasElement | null,
+  width: number,
+  height: number,
+  strength: number
+) {
+  if (strength <= 0.02 || !scratchCanvas) return;
+  if (scratchCanvas.width !== width || scratchCanvas.height !== height) {
+    scratchCanvas.width = width;
+    scratchCanvas.height = height;
+  }
+  const sctx = scratchCanvas.getContext('2d');
+  if (!sctx) return;
+  sctx.clearRect(0, 0, width, height);
+  sctx.drawImage(canvas, 0, 0, width, height);
+
+  const shiftMax = Math.max(4, Math.round(strength * width * 0.028));
+  const slices = [
+    { y: 0.14, h: 0.05, dx: shiftMax },
+    { y: 0.36, h: 0.04, dx: -Math.round(shiftMax * 0.85) },
+    { y: 0.58, h: 0.06, dx: Math.round(shiftMax * 0.65) },
+    { y: 0.77, h: 0.045, dx: -Math.round(shiftMax * 0.9) },
+  ];
+  ctx.save();
+  for (const s of slices) {
+    const sy = Math.round(height * s.y);
+    const sh = Math.max(2, Math.round(height * s.h));
+    ctx.drawImage(scratchCanvas, 0, sy, width, sh, s.dx, sy, width, sh);
+  }
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = Math.min(0.28, strength * 0.34);
+  ctx.fillStyle = '#22D3EE';
+  ctx.drawImage(scratchCanvas, -Math.round(shiftMax * 0.4), 0, width, height);
+  ctx.fillStyle = 'rgba(255,45,85,0.22)';
+  ctx.fillRect(Math.round(shiftMax * 0.35), Math.round(height * 0.44), width, Math.max(2, Math.round(height * 0.015)));
+  ctx.restore();
 }
 
 /**
@@ -382,8 +483,9 @@ export function drawOverlays(
     const subTextCore = project.subtitleUppercase
       ? activeSub.text.trim().toUpperCase()
       : activeSub.text.trim();
-    const subTextRaw = autoEmoji ? `${subTextCore} ${autoEmoji}` : subTextCore;
-    const words = subTextRaw.split(/\s+/).filter(Boolean);
+    const words = subTextCore.split(/\s+/).filter(Boolean);
+    const emojiSuffix = autoEmoji ? ` ${autoEmoji}` : '';
+    const subTextRaw = autoEmoji ? `${subTextCore}${emojiSuffix}` : subTextCore;
     const activeWordIdx = getActiveWordIndex(activeSub, seqTime);
     const baseY =
       height *
@@ -431,13 +533,19 @@ export function drawOverlays(
       const lineH = fontSize * 1.24;
       const startY = baseY - ((lines.length - 1) * lineH) / 2;
 
+      const autoEmojiGap = autoEmoji ? baseWordGap * 0.75 : 0;
+      const autoEmojiW = autoEmoji ? ctx.measureText(autoEmoji).width : 0;
+      const safeRightPad = Math.max(12, Math.round(width * 0.04));
+
       lines.forEach((line, lIdx) => {
-        const lineContentW = line.reduce((sum, item, pos) => {
-          const isActive = item.idx === activeWordIdx;
-          const extra = isActive ? activeExtraPad * 2 : 0;
-          return sum + item.w + extra + (pos > 0 ? baseWordGap : 0);
-        }, 0);
-        let cx = (width - lineContentW) / 2;
+        const isLastLine = lIdx === lines.length - 1;
+        const lineContentW =
+          line.reduce((sum, item, pos) => {
+            const isActive = item.idx === activeWordIdx;
+            const extra = isActive ? activeExtraPad * 2 : 0;
+            return sum + item.w + extra + (pos > 0 ? baseWordGap : 0);
+          }, 0) + (autoEmoji && isLastLine ? autoEmojiGap + autoEmojiW : 0);
+        let cx = Math.max(safeRightPad, (width - lineContentW) / 2);
         const y = startY + lIdx * lineH;
         line.forEach((item, pos) => {
           if (pos > 0) cx += baseWordGap;
@@ -463,12 +571,16 @@ export function drawOverlays(
           ctx.miterLimit = 2;
           ctx.lineWidth = strokeWidth;
           ctx.strokeStyle = 'rgba(0,0,0,0.95)';
+          // Draw soft drop shadow ONLY on the outer stroke pass (matches CSS paint-order: stroke fill)
           ctx.shadowColor = isActive && project.captionStyle === 'bold-pop'
-            ? 'rgba(255,217,61,0.38)'
-            : 'rgba(0,0,0,0.95)';
-          ctx.shadowBlur = Math.max(5, Math.round(width * (isActive ? 0.014 : 0.01)));
-          ctx.shadowOffsetY = 2;
+            ? 'rgba(255,217,61,0.34)'
+            : 'rgba(0,0,0,0.88)';
+          ctx.shadowBlur = Math.max(4, Math.round(width * (isActive ? 0.012 : 0.008)));
+          ctx.shadowOffsetY = Math.max(2, Math.round(width * 0.003));
           ctx.strokeText(item.word, drawX, y);
+          ctx.shadowColor = 'transparent';
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetY = 0;
           ctx.fillStyle =
             project.captionStyle === 'bold-pop'
               ? isActive
@@ -478,11 +590,21 @@ export function drawOverlays(
                   : '#FFFFFF'
               : isPassed
                 ? '#FF5A1F'
-                : 'rgba(255,255,255,0.75)';
+                : 'rgba(255,255,255,0.78)';
           ctx.fillText(item.word, drawX, y);
           ctx.restore();
           cx += item.w + sidePad * 2;
         });
+        // Render trailing autoEmoji cleanly WITHOUT black text stroke, clamped inside safe right margin
+        if (autoEmoji && isLastLine) {
+          const emojiX = Math.min(width - safeRightPad - autoEmojiW, cx + autoEmojiGap);
+          ctx.save();
+          ctx.textAlign = 'left';
+          ctx.shadowColor = 'rgba(0,0,0,0.65)';
+          ctx.shadowBlur = Math.max(3, Math.round(width * 0.006));
+          ctx.fillText(autoEmoji, emojiX, y);
+          ctx.restore();
+        }
       });
     } else if (project.captionStyle === 'box-highlight') {
       const boxFont = Math.round(fontSize * 0.84);
@@ -519,7 +641,13 @@ export function drawOverlays(
       ctx.shadowOffsetY = 2;
       lines.forEach((line, idx) => {
         const ly = startY + idx * lineH;
+        ctx.shadowColor = 'rgba(0,0,0,0.9)';
+        ctx.shadowBlur = Math.max(5, Math.round(width * 0.009));
+        ctx.shadowOffsetY = 2;
         ctx.strokeText(line, width / 2, ly);
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
         ctx.fillText(line, width / 2, ly);
       });
       ctx.restore();
@@ -563,7 +691,9 @@ export function drawOverlays(
     const bh = promoLines.length * promoLh + gap + ctaLines.length * ctaLh + padV * 2;
     const bw = Math.min(width * 0.92, Math.max(maxPromoW, maxCtaW) + padH * 2);
     const bx = (width - bw) / 2;
-    const by = height - bh - height * (letterboxActive ? 0.11 : 0.06);
+    const isVertical = height > width * 1.05;
+    const bottomSafeFrac = isVertical ? (letterboxActive ? 0.20 : 0.18) : (letterboxActive ? 0.11 : 0.07);
+    const by = height - bh - height * bottomSafeFrac;
 
     ctx.fillStyle = 'rgba(11,12,14,0.88)';
     roundRectPath(ctx, bx, by, bw, bh, 14);
@@ -612,6 +742,7 @@ export async function exportSequenceToVideo({
   project,
   assets,
   resolution,
+  fps = 30,
   format = 'auto',
   normalizeLoudness = true,
   previewCanvas,
@@ -621,6 +752,7 @@ export async function exportSequenceToVideo({
   project: SequenceProject;
   assets: MediaAsset[];
   resolution: 720 | 1080;
+  fps?: 30 | 60;
   format?: ExportFormatPreference;
   normalizeLoudness?: boolean;
   previewCanvas?: HTMLCanvasElement | null;
@@ -649,6 +781,9 @@ export async function exportSequenceToVideo({
   canvas.height = dims.height;
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Gagal membuat canvas export.');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const glitchScratch = document.createElement('canvas');
 
   // Soft 160px ambient blur buffer (smooth cinematic fit-blur, zero pixel blocks!)
   const blurCanvas = document.createElement('canvas');
@@ -689,14 +824,26 @@ export async function exportSequenceToVideo({
   ]);
   const audioDest = audioCtx.createMediaStreamDestination();
   const masterLimiter = audioCtx.createDynamicsCompressor();
-  masterLimiter.threshold.value = -6;
-  masterLimiter.knee.value = 12;
-  masterLimiter.ratio.value = 6;
-  masterLimiter.attack.value = 0.005;
-  masterLimiter.release.value = 0.12;
+  masterLimiter.threshold.value = -2.0;
+  masterLimiter.knee.value = 0;
+  masterLimiter.ratio.value = 20;
+  masterLimiter.attack.value = 0.002;
+  masterLimiter.release.value = 0.08;
   masterLimiter.connect(audioDest);
+  // Vocal polish chain (high-pass rumble cut + subtle presence lift for Indonesian speech)
+  const vocalHp = audioCtx.createBiquadFilter();
+  vocalHp.type = 'highpass';
+  vocalHp.frequency.value = 95;
+  vocalHp.Q.value = 0.7;
+  const vocalPresence = audioCtx.createBiquadFilter();
+  vocalPresence.type = 'peaking';
+  vocalPresence.frequency.value = 2800;
+  vocalPresence.Q.value = 0.9;
+  vocalPresence.gain.value = 2.4;
+  vocalHp.connect(vocalPresence);
+  vocalPresence.connect(masterLimiter);
   const sfxBus = audioCtx.createGain();
-  sfxBus.gain.value = 1.25;
+  sfxBus.gain.value = 1.05;
   sfxBus.connect(masterLimiter);
 
   // Ensure custom Google Fonts are loaded before drawing frame 1
@@ -729,7 +876,7 @@ export async function exportSequenceToVideo({
     const gain = audioCtx.createGain();
     gain.gain.value = 0;
     srcNode.connect(gain);
-    gain.connect(masterLimiter);
+    gain.connect(vocalHp);
     return { el, gain, assetId: null };
   });
 
@@ -777,8 +924,14 @@ export async function exportSequenceToVideo({
       : null;
   let ctaSfxTriggered = false;
 
-  // Prefer MP4 (H.264) when 'auto' and natively supported by browser, otherwise WebM
-  const mp4Candidates = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4'];
+  // Prefer H.264 High/Main Profile over legacy Baseline (avc1.42E01E) for crisp 1080p!
+  const mp4Candidates = [
+    'video/mp4;codecs=avc1.64002a,mp4a.40.2',
+    'video/mp4;codecs=avc1.640028,mp4a.40.2',
+    'video/mp4;codecs=avc1.4d002a,mp4a.40.2',
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4',
+  ];
   const webmCandidates = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
   const mimeCandidates =
     format === 'webm'
@@ -792,16 +945,22 @@ export async function exportSequenceToVideo({
       ? 'Browser ini belum mendukung rekaman MP4 langsung, otomatis diekspor ke WebM.'
       : undefined;
 
-  const canvasStream = canvas.captureStream(30);
-  const videoTrack = canvasStream.getVideoTracks()[0] as MediaStreamTrack & {
+  // Use manual captureStream(0) + requestFrame() when supported to avoid duplicate/irregular frame timing
+  const hasManualStream = typeof (canvas as HTMLCanvasElement & { captureStream?: (f?: number) => MediaStream }).captureStream === 'function';
+  const canvasStream = hasManualStream ? canvas.captureStream(0) : canvas.captureStream(fps);
+  const videoTrack = canvasStream.getVideoTracks()[0] as (MediaStreamTrack & {
     requestFrame?: () => void;
-  };
+  }) | undefined;
+  if (!videoTrack) {
+    throw new Error('Browser ini tidak mendukung perekaman canvas stream.');
+  }
   const outStream = new MediaStream([videoTrack, ...audioDest.stream.getAudioTracks()]);
+  const videoBps = resolution === 1080 ? (fps === 60 ? 15_000_000 : 11_000_000) : (fps === 60 ? 8_000_000 : 5_500_000);
 
   const recorder = new MediaRecorder(outStream, {
     mimeType: chosenMime,
-    videoBitsPerSecond: resolution === 1080 ? 6_500_000 : 3_800_000,
-    audioBitsPerSecond: 128_000,
+    videoBitsPerSecond: videoBps,
+    audioBitsPerSecond: 192_000,
   });
 
   const chunks: BlobPart[] = [];
@@ -965,7 +1124,7 @@ export async function exportSequenceToVideo({
       const isClimax = !isBumperClip && clip.cueRole === 'climax' && i > 0;
       const cutSfx = isClimax
         ? resolveClimaxSfx(project.sfxPack)
-        : resolveCutSfx(project.sfxPack, i, isBumperClip);
+        : resolveSmartCueSfx(project.sfxPack, clip.cueRole, i, isBumperClip);
       if (cutSfx) {
         try {
           triggerSfxOnContext(audioCtx, sfxBus, cutSfx, sfxVol);
@@ -981,12 +1140,27 @@ export async function exportSequenceToVideo({
       await new Promise<void>((resolve) => {
         let finished = false;
         let timerId = 0;
+        let rafId = 0;
+        let lastDrawnWallMs = 0;
+        const targetFrameMs = 1000 / Math.max(15, fps);
 
         const done = () => {
           if (finished) return;
           finished = true;
           if (timerId) window.clearTimeout(timerId);
+          if (rafId && typeof window.cancelAnimationFrame === 'function') {
+            window.cancelAnimationFrame(rafId);
+          }
           resolve();
+        };
+
+        const scheduleNext = () => {
+          if (finished) return;
+          if (!document.hidden && typeof window.requestAnimationFrame === 'function') {
+            rafId = window.requestAnimationFrame(() => step());
+          } else {
+            timerId = window.setTimeout(step, Math.max(12, Math.round(targetFrameMs)));
+          }
         };
 
         const step = () => {
@@ -1000,6 +1174,22 @@ export async function exportSequenceToVideo({
             lastVideoTime = videoEl.currentTime;
             lastProgressWall = now;
           }
+
+          // Throttle manual captureStream(0) draws to the requested target FPS (30 or 60)
+          const localOffsetCheck = Math.max(
+            0,
+            (videoEl.currentTime - clip.startTime) / (clip.speed || 1)
+          );
+          const isEndingNow =
+            localOffsetCheck >= clipDurSec - 0.008 ||
+            videoEl.currentTime >= clip.endTime - 0.008 ||
+            videoEl.ended ||
+            now - lastProgressWall > 9000;
+          if (lastDrawnWallMs > 0 && !isEndingNow && now - lastDrawnWallMs < targetFrameMs - 2) {
+            scheduleNext();
+            return;
+          }
+          lastDrawnWallMs = now;
 
           const localOffset = Math.max(
             0,
@@ -1104,8 +1294,8 @@ export async function exportSequenceToVideo({
                 ) * zoomFactor;
               const fw = videoEl.videoWidth * scale;
               const fh = videoEl.videoHeight * scale;
-              const fxPos = (dims.width - fw) / 2;
-              const fyPos = (dims.height - fh) / 2;
+              const fxPos = (dims.width - fw) * (zoomFactor > 1.01 ? dynPose.focusX : 0.5);
+              const fyPos = (dims.height - fh) * (zoomFactor > 1.01 ? dynPose.focusY : 0.5);
               if (!isBumperClip && dims.height > dims.width && srcAspect > 1.15) {
                 ctx.save();
                 ctx.filter = 'none';
@@ -1147,6 +1337,11 @@ export async function exportSequenceToVideo({
             ctx.drawImage(prevFrameCanvas, 0, 0, dims.width, dims.height);
             ctx.restore();
           }
+          // Snapshot CLEAN video frame AFTER crossfade blend, BEFORE vignette/letterbox/grain/glitch/overlays
+          if (prevFrameCtx && localOffset >= Math.max(0, clipDurSec - 0.14)) {
+            prevFrameCtx.drawImage(canvas, 0, 0);
+            hasPrevFrame = true;
+          }
 
           // Cached cinematic radial vignette (skipped on mandatory bumper ending)
           if (!isBumperClip && cachedVignette) {
@@ -1162,42 +1357,14 @@ export async function exportSequenceToVideo({
             ctx.fillRect(0, dims.height - barH, dims.width, barH);
           }
 
-          // Subtle procedural film grain overlay (matches PreviewStage)
+          // Authentic soft tileable monochrome film grain overlay (matches PreviewStage)
           if (!isBumperClip && filmGrainAlpha > 0.01) {
-            ctx.save();
-            ctx.globalAlpha = filmGrainAlpha * 0.45;
-            ctx.fillStyle = '#FFFFFF';
-            const step = Math.max(4, Math.round(dims.width / 120));
-            const seed = Math.floor(seqTime * 24);
-            for (let gy = 0; gy < dims.height; gy += step * 2) {
-              for (let gx = (seed * 7 + gy) % step; gx < dims.width; gx += step * 3) {
-                if (((gx * 13 + gy * 31 + seed * 17) & 7) === 0) {
-                  ctx.fillRect(gx, gy, 2, 2);
-                }
-              }
-            }
-            ctx.restore();
+            drawFilmGrainOverlay(ctx, dims.width, dims.height, filmGrainAlpha, seqTime);
           }
 
-          // Realistic RGB chromatic split + scanline glitch on cut
+          // Real horizontal slice displacement + chromatic fringe glitch on cut
           if (fx.glitchStrength > 0.02) {
-            ctx.save();
-            ctx.globalCompositeOperation = 'screen';
-            ctx.globalAlpha = Math.min(0.68, fx.glitchStrength * 0.72);
-            const sliceShift = Math.round(fx.glitchStrength * dims.width * 0.022);
-            const bands = [
-              { y: 0.18, h: 0.026, color: '#22D3EE', dx: sliceShift },
-              { y: 0.21, h: 0.008, color: '#FFFFFF', dx: -sliceShift },
-              { y: 0.44, h: 0.018, color: '#FF3B6B', dx: sliceShift * 0.7 },
-              { y: 0.63, h: 0.030, color: '#EF4444', dx: -sliceShift },
-              { y: 0.79, h: 0.014, color: '#22D3EE', dx: sliceShift * 0.5 },
-            ];
-            for (const b of bands) {
-              ctx.fillStyle = b.color;
-              const by = Math.round(dims.height * (b.y + ((fx.glitchStrength * 0.07) % 0.05)));
-              ctx.fillRect(b.dx, by, dims.width, Math.max(2, Math.round(dims.height * b.h)));
-            }
-            ctx.restore();
+            drawRealGlitchOverlay(ctx, canvas, glitchScratch, dims.width, dims.height, fx.glitchStrength);
           }
 
           // Warm amber/orange Film Burn light-leak transition
@@ -1220,12 +1387,6 @@ export async function exportSequenceToVideo({
             ctx.fillStyle = burnGrad;
             ctx.fillRect(0, 0, dims.width, dims.height);
             ctx.restore();
-          }
-
-          // Save raw composite (before overlays) into prevFrameCanvas for next clip crossfade
-          if (prevFrameCtx && localOffset >= Math.max(0, clipDurSec - 0.12)) {
-            prevFrameCtx.drawImage(canvas, 0, 0);
-            hasPrevFrame = true;
           }
 
           drawOverlays(ctx, dims.width, dims.height, project, clip, seqTime, totalDuration, {
@@ -1277,8 +1438,8 @@ export async function exportSequenceToVideo({
           }
           const stalledTooLong = now - lastProgressWall > 9000;
           if (
-            localOffset >= clipDurSec - 0.03 ||
-            videoEl.currentTime >= clip.endTime - 0.03 ||
+            localOffset >= clipDurSec - 0.008 ||
+            videoEl.currentTime >= clip.endTime - 0.008 ||
             videoEl.ended ||
             stalledTooLong
           ) {
@@ -1291,7 +1452,7 @@ export async function exportSequenceToVideo({
             return;
           }
 
-          timerId = window.setTimeout(step, 33);
+          scheduleNext();
         };
 
         step();

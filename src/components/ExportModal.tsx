@@ -43,7 +43,8 @@ export function ExportModal({
   brief,
   onClose,
 }: ExportModalProps) {
-  const [resolution, setResolution] = useState<720 | 1080>(720);
+  const [resolution, setResolution] = useState<720 | 1080>(1080);
+  const [fps, setFps] = useState<30 | 60>(30);
   const [format, setFormat] = useState<ExportFormatPreference>('auto');
   const [normalizeLoudness, setNormalizeLoudness] = useState(true);
   const [webCodecsReady, setWebCodecsReady] = useState(false);
@@ -200,6 +201,7 @@ export function ExportModal({
             project,
             assets,
             resolution,
+            fps,
             normalizeLoudness,
             previewCanvas: liveCanvasRef.current,
             shouldCancel: () => cancelRef.current,
@@ -228,6 +230,7 @@ export function ExportModal({
           project,
           assets,
           resolution,
+          fps,
           format,
           normalizeLoudness,
           previewCanvas: liveCanvasRef.current,
@@ -353,11 +356,33 @@ export function ExportModal({
                     {res === 720 ? 'HD 720p' : 'Full HD 1080p'} · {d.width}×{d.height}
                   </span>
                   <span className="mt-0.5 block text-[11px] text-[#6E7685]">
-                    {res === 720 ? 'Cepat & stabil untuk Reels/TikTok' : 'Tajam maksimal (30 fps)'}
+                    {res === 720 ? 'Ringan (6 Mbps · AAC 192k)' : 'Standar Upload Pro (12–16 Mbps)'}
                   </span>
                 </button>
               );
             })}
+          </div>
+
+          {/* Frame rate selector */}
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-[#9CA3B0]">Frame Rate</span>
+            <div className="flex gap-1.5">
+              {([30, 60] as const).map((rate) => (
+                <button
+                  key={rate}
+                  type="button"
+                  disabled={exporting}
+                  onClick={() => setFps(rate)}
+                  className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                    fps === rate
+                      ? 'border-[#FF5A1F] bg-[#181B21] text-[#F4F5F7]'
+                      : 'border-[#232730] bg-[#0B0C0E] text-[#9CA3B0] hover:text-[#F4F5F7]'
+                  }`}
+                >
+                  {rate} fps
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Output format selector */}
@@ -425,7 +450,7 @@ export function ExportModal({
                 onChange={(e) => setNormalizeLoudness(e.target.checked)}
                 className="accent-[#FF5A1F]"
               />
-              Normalisasi loudness audio otomatis (-14 dBFS standar TikTok/Reels)
+              Mastering vokal + sidechain ducking BGM + limiter (-14 dBFS · AAC 192k)
             </label>
           </div>
 

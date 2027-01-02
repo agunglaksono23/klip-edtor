@@ -447,11 +447,11 @@ export async function extractClipSequenceAudioWavBase64(
   );
   const durationSec = Math.min(maxTotalSeconds, Math.max(0.5, totalTimelineSec));
 
-  // Keep WAV <= 2.9 MB (~3.86 MB base64) so clips stay crisp at 16 kHz mono instead of degrading to 8 kHz
-  const MAX_RAW_BYTES = 2_900_000;
+  // Keep WAV <= 3.08 MB (~4.1 MB base64) so Indonesian speech stays crisp at 16 kHz mono up to 96s
+  const MAX_RAW_BYTES = 3_080_000;
   let targetRate = 16000;
   if (durationSec * 16000 * 2 > MAX_RAW_BYTES) {
-    targetRate = 12000;
+    targetRate = 14000;
   }
   const safeDuration = Math.min(
     durationSec,
