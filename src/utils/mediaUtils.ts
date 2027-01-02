@@ -243,6 +243,8 @@ export interface StoryboardCapture {
   frameTimestamps: number[];
   cols: number;
   rows: number;
+  timedOut?: boolean;
+  attemptedCount?: number;
 }
 
 function fmtShortStamp(sec: number): string {
@@ -329,10 +331,13 @@ export function captureTimestampedStoryboard(
 
     let idx = 0;
     let captured = 0;
+    const capturedTimestamps: number[] = [];
+    let timedOut = false;
     let finished = false;
 
-    const finish = () => {
+    const finish = (wasTimeout = false) => {
       if (finished) return;
+      if (wasTimeout) timedOut = true;
       finished = true;
       clearTimeout(timer);
       video.onloadeddata = null;
@@ -350,7 +355,14 @@ export function captureTimestampedStoryboard(
         const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
         resolve(
           base64.length > 200
-            ? { base64, frameTimestamps: targets, cols, rows }
+            ? {
+                base64,
+                frameTimestamps: capturedTimestamps,
+                cols,
+                rows,
+                timedOut,
+                attemptedCount: targets.length,
+              }
             : null
         );
       } catch {
@@ -358,16 +370,17 @@ export function captureTimestampedStoryboard(
       }
     };
 
-    const timer = setTimeout(finish, 12000);
-    video.onerror = finish;
+    const timer = setTimeout(() => finish(true), 12000);
+    video.onerror = () => finish(false);
 
     const drawTile = () => {
       try {
         const w = video.videoWidth || 0;
         const h = video.videoHeight || 0;
-        if (w > 0 && h > 0) {
-          const col = idx % cols;
-          const row = Math.floor(idx / cols);
+        if (w > 0 && h > 0 && video.readyState >= 2) {
+          // Pack captured tiles contiguously so no unrendered black slot interrupts Vision reading
+          const col = captured % cols;
+          const row = Math.floor(captured / cols);
           const x = col * tileW;
           const y = row * tileH;
 
@@ -394,7 +407,8 @@ export function captureTimestampedStoryboard(
           sctx.lineWidth = 1;
           sctx.strokeRect(x + 0.5, y + 0.5, tileW - 1, tileH - 1);
 
-          const stamp = fmtShortStamp(targets[idx]);
+          const stampTime = targets[idx];
+          const stamp = fmtShortStamp(stampTime);
           sctx.font = 'bold 13px monospace';
           const tw = sctx.measureText(stamp).width;
           // Place timestamp pill in bottom-right corner so faces/logos at top stay unobstructed
@@ -406,6 +420,7 @@ export function captureTimestampedStoryboard(
           sctx.textAlign = 'left';
           sctx.textBaseline = 'middle';
           sctx.fillText(stamp, px + 5, py + 10);
+          capturedTimestamps.push(stampTime);
           captured++;
         }
       } catch {

@@ -12,6 +12,8 @@ import type {
   BriefRule,
   BriefRuleCategory,
   BriefRuleValidationMethod,
+  ConstraintTaxonomy,
+  ContentGenre,
   ProcessingProvenance,
   ProductionBriefSpec,
   ProductionConstraints,
@@ -94,13 +96,13 @@ function classifyRuleFromLine(line: string): {
   if (/\b(9:16|16:9|4:5|1:1|rasio|aspect ratio|vertikal|vertical|landscape)\b/i.test(lower)) {
     return { category: 'aspect_ratio', mandatory: true, priority: 'critical', validationMethod: 'aspect_ratio_check' };
   }
-  if (/\b(cta|call to action|saksikan|beli|checkout|klik|daftar|bioskop)\b/i.test(lower)) {
+  if (/\b(cta|call to action|saksikan|beli|checkout|klik|daftar|kunjungi|hubungi|subscribe|follow|link di bio|tonton lengkap)\b/i.test(lower)) {
     return { category: 'cta', mandatory: isMandatory, priority: isMandatory ? 'high' : 'medium', validationMethod: 'caption_contains_check' };
   }
   if (/\b(hook|headline|3 detik pertama|pembuka)\b/i.test(lower)) {
     return { category: 'hook', mandatory: isMandatory, priority: isMandatory ? 'high' : 'medium', validationMethod: 'hook_keyword_check' };
   }
-  if (/\b(promo|diskon|tayang|tanggal|harga|voucher|bioskop)\b/i.test(lower)) {
+  if (/\b(promo|diskon|tayang|tanggal|harga|voucher|event|webinar|jadwal|seminar|rilis|launching|penawaran)\b/i.test(lower)) {
     return { category: 'promo', mandatory: isMandatory, priority: 'high', validationMethod: 'caption_contains_check' };
   }
   if (/\b(tiktok|reels|instagram|youtube|shorts|platform)\b/i.test(lower)) {
@@ -423,6 +425,140 @@ export function createProductionConstraints(brief: CampaignBrief): ProductionCon
   };
 }
 
+/**
+ * Infers the primary content genre dynamically from brief mode, title, objective,
+ * and raw brief text so no single campaign style dominates editing decisions.
+ */
+export function detectContentGenre(brief: CampaignBrief): ContentGenre {
+  // Explicit user-selected mode takes priority when not universal/custom
+  if (brief.mode === 'podcast') return 'podcast';
+  if (brief.mode === 'film') return 'film';
+  if (brief.mode === 'gaming') return 'gaming';
+  if (brief.mode === 'reaksi') return 'reaction';
+  if (brief.mode === 'affiliate') return 'promo';
+
+  const text = `${brief.title} ${brief.objective} ${brief.rawBrief}`.toLowerCase();
+  if (/\b(podcast|obrolan|ngobrol|episode)\b/i.test(text)) {
+    return 'podcast';
+  }
+  if (/\b(webinar|seminar|kuliah|lecture|workshop|presentasi|keynote|kelas)\b/i.test(text)) {
+    return 'webinar';
+  }
+  if (/\b(wawancara|interview|q\s*&\s*a|tanya jawab|narasumber|talkshow)\b/i.test(text)) {
+    return 'interview';
+  }
+  if (/\b(berita|news|diskusi aktual|isu terkini|opini|analisis berita|jurnalistik)\b/i.test(text)) {
+    return 'news';
+  }
+  if (/\b(dokumentasi|event|acara|konser|festival|liputan|recap acara|gathering|launching)\b/i.test(text)) {
+    return 'event';
+  }
+  if (/\b(vlog|daily|keseharian|travel|jalan-jalan|kreator|behind the scenes)\b/i.test(text)) {
+    return 'vlog';
+  }
+  if (/\b(storytelling|motivasi|kisah|cerita inspiratif|pengalaman pribadi|refleksi)\b/i.test(text)) {
+    return 'storytelling';
+  }
+  if (/\b(promosi|promo|produk|bisnis|umkm|brand|affiliate|diskon|jual|review produk|ugc)\b/i.test(text)) {
+    return 'promo';
+  }
+  if (/\b(tutorial|edukasi|belajar|tips|panduan|how to|education|materi|penjelasan|cara )\b/i.test(text)) {
+    return 'education';
+  }
+  if (/\b(film|drama|series|sinetron|trailer|bioskop|adegan)\b/i.test(text)) {
+    return 'film';
+  }
+  if (/\b(gaming|game|esport|match|clutch|stream)\b/i.test(text)) {
+    return 'gaming';
+  }
+  if (/\b(reaksi|reaction|react|komedi|lucu)\b/i.test(text)) {
+    return 'reaction';
+  }
+  return 'universal';
+}
+
+/**
+ * Separates all constraints into 5 explicit layers so technical limits,
+ * platform norms, AI tips, and user preferences never impersonate mandatory rules.
+ */
+export function buildConstraintTaxonomy(
+  brief: CampaignBrief,
+  constraints: ProductionConstraints,
+  rules: BriefRule[],
+  detectedGenre: ContentGenre
+): ConstraintTaxonomy {
+  const mandatoryRules: string[] = [];
+  if (constraints.requireBumperEnding) {
+    mandatoryRules.push(`Bumper ending wajib: ${brief.bumperLabel || 'Penutup resmi utuh'}`);
+  }
+  if (constraints.requiredHashtags.length > 0) {
+    mandatoryRules.push(`Hashtag wajib: ${constraints.requiredHashtags.join(' ')}`);
+  }
+  if (constraints.requiredCta.trim()) {
+    mandatoryRules.push(`CTA wajib: ${constraints.requiredCta}`);
+  }
+  if (constraints.requiredPromoMessage.trim()) {
+    mandatoryRules.push(`Pesan wajib: ${constraints.requiredPromoMessage}`);
+  }
+  if (constraints.requiredHookKeywords.length > 0) {
+    mandatoryRules.push(`Kata kunci wajib di hook: ${constraints.requiredHookKeywords.join(' / ')}`);
+  }
+  if (constraints.bannedWords.length > 0) {
+    mandatoryRules.push(`Kata/tag dilarang: ${constraints.bannedWords.join(', ')}`);
+  }
+  for (const p of constraints.prohibitedRules) {
+    mandatoryRules.push(`Larangan: ${p}`);
+  }
+  for (const r of rules) {
+    if (r.mandatory && r.category !== 'duration' && r.category !== 'aspect_ratio' && mandatoryRules.length < 18) {
+      if (!mandatoryRules.some((x) => x.includes(r.normalizedInstruction.slice(0, 28)))) {
+        mandatoryRules.push(r.normalizedInstruction);
+      }
+    }
+  }
+
+  const userPreferences: string[] = [
+    `Mode/genre pilihan: ${detectedGenre}`,
+    ...constraints.editingStandards,
+  ];
+  if (brief.optionalScreenLabel?.trim()) {
+    userPreferences.push(`Label layar opsional: ${brief.optionalScreenLabel}`);
+  }
+  if (brief.maxHookPercent > 0) {
+    userPreferences.push(`Preferensi batas hook eksternal: ≤${brief.maxHookPercent}%`);
+  }
+
+  const aiRecommendations: string[] = [
+    `Target durasi ideal adaptif: ~${constraints.idealDurationSec} detik`,
+    detectedGenre === 'podcast' || detectedGenre === 'interview' || detectedGenre === 'webinar' || detectedGenre === 'education'
+      ? 'Gunakan transisi halus & SFX minimal agar ucapan pembicara tetap jelas.'
+      : detectedGenre === 'event'
+        ? 'Susun alur pembuka suasana → momen puncak → ringkasan penutup.'
+        : 'Pilih pembuka dengan kalimat/momen utuh tanpa memotong tengah kata.',
+  ];
+
+  const technicalConstraints: string[] = [
+    'Render memakai WebCodecs bila didukung browser; fallback otomatis ke MediaRecorder.',
+    'File storyboard dianalisa per batch agar stabil dalam batas memori serverless.',
+  ];
+
+  const platformRules: string[] = [
+    `Rasio target: ${constraints.aspectRatio}`,
+    `Rentang durasi: ${constraints.minDurationSec}–${constraints.maxDurationSec} detik`,
+    constraints.aspectRatio === '9:16'
+      ? 'Jaga subtitle & hook berada di area aman vertikal (safe zone TikTok/Reels/Shorts).'
+      : `Sesuaikan tata letak subtitle untuk rasio ${constraints.aspectRatio}.`,
+  ];
+
+  return {
+    mandatoryRules,
+    userPreferences,
+    aiRecommendations,
+    technicalConstraints,
+    platformRules,
+  };
+}
+
 export function getMissingRequiredMaterials(
   brief: CampaignBrief,
   assets: MediaAsset[]
@@ -596,6 +732,8 @@ export async function parseMasterBrief(
     rawBriefParsedSignature: computeBriefSignatureFull(normalizedBrief),
   };
   const constraints = createProductionConstraints(finalBrief);
+  const detectedGenre = detectContentGenre(finalBrief);
+  const constraintTaxonomy = buildConstraintTaxonomy(finalBrief, constraints, withStructRules, detectedGenre);
   const missingRequiredMaterials = getMissingRequiredMaterials(finalBrief, opts.assets ?? []);
 
   const spec: ProductionBriefSpec = {
@@ -612,6 +750,8 @@ export async function parseMasterBrief(
     editorialConcepts: finalBrief.editorialConcepts ?? [],
     conflicts,
     constraints,
+    constraintTaxonomy,
+    detectedGenre,
     missingRequiredMaterials,
     coverageWarnings,
     parsedAt: Date.now(),

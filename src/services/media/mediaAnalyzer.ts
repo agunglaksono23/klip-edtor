@@ -9,6 +9,7 @@ import { detectBgmBeats } from '../../utils/beatDetector';
 import { inferAssetCategory } from '../../utils/briefEngine';
 import { findPeakMomentsInAsset } from '../../utils/localSmartAnalyzer';
 import { captureSampleFramesForAi, captureTimestampedStoryboard } from '../../utils/mediaUtils';
+import { cleanSequentialDuplicateSubtitles } from '../../utils/overlayStyles';
 import {
   computeAssetFingerprint,
   CURRENT_ANALYSIS_VERSION,
@@ -32,6 +33,7 @@ export interface MediaAnalysisOptions {
   aiEnabled: boolean;
   concurrency?: number;
   maxStoryboardBatchSize?: number;
+  maxAudioChunks?: number;
   signal?: AbortSignal;
   transcriptCache?: Map<string, RawTimedSubtitle[]>;
   transcribeClip?: (
@@ -49,6 +51,51 @@ export interface MediaAnalysisOptions {
     operation: string,
     provenance: ProcessingProvenance
   ) => void;
+}
+
+export interface AudioChunkWindow {
+  start: number;
+  end: number;
+  durationSec: number;
+}
+
+/**
+ * Splits long audio/video durations into bounded overlapping chunks so speech
+ * beyond 45-55 seconds (podcasts, interviews, webinars, films, vlogs) is
+ * transcribed cleanly instead of being silently truncated.
+ */
+export function planAudioTranscriptionChunks(
+  durationSec: number,
+  chunkDurationSec = 45,
+  overlapSec = 0.5,
+  maxChunks = 8
+): AudioChunkWindow[] {
+  const safeDur = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0);
+  if (safeDur < 0.5) return [];
+  const winLen = Math.max(10, Math.min(50, chunkDurationSec));
+  const overlap = Math.max(0, Math.min(2, overlapSec));
+  const limit = Math.max(1, Math.min(20, Math.round(maxChunks)));
+
+  if (safeDur <= winLen + 1) {
+    return [{ start: 0, end: Number(safeDur.toFixed(2)), durationSec: Number(safeDur.toFixed(2)) }];
+  }
+
+  const chunks: AudioChunkWindow[] = [];
+  const step = Math.max(5, winLen - overlap);
+  let cursor = 0;
+
+  while (cursor < safeDur - 0.5 && chunks.length < limit) {
+    const end = Math.min(safeDur, cursor + winLen);
+    chunks.push({
+      start: Number(cursor.toFixed(2)),
+      end: Number(end.toFixed(2)),
+      durationSec: Number((end - cursor).toFixed(2)),
+    });
+    if (end >= safeDur - 0.25) break;
+    cursor += step;
+  }
+
+  return chunks;
 }
 
 function buildEmptyAudioProfile(): AudioProfile {
@@ -214,55 +261,116 @@ export async function analyzeAllAssets(
         cached?.transcriptRows ??
         [];
       let transcriptSource: AssetAnalysisResult['transcriptSource'] =
-        transcriptRows.length > 0 ? (cached?.transcriptSource === 'ai' ? 'ai' : 'ai') : 'none';
-      let provenance: ProcessingProvenance = 'deterministic';
+        transcriptRows.length > 0
+          ? cachedTranscript && cachedTranscript.length > 0
+            ? 'ai'
+            : cached?.transcriptSource && cached.transcriptSource !== 'none'
+              ? cached.transcriptSource
+              : 'ai'
+          : 'none';
+      let provenance: ProcessingProvenance =
+        transcriptRows.length > 0
+          ? cached?.provenance && cached.provenance !== 'deterministic'
+            ? cached.provenance
+            : 'ai'
+          : 'deterministic';
 
-      // Optional Audio-First AI transcription (chunked & bounded, skips bumpers and audio BGM)
+      // Chunked Audio-First AI transcription (no 55s silent cutoff; skips bumpers & BGM)
       if (
         opts.aiEnabled &&
         opts.transcribeClip &&
         asset.kind === 'video' &&
         !isBumper &&
         asset.duration >= 2.5 &&
-        asset.sizeBytes <= 100 * 1024 * 1024 &&
+        asset.sizeBytes <= 180 * 1024 * 1024 &&
         transcriptRows.length === 0 &&
         typeof window !== 'undefined'
       ) {
-        try {
-          const clipWav = await extractSingleClipAudioWavBase64(
-            asset.file,
-            0,
-            Math.min(asset.duration, 55),
-            55
-          );
-          const { value: rows } = await withRetryBackoff(
-            () =>
-              opts.transcribeClip!(
-                asset,
-                clipWav.base64,
-                clipWav.mimeType,
-                clipWav.durationSec,
-                opts.brief,
-                opts.signal
-              ),
-            { maxRetries: 1, baseDelayMs: 650, signal: opts.signal, stage: 'analyzing_assets' }
-          );
-          if (rows.length > 0) {
-            transcriptRows = rows.map((r) => ({ ...r, confidence: 0.88 }));
-            transcriptSource = 'ai';
-            provenance = 'ai';
-            opts.transcriptCache?.set(asset.id, rows);
-            audio.speechSegments = rows.map((r) => ({
-              start: r.start,
-              end: r.end,
-              text: r.text,
-              confidence: 0.88,
-            }));
-            audio.hasAudio = true;
+        const chunks = planAudioTranscriptionChunks(
+          asset.duration,
+          45,
+          0.5,
+          opts.maxAudioChunks ?? 8
+        );
+        const collected: RawTimedSubtitle[] = [];
+        for (let ci = 0; ci < chunks.length; ci++) {
+          throwIfAborted(opts.signal, 'analyzing_assets');
+          const chunk = chunks[ci];
+          if (chunks.length > 1) {
+            opts.onProgress?.(
+              doneCount,
+              assets.length,
+              asset.name,
+              `Transkrip audio ${ci + 1}/${chunks.length} (${Math.round(chunk.start)}s–${Math.round(chunk.end)}s): ${asset.name}`,
+              'ai'
+            );
           }
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError') throw err;
-          // Partial success: continue with audio peak profile
+          try {
+            const clipWav = await extractSingleClipAudioWavBase64(
+              asset.file,
+              chunk.start,
+              chunk.end,
+              45
+            );
+            const { value: rows } = await withRetryBackoff(
+              () =>
+                opts.transcribeClip!(
+                  asset,
+                  clipWav.base64,
+                  clipWav.mimeType,
+                  clipWav.durationSec,
+                  opts.brief,
+                  opts.signal
+                ),
+              { maxRetries: 1, baseDelayMs: 650, signal: opts.signal, stage: 'analyzing_assets' }
+            );
+            for (const r of rows) {
+              const s = Math.max(chunk.start, Math.min(chunk.end - 0.1, chunk.start + Math.max(0, Number(r.start) || 0)));
+              const e = Math.max(s + 0.18, Math.min(chunk.end, chunk.start + Math.max(0.25, Number(r.end) || 0.5)));
+              const text = String(r.text || '').trim();
+              if (!text) continue;
+              collected.push({
+                start: Number(s.toFixed(2)),
+                end: Number(e.toFixed(2)),
+                text,
+                ...(r.highlightWord ? { highlightWord: r.highlightWord } : {}),
+              });
+            }
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') throw err;
+            // Partial chunk resilience: keep other chunks if one fails
+          }
+        }
+
+        if (collected.length > 0) {
+          const deduped = cleanSequentialDuplicateSubtitles(
+            collected
+              .sort((a, b) => a.start - b.start)
+              .map((r, idx) => ({
+                id: `tx-${asset.id}-${idx}`,
+                start: r.start,
+                end: r.end,
+                text: r.text,
+                ...(r.highlightWord ? { highlightWord: r.highlightWord } : {}),
+              }))
+          );
+          const cleanRows: RawTimedSubtitle[] = deduped.map((r) => ({
+            start: r.start,
+            end: r.end,
+            text: r.text,
+            ...(r.highlightWord ? { highlightWord: r.highlightWord } : {}),
+          }));
+          transcriptRows = cleanRows.map((r) => ({ ...r, confidence: 0.88 }));
+          transcriptSource = 'ai';
+          provenance = 'ai';
+          opts.transcriptCache?.set(asset.id, cleanRows);
+          audio.speechSegments = cleanRows.map((r) => ({
+            start: r.start,
+            end: r.end,
+            text: r.text,
+            confidence: 0.88,
+          }));
+          audio.hasAudio = true;
         }
       }
 

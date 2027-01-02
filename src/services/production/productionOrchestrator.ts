@@ -61,17 +61,29 @@ import {
   markStageStart,
   persistJobState,
 } from './productionState';
+import {
+  extractAIMetaFromResponse,
+  summarizeAIUsage,
+  type AIUsageRecord,
+} from '../ai/aiTaskRouter';
+import {
+  detectDeviceCapabilities,
+  resolveRenderProfileSettings,
+} from '../capabilities/deviceCapabilities';
 import type {
   AssetAnalysisResult,
   MasterEDL,
   ProcessingProvenance,
   ProductionBriefSpec,
   ProductionJobState,
+  ProductionLogEntry,
   ProductionRunResult,
   QCFinding,
   RenderExecutionResult,
   RenderProfileFps,
   RenderProfileResolution,
+  RenderQualityProfile,
+  SemanticAssetIndex,
   StoryPlan,
 } from '../types';
 
@@ -139,10 +151,13 @@ export interface RunAutonomousProductionInput {
   baseProject: SequenceProject;
   aiEnabled: boolean;
   shouldRender: boolean;
+  qualityProfile?: RenderQualityProfile;
   resolution?: RenderProfileResolution;
   fps?: RenderProfileFps;
   maxRevisions?: number;
   preferredCandidateId?: string;
+  startFromStage?: 'planning_story' | 'building_edl' | 'rendering';
+  previousResult?: ProductionRunResult | null;
   previewCanvas?: HTMLCanvasElement | null;
   transcriptCache?: Map<string, RawTimedSubtitle[]>;
   signal?: AbortSignal;
@@ -156,7 +171,32 @@ export interface RunAutonomousProductionInput {
  * NOTE: Strictly respects Source Policy — NEVER triggers Google Search trend
  * research or injects external web trends during autonomous production.
  */
-export function createDefaultBrowserAdapters(): ProductionAdapters {
+/**
+ * Builds the exact HTTP payload contract expected by `/api/analyze-brief`
+ * so the server reliably triggers the 3-tier `isSubtitleOnly` pipeline
+ * (`gemini-3.5-transcribe` -> `gemini-helium` -> `gemini-3.5-flash-lite`).
+ */
+export function buildTranscribeRequestPayload(input: {
+  assetName: string;
+  wavBase64: string;
+  mimeType: string;
+  durationSec: number;
+  brief: CampaignBrief;
+}) {
+  return {
+    brief: input.brief,
+    audioBase64: input.wavBase64,
+    audioMimeType: input.mimeType,
+    durationSeconds: Math.max(0.5, Number(input.durationSec) || 0.5),
+    niche: input.brief.mode,
+    sourceTitle: input.assetName,
+    subtitleOnly: true as const,
+  };
+}
+
+export function createDefaultBrowserAdapters(
+  onUsage?: (record: AIUsageRecord) => void
+): ProductionAdapters {
   return {
     parseBriefWithAi: async (chunkText, signal) => {
       const res = await fetch('/api/parse-brief', {
@@ -167,6 +207,8 @@ export function createDefaultBrowserAdapters(): ProductionAdapters {
       });
       const json = await readJsonSafe<Record<string, unknown>>(res);
       if (!json.ok || !json.data) throw new Error(String(json.error || `HTTP ${res.status}`));
+      const rec = extractAIMetaFromResponse(json.data, 'brief_parsing', 'text_reasoning', 'parsing_brief');
+      if (rec) onUsage?.(rec);
       const parsed = (json.data.brief ?? json.data) as Partial<CampaignBrief>;
       return parsed;
     },
@@ -175,24 +217,37 @@ export function createDefaultBrowserAdapters(): ProductionAdapters {
       const res = await fetch('/api/analyze-brief', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: wavBase64,
-          audioMimeType: mimeType,
-          durationSec,
-          brief,
-          mode: 'transcribe_only',
-          sourceLabel: asset.name,
-        }),
+        body: JSON.stringify(
+          buildTranscribeRequestPayload({
+            assetName: asset.name,
+            wavBase64,
+            mimeType,
+            durationSec,
+            brief,
+          })
+        ),
         signal,
       });
-      const json = await readJsonSafe<{
-        clips?: Array<{ subtitles?: RawTimedSubtitle[] }>;
-        error?: string;
-      }>(res);
+      const json = await readJsonSafe<
+        {
+          subtitles?: RawTimedSubtitle[];
+          clips?: Array<{ subtitles?: RawTimedSubtitle[] }>;
+          error?: string;
+        } & Record<string, unknown>
+      >(res);
       if (!json.ok || !json.data) throw new Error(json.error || `HTTP ${res.status}`);
-      const firstSubs = json.data.clips?.[0]?.subtitles;
-      if (!Array.isArray(firstSubs)) return [];
-      return firstSubs
+      const rec = extractAIMetaFromResponse(
+        json.data,
+        'transcript_extraction',
+        'audio_transcript',
+        'analyzing_assets'
+      );
+      if (rec) onUsage?.(rec);
+      const rawSubs = Array.isArray(json.data.subtitles)
+        ? json.data.subtitles
+        : json.data.clips?.[0]?.subtitles;
+      if (!Array.isArray(rawSubs)) return [];
+      return rawSubs
         .map((s) => ({
           start: Math.max(0, Number(s.start) || 0),
           end: Math.max((Number(s.start) || 0) + 0.25, Number(s.end) || 0.5),
@@ -209,8 +264,15 @@ export function createDefaultBrowserAdapters(): ProductionAdapters {
         body: JSON.stringify(payload),
         signal,
       });
-      const json = await readJsonSafe<ScanBatchResponse & { error?: string }>(res);
+      const json = await readJsonSafe<ScanBatchResponse & { error?: string } & Record<string, unknown>>(res);
       if (!json.ok || !json.data) throw new Error(json.error || `HTTP ${res.status}`);
+      const rec = extractAIMetaFromResponse(
+        json.data,
+        'vision_scene_analysis',
+        'storyboard_vision',
+        'understanding_scenes'
+      );
+      if (rec) onUsage?.(rec);
       return json.data;
     },
 
@@ -234,8 +296,15 @@ export function createDefaultBrowserAdapters(): ProductionAdapters {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const json = await readJsonSafe<{ findings?: Array<Partial<QCFinding>>; error?: string }>(res);
+      const json = await readJsonSafe<{ findings?: Array<Partial<QCFinding>>; error?: string } & Record<string, unknown>>(res);
       if (!json.ok || !json.data) throw new Error(json.error || `HTTP ${res.status}`);
+      const rec = extractAIMetaFromResponse(
+        json.data,
+        'render_critique',
+        'keyframe_vision',
+        'inspecting'
+      );
+      if (rec) onUsage?.(rec);
       return Array.isArray(json.data.findings) ? json.data.findings : [];
     },
   };
@@ -294,15 +363,60 @@ export async function runAutonomousProduction(
   input: RunAutonomousProductionInput
 ): Promise<ProductionRunResult> {
   const bus = input.progressBus ?? new ProductionProgressBus();
-  const adapters = input.adapters ?? createDefaultBrowserAdapters();
+  const aiUsage: AIUsageRecord[] = [];
+  const logs: ProductionLogEntry[] = [];
+  const addLog = (
+    stage: ProductionLogEntry['stage'],
+    message: string,
+    opts: { level?: ProductionLogEntry['level']; provenance?: ProcessingProvenance; model?: string; latencyMs?: number } = {}
+  ) => {
+    const entry: ProductionLogEntry = {
+      id: `log-${Date.now()}-${logs.length + 1}`,
+      timestamp: Date.now(),
+      level: opts.level ?? 'info',
+      stage,
+      message,
+      provenance: opts.provenance,
+      model: opts.model,
+      latencyMs: opts.latencyMs,
+    };
+    logs.push(entry);
+    if (logs.length > 160) logs.splice(0, logs.length - 160);
+  };
+
+  const adapters =
+    input.adapters ??
+    createDefaultBrowserAdapters((rec) => {
+      aiUsage.push(rec);
+      addLog(
+        (rec.stage as ProductionLogEntry['stage']) || 'system',
+        `AI call ${rec.task} → ${rec.model}${rec.usedFallback ? ' (fallback)' : ''} (${rec.latencyMs}ms)`,
+        { provenance: rec.usedFallback ? 'fallback' : 'ai', model: rec.model, latencyMs: rec.latencyMs }
+      );
+    });
+
+  const deviceCapabilities = await detectDeviceCapabilities(input.aiEnabled);
+  const qualityProfile: RenderQualityProfile =
+    input.qualityProfile ?? deviceCapabilities.recommendedRenderProfile;
+  const resolvedProfile = resolveRenderProfileSettings(qualityProfile, deviceCapabilities);
   const maxRevisions = Math.max(0, Math.min(3, input.maxRevisions ?? 3));
-  const resolution: RenderProfileResolution = input.resolution ?? 1080;
-  const fps: RenderProfileFps = input.fps ?? 30;
+  const resolution: RenderProfileResolution = input.resolution ?? resolvedProfile.resolution;
+  const fps: RenderProfileFps = input.fps ?? resolvedProfile.fps;
   const transcriptCache = input.transcriptCache ?? new Map<string, RawTimedSubtitle[]>();
+
+  const prev = input.previousResult ?? null;
+  const canReuseAnalysis =
+    Boolean(prev) &&
+    (input.startFromStage === 'planning_story' ||
+      input.startFromStage === 'building_edl' ||
+      input.startFromStage === 'rendering');
+  const canReuseStory =
+    Boolean(prev) &&
+    (input.startFromStage === 'building_edl' || input.startFromStage === 'rendering');
 
   let job = createInitialJobState(input.baseProject.id, maxRevisions);
   const syncJob = (next: ProductionJobState) => {
-    job = next;
+    job = { ...next, logs: [...logs] };
     persistJobState(job);
     input.onJobUpdate?.(job);
   };
@@ -325,6 +439,9 @@ export async function runAutonomousProduction(
       operation,
       ...extra,
     });
+    if (extra.warning) {
+      addLog(stage, extra.warning, { level: 'warning', provenance: extra.provenance });
+    }
     syncJob({
       ...job,
       status: stage,
@@ -336,6 +453,12 @@ export async function runAutonomousProduction(
       updatedAt: Date.now(),
     });
   };
+
+  addLog(
+    'system',
+    `Strategi eksekusi: ${deviceCapabilities.executionStrategyLabel} · Profil render ${qualityProfile} (${resolution}p @ ${fps}fps).`,
+    { provenance: input.aiEnabled ? 'hybrid' : 'deterministic' }
+  );
 
   let activeStage: NonNullable<ProductionJobState['currentStage']> = 'ingesting';
 
@@ -365,114 +488,13 @@ export async function runAutonomousProduction(
     });
 
     // ========================================================================
-    // ENGINE 01: MASTER BRIEF INTELLIGENCE (long-brief chunking, zero truncation)
+    // ENGINE 01–03: MASTER BRIEF, MEDIA & SEMANTIC ANALYSIS (or cached reuse)
     // ========================================================================
-    activeStage = 'parsing_brief';
-    syncJob(markStageStart(job, 'parsing_brief', 'Mengurai seluruh aturan & konflik master brief...'));
-    throwIfAborted(input.signal, 'parsing_brief');
-
-    const briefSpec: ProductionBriefSpec = await parseMasterBrief(input.brief, {
-      aiEnabled: input.aiEnabled,
-      aiParser: adapters.parseBriefWithAi,
-      assets: input.assets,
-      signal: input.signal,
-      onProgress: (done, total, prov) => {
-        emit('parsing_brief', `Mengurai segmen brief ${done}/${total}`, {
-          completedUnits: done,
-          totalUnits: total,
-          provenance: prov,
-        });
-      },
-    });
-
-    const briefStatus =
-      briefSpec.conflicts.some((c) => !c.resolvedAutomatically) ||
-      briefSpec.missingRequiredMaterials.length > 0
-        ? 'warning'
-        : 'done';
-    if (briefSpec.coverageWarnings.length > 0) {
-      syncJob({
-        ...job,
-        warnings: Array.from(new Set([...job.warnings, ...briefSpec.coverageWarnings])),
-      });
-    }
-    syncJob(
-      markStageComplete(
-        job,
-        'parsing_brief',
-        briefStatus,
-        `${briefSpec.rules.filter((r) => r.mandatory).length} aturan wajib (${briefSpec.chunkCount} segmen).`,
-        briefSpec.parsedWith
-      )
-    );
-
-    // ========================================================================
-    // ENGINE 02: MEDIA INTELLIGENCE (bounded concurrency, fingerprint cache)
-    // ========================================================================
-    activeStage = 'analyzing_assets';
-    syncJob(
-      markStageStart(
-        job,
-        'analyzing_assets',
-        `Menganalisa audio, puncak energi & metadata ${input.assets.length} file...`
-      )
-    );
-    throwIfAborted(input.signal, 'analyzing_assets');
-
-    const assetAnalyses = await analyzeAllAssets(input.assets, {
-      brief: briefSpec.normalizedBrief,
-      aiEnabled: input.aiEnabled,
-      concurrency: 2,
-      signal: input.signal,
-      transcriptCache,
-      transcribeClip: adapters.transcribeClip,
-      onProgress: (done, total, assetName, operation, prov) => {
-        emit('analyzing_assets', operation, {
-          assetName,
-          completedUnits: done,
-          totalUnits: total,
-          provenance: prov,
-        });
-      },
-    });
-
-    const analysisMap = new Map(assetAnalyses.map((a) => [a.assetId, a]));
-    const anyAiTranscript = assetAnalyses.some((a) => a.transcriptSource === 'ai');
-    syncJob(
-      markStageComplete(
-        job,
-        'analyzing_assets',
-        'done',
-        `${assetAnalyses.length} file dianalisa (${assetAnalyses.filter((a) => a.transcriptRows.length > 0).length} memiliki transkrip dialog).`,
-        anyAiTranscript ? 'ai' : 'deterministic'
-      )
-    );
-
-    // ========================================================================
-    // ENGINE 03: SEMANTIC ASSET INTELLIGENCE (batched AI Vision, NO 12-asset cap!)
-    // ========================================================================
-    activeStage = 'understanding_scenes';
-    syncJob(
-      markStageStart(
-        job,
-        'understanding_scenes',
-        `Memahami adegan & kategori dari ${videoAssets.length} video secara bertahap...`
-      )
-    );
-    throwIfAborted(input.signal, 'understanding_scenes');
-
-    let updatedAssets = input.assets.map((asset) => {
-      const an = analysisMap.get(asset.id);
-      if (!an) return asset;
-      return {
-        ...asset,
-        category: asset.category !== 'other' ? asset.category : an.inferredCategory,
-      };
-    });
-
-    const updatedVideos = updatedAssets.filter((a) => a.kind === 'video');
-    const batches = buildAssetScanBatches(updatedVideos, 6);
-    const mergedAiCueItems: CueSheetItem[] = [];
+    let briefSpec: ProductionBriefSpec;
+    let finalAnalyses: AssetAnalysisResult[];
+    let analysisMap: Map<string, AssetAnalysisResult>;
+    let updatedAssets: MediaAsset[];
+    let semanticIndex: SemanticAssetIndex;
     const scanHookOptions: string[] = [];
     let scanPreferredHook = '';
     let scanStoryArc = '';
@@ -480,214 +502,346 @@ export async function runAutonomousProduction(
     let scanDirectionRaw: Partial<AiEditDirection> | null = null;
     let sceneProvenance: ProcessingProvenance = 'deterministic';
 
-    if (input.aiEnabled && adapters.scanAssetsBatch && batches.length > 0) {
-      let anyBatchSuccess = false;
-      let anyBatchFail = false;
+    if (canReuseAnalysis && prev) {
+      briefSpec = prev.briefSpec;
+      finalAnalyses = prev.assetAnalyses;
+      analysisMap = new Map(finalAnalyses.map((a) => [a.assetId, a]));
+      updatedAssets = prev.updatedAssets;
+      semanticIndex = prev.semanticIndex;
+      sceneProvenance = semanticIndex.builtWith;
+      scanPreferredHook = prev.storyPlan.selected.hookText;
+      scanStoryArc = prev.storyPlan.selected.storyArc;
+      scanCaption = prev.masterEDL.caption;
+      addLog('system', `Menggunakan ulang cache analisa Brief & ${finalAnalyses.length} media (mulai dari tahap ${input.startFromStage}).`, { provenance: sceneProvenance });
+      syncJob(markStageComplete(job, 'parsing_brief', 'skipped', 'Menggunakan hasil Master Brief sebelumnya (cached).', briefSpec.parsedWith));
+      syncJob(markStageComplete(job, 'analyzing_assets', 'skipped', `Cache ${finalAnalyses.length} media dipakai ulang.`, 'deterministic'));
+      syncJob(markStageComplete(job, 'understanding_scenes', 'skipped', `Cache ${semanticIndex.moments.length} momen dipakai ulang.`, sceneProvenance));
+    } else {
+      // ENGINE 01: MASTER BRIEF INTELLIGENCE
+      activeStage = 'parsing_brief';
+      syncJob(markStageStart(job, 'parsing_brief', 'Mengurai seluruh aturan & konflik master brief...'));
+      throwIfAborted(input.signal, 'parsing_brief');
 
-      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
-        throwIfAborted(input.signal, 'understanding_scenes');
-        const batch = batches[bIdx];
-        emit(
+      briefSpec = await parseMasterBrief(input.brief, {
+        aiEnabled: input.aiEnabled,
+        aiParser: adapters.parseBriefWithAi,
+        assets: input.assets,
+        signal: input.signal,
+        onProgress: (done, total, prov) => {
+          emit('parsing_brief', `Mengurai segmen brief ${done}/${total}`, {
+            completedUnits: done,
+            totalUnits: total,
+            provenance: prov,
+          });
+        },
+      });
+
+      const briefStatus =
+        briefSpec.conflicts.some((c) => !c.resolvedAutomatically) ||
+        briefSpec.missingRequiredMaterials.length > 0
+          ? 'warning'
+          : 'done';
+      if (briefSpec.coverageWarnings.length > 0) {
+        syncJob({
+          ...job,
+          warnings: Array.from(new Set([...job.warnings, ...briefSpec.coverageWarnings])),
+        });
+      }
+      addLog('parsing_brief', `Genre terdeteksi: ${briefSpec.detectedGenre ?? briefSpec.mode} · ${briefSpec.rules.filter((r) => r.mandatory).length} aturan wajib.`, { provenance: briefSpec.parsedWith });
+      syncJob(
+        markStageComplete(
+          job,
+          'parsing_brief',
+          briefStatus,
+          `Genre: ${briefSpec.detectedGenre ?? briefSpec.mode} · ${briefSpec.rules.filter((r) => r.mandatory).length} aturan wajib (${briefSpec.chunkCount} segmen).`,
+          briefSpec.parsedWith
+        )
+      );
+
+      // ENGINE 02: MEDIA INTELLIGENCE
+      activeStage = 'analyzing_assets';
+      syncJob(
+        markStageStart(
+          job,
+          'analyzing_assets',
+          `Menganalisa audio, puncak energi & metadata ${input.assets.length} file...`
+        )
+      );
+      throwIfAborted(input.signal, 'analyzing_assets');
+
+      const assetAnalyses = await analyzeAllAssets(input.assets, {
+        brief: briefSpec.normalizedBrief,
+        aiEnabled: input.aiEnabled,
+        concurrency: 2,
+        signal: input.signal,
+        transcriptCache,
+        transcribeClip: adapters.transcribeClip,
+        onProgress: (done, total, assetName, operation, prov) => {
+          emit('analyzing_assets', operation, {
+            assetName,
+            completedUnits: done,
+            totalUnits: total,
+            provenance: prov,
+          });
+        },
+      });
+
+      analysisMap = new Map(assetAnalyses.map((a) => [a.assetId, a]));
+      const anyAiTranscript = assetAnalyses.some((a) => a.transcriptSource === 'ai');
+      const mediaProv: ProcessingProvenance = anyAiTranscript ? 'hybrid' : 'deterministic';
+      addLog('analyzing_assets', `${assetAnalyses.length} file selesai dianalisa (${assetAnalyses.filter((a) => a.transcriptRows.length > 0).length} memiliki dialog).`, { provenance: mediaProv });
+      syncJob(
+        markStageComplete(
+          job,
+          'analyzing_assets',
+          'done',
+          `${assetAnalyses.length} file dianalisa (${assetAnalyses.filter((a) => a.transcriptRows.length > 0).length} memiliki transkrip dialog).`,
+          mediaProv
+        )
+      );
+
+      // ENGINE 03: SEMANTIC ASSET INTELLIGENCE
+      activeStage = 'understanding_scenes';
+      syncJob(
+        markStageStart(
+          job,
           'understanding_scenes',
-          `Memindai adegan visual batch ${bIdx + 1}/${batches.length} (${batch.length} video)`,
-          {
-            completedUnits: bIdx,
-            totalUnits: batches.length,
-            provenance: 'ai',
-          }
-        );
+          `Memahami adegan & kategori dari ${videoAssets.length} video secara bertahap...`
+        )
+      );
+      throwIfAborted(input.signal, 'understanding_scenes');
 
-        try {
-          const payloadAssets = await prepareStoryboardBatchPayload(
-            batch,
-            analysisMap,
-            3_600_000,
-            input.signal
-          );
-          const transcriptHint = buildTranscriptHintForBatch(batch, analysisMap, 2800);
-          const { value: scanRes } = await withRetryBackoff(
-            () =>
-              adapters.scanAssetsBatch!(
-                {
-                  brief: briefSpec.normalizedBrief,
-                  assets: payloadAssets,
-                  transcriptHint: transcriptHint || undefined,
-                },
-                input.signal
-              ),
+      updatedAssets = input.assets.map((asset) => {
+        const an = analysisMap.get(asset.id);
+        if (!an) return asset;
+        return {
+          ...asset,
+          category: asset.category !== 'other' ? asset.category : an.inferredCategory,
+        };
+      });
+
+      const updatedVideos = updatedAssets.filter((a) => a.kind === 'video');
+      const batches = buildAssetScanBatches(updatedVideos, 6);
+      const mergedAiCueItems: CueSheetItem[] = [];
+
+      if (input.aiEnabled && adapters.scanAssetsBatch && batches.length > 0) {
+        let anyBatchSuccess = false;
+        let anyBatchFail = false;
+
+        for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+          throwIfAborted(input.signal, 'understanding_scenes');
+          const batch = batches[bIdx];
+          emit(
+            'understanding_scenes',
+            `Memindai storyboard contact sheet batch ${bIdx + 1}/${batches.length} (${batch.length} video)`,
             {
-              maxRetries: 1,
-              baseDelayMs: 900,
-              signal: input.signal,
-              stage: 'understanding_scenes',
+              completedUnits: bIdx,
+              totalUnits: batches.length,
+              provenance: 'ai',
             }
           );
 
-          anyBatchSuccess = true;
-          // Apply AI metadata back to updatedAssets & analysisMap
-          if (Array.isArray(scanRes.assets)) {
-            const byId = new Map(scanRes.assets.map((x) => [x.id, x]));
-            updatedAssets = updatedAssets.map((a) => {
-              const hit = byId.get(a.id);
-              if (!hit) return a;
-              const safeCat = hit.category ?? inferAssetCategory(a.name, a.kind);
-              const prevAn = analysisMap.get(a.id);
-              if (prevAn) {
-                analysisMap.set(a.id, {
-                  ...prevAn,
-                  inferredCategory: safeCat,
-                  categoryConfidence: 0.9,
-                  visualSummary: hit.visualSummary || prevAn.visualSummary,
+          try {
+            const payloadAssets = await prepareStoryboardBatchPayload(
+              batch,
+              analysisMap,
+              3_600_000,
+              input.signal
+            );
+            const transcriptHint = buildTranscriptHintForBatch(batch, analysisMap, 2800);
+            const { value: scanRes } = await withRetryBackoff(
+              () =>
+                adapters.scanAssetsBatch!(
+                  {
+                    brief: briefSpec.normalizedBrief,
+                    assets: payloadAssets,
+                    transcriptHint: transcriptHint || undefined,
+                  },
+                  input.signal
+                ),
+              {
+                maxRetries: 1,
+                baseDelayMs: 900,
+                signal: input.signal,
+                stage: 'understanding_scenes',
+              }
+            );
+
+            anyBatchSuccess = true;
+            if (Array.isArray(scanRes.assets)) {
+              const byId = new Map(scanRes.assets.map((x) => [x.id, x]));
+              updatedAssets = updatedAssets.map((a) => {
+                const hit = byId.get(a.id);
+                if (!hit) return a;
+                const safeCat = hit.category ?? inferAssetCategory(a.name, a.kind);
+                const prevAn = analysisMap.get(a.id);
+                if (prevAn) {
+                  analysisMap.set(a.id, {
+                    ...prevAn,
+                    inferredCategory: safeCat,
+                    categoryConfidence: 0.9,
+                    visualSummary: hit.visualSummary || prevAn.visualSummary,
+                    matchesBrief: hit.matchesBrief ?? true,
+                    briefNote: hit.briefNote,
+                    aiOrderRank: hit.orderRank ?? prevAn.aiOrderRank,
+                    provenance: 'ai',
+                  });
+                }
+                return {
+                  ...a,
+                  category: safeCat,
+                  hasBakedSubtitles: Boolean(hit.hasBakedSubtitles),
+                  visualSummary: hit.visualSummary || a.visualSummary,
+                  aiOrderRank: hit.orderRank ?? a.aiOrderRank,
                   matchesBrief: hit.matchesBrief ?? true,
                   briefNote: hit.briefNote,
-                  aiOrderRank: hit.orderRank ?? prevAn.aiOrderRank,
-                  provenance: 'ai',
-                });
-              }
-              return {
-                ...a,
-                category: safeCat,
-                hasBakedSubtitles: Boolean(hit.hasBakedSubtitles),
-                visualSummary: hit.visualSummary || a.visualSummary,
-                aiOrderRank: hit.orderRank ?? a.aiOrderRank,
-                matchesBrief: hit.matchesBrief ?? true,
-                briefNote: hit.briefNote,
-                aiScanned: true,
-              };
-            });
-          }
+                  aiScanned: true,
+                };
+              });
+            }
 
-          if (Array.isArray(scanRes.cueSheet) && scanRes.cueSheet.length > 0) {
-            const cleanCues = sanitizeAiCueSheet(
-              scanRes.cueSheet,
-              updatedAssets,
-              briefSpec.normalizedBrief
-            );
-            mergedAiCueItems.push(...cleanCues);
-          }
+            if (Array.isArray(scanRes.cueSheet) && scanRes.cueSheet.length > 0) {
+              const cleanCues = sanitizeAiCueSheet(
+                scanRes.cueSheet,
+                updatedAssets,
+                briefSpec.normalizedBrief
+              );
+              mergedAiCueItems.push(...cleanCues);
+            }
 
-          if (Array.isArray(scanRes.hookOptions)) {
-            scanHookOptions.push(...scanRes.hookOptions.filter((h) => typeof h === 'string' && h.trim()));
+            if (Array.isArray(scanRes.hookOptions)) {
+              scanHookOptions.push(...scanRes.hookOptions.filter((h) => typeof h === 'string' && h.trim()));
+            }
+            if (!scanPreferredHook && scanRes.suggestedHook?.trim()) {
+              scanPreferredHook = scanRes.suggestedHook.trim();
+            }
+            if (!scanStoryArc && scanRes.storyArc?.trim()) {
+              scanStoryArc = scanRes.storyArc.trim();
+            }
+            if (!scanCaption && scanRes.suggestedCaption?.trim()) {
+              scanCaption = scanRes.suggestedCaption.trim();
+            }
+            if (!scanDirectionRaw && scanRes.editDirection) {
+              scanDirectionRaw = scanRes.editDirection;
+            }
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') throw err;
+            anyBatchFail = true;
+            const warnMsg = `Batch AI Vision ${bIdx + 1}/${batches.length} gagal (${err instanceof Error ? err.message.slice(0, 80) : 'error'}) — memakai analisa lokal untuk batch ini.`;
+            emit('understanding_scenes', warnMsg, { warning: warnMsg, provenance: 'fallback' });
           }
-          if (!scanPreferredHook && scanRes.suggestedHook?.trim()) {
-            scanPreferredHook = scanRes.suggestedHook.trim();
-          }
-          if (!scanStoryArc && scanRes.storyArc?.trim()) {
-            scanStoryArc = scanRes.storyArc.trim();
-          }
-          if (!scanCaption && scanRes.suggestedCaption?.trim()) {
-            scanCaption = scanRes.suggestedCaption.trim();
-          }
-          if (!scanDirectionRaw && scanRes.editDirection) {
-            scanDirectionRaw = scanRes.editDirection;
-          }
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError') throw err;
-          anyBatchFail = true;
-          const warnMsg = `Batch AI Vision ${bIdx + 1}/${batches.length} gagal (${err instanceof Error ? err.message.slice(0, 80) : 'error'}) — memakai analisa lokal untuk batch ini.`;
-          emit('understanding_scenes', warnMsg, { warning: warnMsg, provenance: 'fallback' });
         }
+
+        sceneProvenance =
+          anyBatchSuccess && !anyBatchFail
+            ? 'hybrid'
+            : anyBatchSuccess
+              ? 'fallback'
+              : anyBatchFail
+                ? 'fallback'
+                : 'deterministic';
       }
 
-      sceneProvenance =
-        anyBatchSuccess && !anyBatchFail
-          ? 'ai'
-          : anyBatchSuccess
-            ? 'fallback'
-            : anyBatchFail
-              ? 'fallback'
-              : 'deterministic';
+      const allTranscripts = updatedVideos
+        .map((v) => ({
+          assetId: v.id,
+          rows: analysisMap.get(v.id)?.transcriptRows ?? [],
+        }))
+        .filter((x) => x.rows.length > 0);
+      const snappedAiCues =
+        allTranscripts.length > 0 && mergedAiCueItems.length > 0
+          ? snapCueSheetToTranscriptBoundaries(
+              mergedAiCueItems,
+              new Map(allTranscripts.map((x) => [x.assetId, x.rows])),
+              updatedAssets,
+              briefSpec.normalizedBrief
+            )
+          : mergedAiCueItems;
+
+      finalAnalyses = Array.from(analysisMap.values());
+      semanticIndex = buildSemanticAssetIndex(
+        updatedAssets,
+        finalAnalyses,
+        snappedAiCues,
+        briefSpec.normalizedBrief,
+        sceneProvenance
+      );
+
+      addLog('understanding_scenes', `${semanticIndex.moments.length} momen terpetakan (${semanticIndex.duplicates.length} grup duplikat).`, { provenance: sceneProvenance });
+      syncJob(
+        markStageComplete(
+          job,
+          'understanding_scenes',
+          sceneProvenance === 'fallback' ? 'warning' : 'done',
+          `${semanticIndex.moments.length} momen terpetakan (${semanticIndex.duplicates.length} grup duplikat terdeteksi).`,
+          sceneProvenance
+        )
+      );
     }
 
-    // Snap AI cues to real transcript sentence boundaries when transcripts exist
-    const allTranscripts = updatedVideos
-      .map((v) => ({
-        assetId: v.id,
-        rows: analysisMap.get(v.id)?.transcriptRows ?? [],
-      }))
-      .filter((x) => x.rows.length > 0);
-    const snappedAiCues =
-      allTranscripts.length > 0 && mergedAiCueItems.length > 0
-        ? snapCueSheetToTranscriptBoundaries(
-            mergedAiCueItems,
-            new Map(allTranscripts.map((x) => [x.assetId, x.rows])),
-            updatedAssets,
-            briefSpec.normalizedBrief
-          )
-        : mergedAiCueItems;
-
-    const finalAnalyses = Array.from(analysisMap.values());
-    const semanticIndex = buildSemanticAssetIndex(
-      updatedAssets,
-      finalAnalyses,
-      snappedAiCues,
-      briefSpec.normalizedBrief,
-      sceneProvenance
-    );
-
-    syncJob(
-      markStageComplete(
-        job,
-        'understanding_scenes',
-        sceneProvenance === 'fallback' ? 'warning' : 'done',
-        `${semanticIndex.moments.length} momen terpetakan (${semanticIndex.duplicates.length} grup duplikat terdeteksi).`,
-        sceneProvenance
-      )
-    );
-
     // ========================================================================
-    // ENGINE 04: STORY INTELLIGENCE (multi-candidate scoring & selection)
+    // ENGINE 04 & 05: STORY INTELLIGENCE & AI CREATIVE DIRECTOR
     // ========================================================================
-    activeStage = 'planning_story';
-    syncJob(markStageStart(job, 'planning_story', 'Menyusun & menilai beberapa opsi alur cerita...'));
-    throwIfAborted(input.signal, 'planning_story');
+    let storyPlan: StoryPlan;
+    let direction;
 
-    const aiMomentIds = semanticIndex.moments
-      .filter((m) => m.momentId.startsWith('mom-ai-'))
-      .map((m) => m.momentId);
+    if (canReuseStory && prev) {
+      storyPlan = prev.storyPlan;
+      direction = prev.direction;
+      syncJob(markStageComplete(job, 'planning_story', 'skipped', `Alur "${storyPlan.selected.title}" dipakai ulang.`, storyPlan.builtWith));
+      syncJob(markStageComplete(job, 'directing', 'skipped', `Arahan kreatif "${direction.styleId}" dipakai ulang.`, direction.provenance));
+    } else {
+      activeStage = 'planning_story';
+      syncJob(markStageStart(job, 'planning_story', 'Menyusun & menilai beberapa opsi alur cerita...'));
+      throwIfAborted(input.signal, 'planning_story');
 
-    const storyPlan: StoryPlan = planBestStory({
-      spec: briefSpec,
-      semanticIndex,
-      assets: updatedAssets,
-      aiPreferredHook: scanPreferredHook || undefined,
-      aiHookOptions: Array.from(new Set(scanHookOptions)),
-      aiStoryArc: scanStoryArc || undefined,
-      aiOrderedMomentIds: aiMomentIds.length > 0 ? aiMomentIds : undefined,
-      preferredCandidateId: input.preferredCandidateId,
-    });
+      const aiMomentIds = semanticIndex.moments
+        .filter((m) => m.momentId.startsWith('mom-ai-'))
+        .map((m) => m.momentId);
 
-    syncJob(
-      markStageComplete(
-        job,
-        'planning_story',
-        'done',
-        `Terpilih "${storyPlan.selected.title}" (${storyPlan.selected.score.weightedTotal}/100 dari ${storyPlan.candidates.length} kandidat).`,
-        storyPlan.builtWith
-      )
-    );
+      storyPlan = planBestStory({
+        spec: briefSpec,
+        semanticIndex,
+        assets: updatedAssets,
+        assetAnalyses: Array.from(analysisMap.values()),
+        aiPreferredHook: scanPreferredHook || undefined,
+        aiHookOptions: Array.from(new Set(scanHookOptions)),
+        aiStoryArc: scanStoryArc || undefined,
+        aiOrderedMomentIds: aiMomentIds.length > 0 ? aiMomentIds : undefined,
+        preferredCandidateId: input.preferredCandidateId,
+      });
 
-    // ========================================================================
-    // ENGINE 05: AI CREATIVE DIRECTOR
-    // ========================================================================
-    activeStage = 'directing';
-    syncJob(markStageStart(job, 'directing', 'Menentukan arahan visual, warna, transisi & SFX...'));
-    throwIfAborted(input.signal, 'directing');
+      addLog('planning_story', `Alur terpilih: "${storyPlan.selected.title}" (${storyPlan.selected.score.weightedTotal}/100).`, { provenance: storyPlan.builtWith });
+      syncJob(
+        markStageComplete(
+          job,
+          'planning_story',
+          'done',
+          `Terpilih "${storyPlan.selected.title}" (${storyPlan.selected.score.weightedTotal}/100 dari ${storyPlan.candidates.length} kandidat).`,
+          storyPlan.builtWith
+        )
+      );
 
-    const sanitizedAiDir = scanDirectionRaw
-      ? sanitizeAiEditDirection(scanDirectionRaw, briefSpec.mode)
-      : null;
-    const direction = buildCreativeDirection(briefSpec, sanitizedAiDir);
+      activeStage = 'directing';
+      syncJob(markStageStart(job, 'directing', 'Menentukan arahan visual, warna, transisi & SFX...'));
+      throwIfAborted(input.signal, 'directing');
 
-    syncJob(
-      markStageComplete(
-        job,
-        'directing',
-        'done',
-        `Preset "${direction.styleId}", ritme ${direction.cuttingRhythm}, transisi ${direction.transitionStrategy}.`,
-        direction.provenance
-      )
-    );
+      const sanitizedAiDir = scanDirectionRaw
+        ? sanitizeAiEditDirection(scanDirectionRaw, briefSpec.mode)
+        : null;
+      direction = buildCreativeDirection(briefSpec, sanitizedAiDir);
+
+      addLog('directing', `Preset "${direction.styleId}", ritme ${direction.cuttingRhythm}, transisi ${direction.transitionStrategy}, SFX ${direction.audioStrategy.sfxPack}.`, { provenance: direction.provenance });
+      syncJob(
+        markStageComplete(
+          job,
+          'directing',
+          'done',
+          `Preset "${direction.styleId}", ritme ${direction.cuttingRhythm}, transisi ${direction.transitionStrategy}.`,
+          direction.provenance
+        )
+      );
+    }
 
     // ========================================================================
     // ENGINE 06: MASTER EDL & EDITING EXECUTION
@@ -705,7 +859,8 @@ export async function runAutonomousProduction(
       caption: scanCaption || undefined,
       hashtags: briefSpec.constraints.requiredHashtags,
     });
-    masterEDL = optimizeEDL(masterEDL, updatedAssets, briefSpec);
+    const currentAnalyses = Array.from(analysisMap.values());
+    masterEDL = optimizeEDL(masterEDL, updatedAssets, briefSpec, currentAnalyses);
 
     syncJob(
       markStageComplete(
@@ -728,7 +883,7 @@ export async function runAutonomousProduction(
       briefSpec.constraints.bannedWords
     );
     if (mappedSubs.length > 0) {
-      masterEDL = optimizeEDL({ ...masterEDL, subtitles: mappedSubs }, updatedAssets, briefSpec);
+      masterEDL = optimizeEDL({ ...masterEDL, subtitles: mappedSubs }, updatedAssets, briefSpec, currentAnalyses);
     }
 
     // Optional browser-only subject framing & BGM beat-snap
@@ -999,6 +1154,12 @@ export async function runAutonomousProduction(
       )
     );
 
+    const usageSummary = summarizeAIUsage(aiUsage);
+    const analysisMethodSummary =
+      usageSummary.methodsUsed.length > 0
+        ? usageSummary.methodsUsed.join(' + ')
+        : 'Analisa Sinyal Lokal (Audio Energy & Heuristic Metadata)';
+
     return {
       job,
       briefSpec,
@@ -1013,6 +1174,11 @@ export async function runAutonomousProduction(
       revisions: revisionOutcome.revisions,
       publicationPackage,
       updatedAssets,
+      aiUsage,
+      deviceCapabilities,
+      logs,
+      analysisMethodSummary,
+      qualityProfile,
     };
   } catch (err) {
     const info = classifyProductionError(err, activeStage);

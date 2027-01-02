@@ -579,13 +579,27 @@ export async function critiqueRenderedVideo(
   techScore = Math.max(0, Math.min(100, techScore));
 
   const bodyItems = edl.items.filter((i) => i.category !== 'bumper');
+  const lastBodyItem = bodyItems[bodyItems.length - 1];
+  const hasCleanEnding =
+    Boolean(lastBodyItem) &&
+    (lastBodyItem.narrativeRole === 'climax' ||
+      lastBodyItem.narrativeRole === 'reaction' ||
+      lastBodyItem.narrativeRole === 'cta' ||
+      Boolean(constraints.requiredCta && edl.direction.motionGraphics.showCtaEndCard));
+  const endingScore = constraints.requireBumperEnding
+    ? bumperIsLast
+      ? 92
+      : 45
+    : bumperIsLast || hasCleanEnding
+      ? 86
+      : 78;
   const creativeBreakdown = {
     hook: hookScore,
     storytelling: bodyItems.length >= 2 ? 82 : 68,
     pacing: effectiveDur <= constraints.idealDurationSec + 8 ? 84 : 70,
     emotionalEngagement: bodyItems.some((i) => i.narrativeRole === 'reaction' || i.narrativeRole === 'climax') ? 82 : 68,
     clarity: edl.subtitles.length > 0 && overflowSubs.length === 0 ? 85 : edl.subtitles.length > 0 ? 72 : 65,
-    ending: bumperIsLast ? 90 : 72,
+    ending: endingScore,
   };
   const creativeQualityScore = Math.round(
     (creativeBreakdown.hook +

@@ -1,7 +1,9 @@
 import type { MediaAsset } from '../../types/clip';
 import { ensureHookContainsBriefKeyword } from '../../utils/briefEngine';
 import { scoreHookText } from '../../utils/localSmartAnalyzer';
+import { snapEndToSafeBoundary } from '../editing/boundarySnap';
 import type {
+  AssetAnalysisResult,
   NarrativeTemplateId,
   ProductionBriefSpec,
   SceneMoment,
@@ -39,7 +41,8 @@ function dedupeOverlappingMoments(moments: SceneMoment[]): SceneMoment[] {
 
 function trimCandidateMomentsToBudget(
   moments: SceneMoment[],
-  maxDurationSec: number
+  maxDurationSec: number,
+  analysisMap?: Map<string, AssetAnalysisResult>
 ): SceneMoment[] {
   const bumpers = moments.filter((m) => m.narrativeRole === 'bumper');
   const body = moments.filter((m) => m.narrativeRole !== 'bumper');
@@ -64,14 +67,47 @@ function trimCandidateMomentsToBudget(
     cur.splice(dropIdx, 1);
   }
 
-  // If still slightly above budget, gently clamp the longest setup clip
-  let totalBody = sumDur(cur);
-  if (totalBody > avail) {
-    const scale = Math.max(0.4, avail / Math.max(0.5, totalBody));
-    cur = cur.map((m) => ({
-      ...m,
-      sourceEnd: Number(Math.max(m.sourceStart + 1.2, m.sourceStart + (m.sourceEnd - m.sourceStart) * scale).toFixed(1)),
-    }));
+  // Trim setup/lower-priority clips first and snap cuts to sentence/silence boundaries
+  let excess = Number((sumDur(cur) - avail).toFixed(2));
+  if (excess > 0.08 && cur.length > 0) {
+    const roleRank = (r: SceneMoment['narrativeRole']) =>
+      r === 'setup' ? 0 : r === 'cta' ? 1 : r === 'reaction' ? 2 : r === 'climax' ? 3 : 4;
+    const order = cur
+      .map((m, idx) => ({ m, idx }))
+      .sort((a, b) => {
+        const rd = roleRank(a.m.narrativeRole) - roleRank(b.m.narrativeRole);
+        if (rd !== 0) return rd;
+        return (b.m.sourceEnd - b.m.sourceStart) - (a.m.sourceEnd - a.m.sourceStart);
+      });
+
+    const mutable = cur.map((m) => ({ ...m }));
+    for (const { idx } of order) {
+      if (excess <= 0.08) break;
+      const m = mutable[idx];
+      const floorDur = m.narrativeRole === 'hook' || m.narrativeRole === 'climax' ? 2.6 : 1.5;
+      const curDur = Math.max(0.2, m.sourceEnd - m.sourceStart);
+      const room = Math.max(0, curDur - floorDur);
+      if (room <= 0.05) continue;
+
+      const rawTargetEnd = m.sourceEnd - Math.min(room, excess);
+      const analysis = analysisMap?.get(m.assetId);
+      const snappedEnd = snapEndToSafeBoundary({
+        sourceStart: m.sourceStart,
+        targetEnd: rawTargetEnd,
+        minEnd: m.sourceStart + floorDur,
+        maxEnd: m.sourceEnd,
+        transcriptRows: analysis?.transcriptRows,
+        silenceIntervals: analysis?.audio?.silenceIntervals,
+        searchBackSec: 2.0,
+        searchForwardSec: 0.75,
+      });
+      const reduced = Math.max(0, m.sourceEnd - snappedEnd);
+      if (reduced > 0.05) {
+        m.sourceEnd = Number(snappedEnd.toFixed(2));
+        excess = Number((excess - reduced).toFixed(2));
+      }
+    }
+    cur = mutable;
   }
 
   return [...cur, ...bumpers];
@@ -202,8 +238,35 @@ function scoreStoryCandidate(
   };
 }
 
-function chooseTemplateForMode(mode: ProductionBriefSpec['mode']): NarrativeTemplateId {
-  switch (mode) {
+function chooseTemplateForGenre(spec: ProductionBriefSpec): NarrativeTemplateId {
+  switch (spec.detectedGenre) {
+    case 'interview':
+      return 'interview_qa';
+    case 'webinar':
+    case 'education':
+      return 'educational_breakdown';
+    case 'news':
+      return 'problem_explanation_solution';
+    case 'event':
+      return 'event_recap';
+    case 'storytelling':
+      return 'emotional_storytelling';
+    case 'film':
+      return 'narrative_recap';
+    case 'promo':
+      return 'problem_demo_cta';
+    case 'gaming':
+      return 'highlight_compilation';
+    case 'reaction':
+      return 'reaction_callback';
+    case 'podcast':
+      return 'question_answer';
+    case 'vlog':
+      return 'highlight_compilation';
+    default:
+      break;
+  }
+  switch (spec.mode) {
     case 'affiliate':
       return 'problem_demo_cta';
     case 'podcast':
@@ -212,6 +275,8 @@ function chooseTemplateForMode(mode: ProductionBriefSpec['mode']): NarrativeTemp
       return 'reaction_callback';
     case 'film':
       return 'teaser_reveal_promo';
+    case 'gaming':
+      return 'highlight_compilation';
     default:
       return 'cold_open_arc';
   }
@@ -221,6 +286,7 @@ export interface StoryPlannerInput {
   spec: ProductionBriefSpec;
   semanticIndex: SemanticAssetIndex;
   assets: MediaAsset[];
+  assetAnalyses?: AssetAnalysisResult[];
   aiPreferredHook?: string;
   aiHookOptions?: string[];
   aiStoryArc?: string;
@@ -235,12 +301,14 @@ export interface StoryPlannerInput {
  */
 export function planBestStory(input: StoryPlannerInput): StoryPlan {
   const { spec, semanticIndex, aiPreferredHook, aiHookOptions = [], aiStoryArc } = input;
+  const analysisMap = new Map((input.assetAnalyses ?? []).map((a) => [a.assetId, a]));
   const duplicateIds = new Set(semanticIndex.duplicates.flatMap((g) => g.duplicateAssetIds));
   const canonicalMoments = semanticIndex.moments.filter((m) => !duplicateIds.has(m.assetId));
   const pool = canonicalMoments.length > 0 ? canonicalMoments : semanticIndex.moments;
 
   const bumpers = pool.filter((m) => m.narrativeRole === 'bumper');
-  const primaryBumper = bumpers.slice(0, 1);
+  // Only force-append bumpers when the brief requires it (never impose campaign rules universally)
+  const requiredBumperPool = spec.constraints.requireBumperEnding ? bumpers.slice(0, 1) : [];
   const bodyPool = pool.filter((m) => m.narrativeRole !== 'bumper');
 
   const safeHook = ensureHookContainsBriefKeyword(
@@ -249,6 +317,7 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
     spec.normalizedBrief
   );
 
+  const genreTemplate = chooseTemplateForGenre(spec);
   const candidates: StoryCandidate[] = [];
 
   // Candidate 1: AI Vision Director's ordered arc (preserved when available)
@@ -259,14 +328,14 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
       .filter((m): m is SceneMoment => Boolean(m));
     if (picked.length > 0) {
       const hasBumper = picked.some((m) => m.narrativeRole === 'bumper');
-      const raw = dedupeOverlappingMoments(hasBumper ? picked : [...picked, ...primaryBumper]);
-      const finalMoments = trimCandidateMomentsToBudget(raw, spec.constraints.maxDurationSec);
+      const raw = dedupeOverlappingMoments(hasBumper ? picked : [...picked, ...requiredBumperPool]);
+      const finalMoments = trimCandidateMomentsToBudget(raw, spec.constraints.maxDurationSec, analysisMap);
       const warns: string[] = [];
       const score = scoreStoryCandidate(finalMoments, safeHook, spec, duplicateIds, warns);
       candidates.push({
         candidateId: 'story-ai-director',
-        title: spec.editorialConcepts[0]?.title || 'Alur Utama AI Director',
-        template: spec.editorialConcepts.length > 0 ? 'brief_custom' : chooseTemplateForMode(spec.mode),
+        title: spec.editorialConcepts[0]?.title || `Alur Utama AI (${spec.detectedGenre ?? spec.mode})`,
+        template: spec.editorialConcepts.length > 0 ? 'brief_custom' : genreTemplate,
         summary: aiStoryArc || 'Urutan adegan disusun langsung oleh AI Vision Director sesuai brief dan dialog.',
         storyArc: aiStoryArc || finalMoments.map((m) => m.narrativeRole).join(' → '),
         hookText: safeHook,
@@ -275,6 +344,7 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
         estimatedDurationSec: sumDur(finalMoments),
         score,
         warnings: warns,
+        aiRationale: aiStoryArc || 'Alur dipilih AI Vision berdasarkan kesesuaian visual, dialog, dan tujuan konten.',
         provenance: semanticIndex.builtWith,
       });
     }
@@ -298,15 +368,15 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
       bestHookMoment,
       ...setupMoments.slice(0, 2),
       ...payoffMoments.slice(0, 2),
-      ...primaryBumper,
+      ...requiredBumperPool,
     ]);
-    const coldMoments = trimCandidateMomentsToBudget(rawCold, spec.constraints.maxDurationSec);
+    const coldMoments = trimCandidateMomentsToBudget(rawCold, spec.constraints.maxDurationSec, analysisMap);
     const warns: string[] = [];
     const coldScore = scoreStoryCandidate(coldMoments, safeHook, spec, duplicateIds, warns);
     candidates.push({
       candidateId: 'story-cold-open',
       title: 'Cold Open → Konteks → Payoff',
-      template: 'cold_open_arc',
+      template: genreTemplate === 'brief_custom' ? 'cold_open_arc' : genreTemplate,
       summary: 'Membuka dengan momen energi tertinggi, memberi konteks singkat, lalu menutup dengan reaksi/puncak.',
       storyArc: coldMoments.map((m) => m.narrativeRole).join(' → '),
       hookText: safeHook,
@@ -315,6 +385,7 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
       estimatedDurationSec: sumDur(coldMoments),
       score: coldScore,
       warnings: warns,
+      aiRationale: `Disusun lokal untuk genre ${spec.detectedGenre ?? spec.mode} memakai template ${genreTemplate} agar langsung menarik perhatian di awal.`,
       provenance: 'deterministic',
     });
   }
@@ -325,14 +396,23 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
       const assetCmp = a.assetId.localeCompare(b.assetId);
       return assetCmp !== 0 ? assetCmp : a.sourceStart - b.sourceStart;
     });
-    const rawChrono = dedupeOverlappingMoments([...chronological.slice(0, 6), ...primaryBumper]);
-    const chronoMoments = trimCandidateMomentsToBudget(rawChrono, spec.constraints.maxDurationSec);
+    const rawChrono = dedupeOverlappingMoments([...chronological.slice(0, 6), ...requiredBumperPool]);
+    const chronoMoments = trimCandidateMomentsToBudget(rawChrono, spec.constraints.maxDurationSec, analysisMap);
     const warns: string[] = [];
     const chronoScore = scoreStoryCandidate(chronoMoments, safeHook, spec, duplicateIds, warns);
     candidates.push({
       candidateId: 'story-chronological',
       title: 'Alur Kronologis Natural',
-      template: spec.mode === 'podcast' ? 'question_answer' : 'teaser_reveal_promo',
+      template:
+        spec.detectedGenre === 'interview'
+          ? 'interview_qa'
+          : spec.detectedGenre === 'education' || spec.detectedGenre === 'webinar'
+            ? 'educational_breakdown'
+            : spec.detectedGenre === 'event'
+              ? 'event_recap'
+              : spec.mode === 'podcast'
+                ? 'question_answer'
+                : 'narrative_recap',
       summary: 'Menjaga urutan kronologis percakapan/adegan agar konteks asli tidak pernah terpotong.',
       storyArc: chronoMoments.map((m) => m.narrativeRole).join(' → '),
       hookText: safeHook,
@@ -341,13 +421,14 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
       estimatedDurationSec: sumDur(chronoMoments),
       score: chronoScore,
       warnings: warns,
+      aiRationale: 'Menjaga urutan asli pembicaraan atau peristiwa agar informasi dan alur logika tetap utuh.',
       provenance: 'deterministic',
     });
   }
 
   // Fallback empty candidate safeguard
   if (candidates.length === 0) {
-    const emptyMoments = [...primaryBumper];
+    const emptyMoments = [...requiredBumperPool];
     candidates.push({
       candidateId: 'story-empty',
       title: 'Tidak ada momen video valid',
@@ -360,6 +441,7 @@ export function planBestStory(input: StoryPlannerInput): StoryPlan {
       estimatedDurationSec: sumDur(emptyMoments),
       score: scoreStoryCandidate(emptyMoments, safeHook, spec, duplicateIds, ['Upload minimal 1 klip video.']),
       warnings: ['Upload minimal 1 klip video.'],
+      aiRationale: 'Belum tersedia momen video valid untuk dirangkai.',
       provenance: 'fallback',
     });
   }

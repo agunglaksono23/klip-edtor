@@ -124,6 +124,10 @@ export function applyRevisionActionsToEDL(
         didApply = true;
         break;
       case 'move_bumper_last': {
+        if (!spec.constraints.requireBumperEnding) {
+          didApply = false;
+          break;
+        }
         const sorted = [...next.items].sort((a, b) => {
           if (a.category === 'bumper' && b.category !== 'bumper') return 1;
           if (a.category !== 'bumper' && b.category === 'bumper') return -1;

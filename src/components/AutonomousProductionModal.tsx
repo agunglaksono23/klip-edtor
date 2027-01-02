@@ -20,6 +20,12 @@ import {
   Subtitles,
   X,
 } from 'lucide-react';
+import {
+  detectDeviceCapabilities,
+  resolveRenderProfileSettings,
+  type DeviceCapabilityReport,
+} from '../services/capabilities/deviceCapabilities';
+import { summarizeAIUsage } from '../services/ai/aiTaskRouter';
 import { formatQCReportText } from '../services/publication/publicationPackage';
 import { computeWeightedProgressPercent } from '../services/production/productionProgress';
 import { ALL_PRODUCTION_STAGES, STAGE_LABELS } from '../services/production/productionState';
@@ -29,6 +35,7 @@ import type {
   ProductionRunResult,
   QCStatus,
   RenderProfileResolution,
+  RenderQualityProfile,
 } from '../services/types';
 
 interface AutonomousProductionModalProps {
@@ -44,7 +51,9 @@ interface AutonomousProductionModalProps {
   onStartProduction: (opts: {
     shouldRender: boolean;
     resolution: RenderProfileResolution;
+    qualityProfile?: RenderQualityProfile;
     preferredCandidateId?: string;
+    startFromStage?: 'planning_story' | 'building_edl' | 'rendering';
   }) => void;
   onCancel: () => void;
   onRerenderManualEdit: (resolution: RenderProfileResolution) => void;
@@ -72,10 +81,19 @@ function ProvenanceBadge({ prov }: { prov?: ProcessingProvenance }) {
   const styles =
     prov === 'ai'
       ? 'border-[#3B82F6]/40 bg-[#3B82F6]/12 text-[#93C5FD]'
-      : prov === 'fallback'
-        ? 'border-[#F59E0B]/40 bg-[#F59E0B]/12 text-[#FCD34D]'
-        : 'border-[#3A404D] bg-[#1D2129] text-[#B3BAC6]';
-  const label = prov === 'ai' ? 'AI' : prov === 'fallback' ? 'Cadangan' : 'Lokal';
+      : prov === 'hybrid'
+        ? 'border-[#A855F7]/40 bg-[#A855F7]/12 text-[#D8B4FE]'
+        : prov === 'fallback'
+          ? 'border-[#F59E0B]/40 bg-[#F59E0B]/12 text-[#FCD34D]'
+          : 'border-[#3A404D] bg-[#1D2129] text-[#B3BAC6]';
+  const label =
+    prov === 'ai'
+      ? 'AI'
+      : prov === 'hybrid'
+        ? 'Hybrid'
+        : prov === 'fallback'
+          ? 'Cadangan'
+          : 'Lokal';
   return (
     <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${styles}`}>
       {label}
@@ -117,8 +135,26 @@ export function AutonomousProductionModal({
 }: AutonomousProductionModalProps) {
   const [tab, setTab] = useState<ModalTab>('monitor');
   const [shouldRender, setShouldRender] = useState(true);
-  const [resolution, setResolution] = useState<RenderProfileResolution>(1080);
+  const [qualityProfile, setQualityProfile] = useState<RenderQualityProfile>('balanced');
+  const [capabilities, setCapabilities] = useState<DeviceCapabilityReport | null>(null);
   const [renderedUrl, setRenderedUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    detectDeviceCapabilities(aiConfigured)
+      .then((cap) => {
+        if (!active) return;
+        setCapabilities(cap);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open, aiConfigured]);
+
+  const resolvedProfile = resolveRenderProfileSettings(qualityProfile, capabilities ?? undefined);
+  const resolution = resolvedProfile.resolution;
 
   // Switch cleanly to Review when a fresh run finishes
   useEffect(() => {
@@ -258,21 +294,28 @@ export function AutonomousProductionModal({
                       Render & QC Video Aktual
                     </label>
                     <label className="inline-flex items-center gap-1.5">
-                      <span>Resolusi:</span>
+                      <span>Profil Kualitas:</span>
                       <select
-                        value={resolution}
+                        value={qualityProfile}
                         disabled={isRunning}
-                        onChange={(e) => setResolution(Number(e.target.value) as RenderProfileResolution)}
+                        onChange={(e) => setQualityProfile(e.target.value as RenderQualityProfile)}
                         className="rounded border border-[#2A2F3A] bg-[#0B0C0E] px-1.5 py-0.5 text-[11.5px] text-[#E2E8F0]"
                       >
-                        <option value={1080}>1080p Full HD</option>
-                        <option value={720}>720p Cepat</option>
+                        {(capabilities?.renderProfiles ?? [
+                          { id: 'fast', label: 'Fast · 720p 30fps' },
+                          { id: 'balanced', label: 'Balanced · 1080p 30fps' },
+                          { id: 'high', label: 'High · 1080p 30/60fps' },
+                        ]).map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
                       </select>
                     </label>
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
                   {isRunning ? (
                     <button
                       type="button"
@@ -283,19 +326,70 @@ export function AutonomousProductionModal({
                       Batalkan
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={!hasVideoAssets}
-                      onClick={() => onStartProduction({ shouldRender, resolution })}
-                      data-testid="start-autonomous-production-btn"
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A1F] px-4 py-2.5 text-xs font-bold text-[#0B0C0E] transition-colors hover:bg-[#FF7340] disabled:cursor-not-allowed disabled:bg-[#232730] disabled:text-[#6E7685]"
-                    >
-                      <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                      PRODUKSI VIDEO OTOMATIS
-                    </button>
+                    <>
+                      {result && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onStartProduction({
+                              shouldRender,
+                              resolution,
+                              qualityProfile,
+                              startFromStage: 'planning_story',
+                            })
+                          }
+                          title="Susun ulang alur cerita & render tanpa memindai ulang media yang sudah di-cache"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#3A404D] bg-[#181B21] px-3 py-2 text-[11px] font-semibold text-[#E2E8F0] transition-colors hover:border-[#FF5A1F]"
+                        >
+                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                          Ulang dari Cerita
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!hasVideoAssets}
+                        onClick={() => onStartProduction({ shouldRender, resolution, qualityProfile })}
+                        data-testid="start-autonomous-production-btn"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A1F] px-4 py-2.5 text-xs font-bold text-[#0B0C0E] transition-colors hover:bg-[#FF7340] disabled:cursor-not-allowed disabled:bg-[#232730] disabled:text-[#6E7685]"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                        PRODUKSI VIDEO OTOMATIS
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
+
+              {/* Device & AI Capability Strip */}
+              {capabilities && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#232730] bg-[#11141A] px-3.5 py-2 text-[11px] text-[#9CA3B0]">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span>
+                      Strategi:{' '}
+                      <strong className="text-[#E2E8F0]">{capabilities.executionStrategyLabel}</strong>
+                    </span>
+                    <span>
+                      WebCodecs:{' '}
+                      <strong className={capabilities.webCodecsSupported ? 'text-[#86EFAC]' : 'text-[#FCD34D]'}>
+                        {capabilities.webCodecsSupported ? 'Aktif' : 'Fallback'}
+                      </strong>
+                    </span>
+                    <span>
+                      WebGPU:{' '}
+                      <strong className="text-[#CBD5E1]">
+                        {capabilities.webGpuSupported ? 'Tersedia' : 'Canvas 2D'}
+                      </strong>
+                    </span>
+                    {capabilities.cpuCores != null && <span>{capabilities.cpuCores} core</span>}
+                    {capabilities.deviceMemoryGb != null && <span>~{capabilities.deviceMemoryGb} GB RAM</span>}
+                  </div>
+                  {result?.analysisMethodSummary && (
+                    <span className="text-[10.5px] text-[#93C5FD]">
+                      Metode: {result.analysisMethodSummary}
+                    </span>
+                  )}
+                </div>
+              )}
 
               {errorMessage && (
                 <div className="flex items-start gap-2 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]">
@@ -397,6 +491,30 @@ export function AutonomousProductionModal({
                   </ul>
                 </div>
               )}
+
+              {job?.logs && job.logs.length > 0 && (
+                <div className="space-y-1.5 rounded-lg border border-[#232730] bg-[#111318] p-3">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-[#CBD5E1]">
+                    <span>Log Eksekusi ({job.logs.length})</span>
+                    {result?.aiUsage && result.aiUsage.length > 0 && (
+                      <span className="font-mono text-[10px] text-[#93C5FD]">
+                        {summarizeAIUsage(result.aiUsage).totalCalls} panggilan AI ·{' '}
+                        {summarizeAIUsage(result.aiUsage).modelsUsed.join(', ')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="max-h-36 space-y-1 overflow-y-auto pr-1 font-mono text-[10.5px]">
+                    {job.logs.slice(-24).map((entry) => (
+                      <div key={entry.id} className="flex items-start justify-between gap-2 text-[#9CA3B0]">
+                        <span className={entry.level === 'warning' ? 'text-[#FCD34D]' : entry.level === 'error' ? 'text-[#FCA5A5]' : ''}>
+                          [{entry.stage}] {entry.message}
+                        </span>
+                        <ProvenanceBadge prov={entry.provenance} />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -442,6 +560,45 @@ export function AutonomousProductionModal({
                         </div>
                       ))}
                     </div>
+                    {result.briefSpec.constraintTaxonomy && (
+                      <div className="grid gap-1.5 pt-2 text-[10.5px] sm:grid-cols-3">
+                        <div className="rounded border border-[#232730] bg-[#0F1115] p-2">
+                          <div className="font-semibold text-[#FF956B]">Aturan Wajib ({result.briefSpec.constraintTaxonomy.mandatoryRules.length})</div>
+                          <div className="mt-0.5 line-clamp-3 text-[#9CA3B0]">
+                            {result.briefSpec.constraintTaxonomy.mandatoryRules.join(' • ') || 'Tidak ada syarat wajib khusus.'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[#232730] bg-[#0F1115] p-2">
+                          <div className="font-semibold text-[#93C5FD]">Preferensi & Genre ({result.briefSpec.detectedGenre ?? result.briefSpec.mode})</div>
+                          <div className="mt-0.5 line-clamp-3 text-[#9CA3B0]">
+                            {result.briefSpec.constraintTaxonomy.userPreferences.join(' • ')}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[#232730] bg-[#0F1115] p-2">
+                          <div className="font-semibold text-[#CBD5E1]">Aturan Platform & Perangkat</div>
+                          <div className="mt-0.5 line-clamp-3 text-[#9CA3B0]">
+                            {[
+                              ...result.briefSpec.constraintTaxonomy.platformRules,
+                              ...result.briefSpec.constraintTaxonomy.technicalConstraints.slice(0, 1),
+                            ].join(' • ')}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Creative Direction Rationale */}
+                  <section className="space-y-1.5 rounded-lg border border-[#232730] bg-[#14171D] p-4 text-[11.5px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold text-[#F4F5F7]">
+                        Alasan Keputusan Kreatif ({result.direction.styleId} · {result.direction.cuttingRhythm})
+                      </h3>
+                      <ProvenanceBadge prov={result.direction.provenance} />
+                    </div>
+                    <p className="text-[#CBD5E1]">{result.direction.directorNote}</p>
+                    <p className="text-[10.5px] text-[#8B93A1]">
+                      Transisi: {result.direction.transitionStrategy} • SFX: {result.direction.audioStrategy.sfxPack} ({Math.round(result.direction.audioStrategy.sfxVolume * 100)}%) • BGM Ducking: {result.direction.audioStrategy.bgmDucking ? 'Aktif' : 'Nonaktif'}
+                    </p>
                   </section>
 
                   {/* Media & Duplicate Summary */}
@@ -501,6 +658,11 @@ export function AutonomousProductionModal({
                                 </span>
                               </div>
                               <p className="mt-1 text-[10.5px] text-[#9CA3B0]">{cand.summary}</p>
+                              {cand.aiRationale && (
+                                <p className="mt-0.5 text-[10px] text-[#93C5FD]/90">
+                                  Alasan: {cand.aiRationale}
+                                </p>
+                              )}
                               <p className="mt-1 text-[10.5px] text-[#6E7685]">
                                 {cand.moments.length} potongan • ~{cand.estimatedDurationSec}s • Kepatuhan {cand.score.briefCompliance}/100
                               </p>
@@ -513,7 +675,9 @@ export function AutonomousProductionModal({
                                   onStartProduction({
                                     shouldRender,
                                     resolution,
+                                    qualityProfile,
                                     preferredCandidateId: cand.candidateId,
+                                    startFromStage: 'planning_story',
                                   })
                                 }
                                 className="w-fit rounded border border-[#3A404D] bg-[#181B21] px-2.5 py-1 text-[11px] font-medium text-[#E2E8F0] hover:border-[#FF5A1F]"

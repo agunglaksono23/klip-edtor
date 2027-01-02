@@ -217,7 +217,7 @@ function normalizeBriefPayload(parsed) {
   const minDuration = Number.isFinite(minRaw) ? Math.max(5, Math.min(180, minRaw)) : 15;
   const maxDuration = Number.isFinite(maxRaw) ? Math.max(minDuration, Math.min(300, maxRaw)) : Math.max(minDuration + 15, 60);
   const hookPctRaw = Math.round(Number(parsed.maxHookPercent));
-  const maxHookPercent = Number.isFinite(hookPctRaw) ? Math.max(10, Math.min(100, hookPctRaw)) : 40;
+  const maxHookPercent = Number.isFinite(hookPctRaw) && hookPctRaw > 0 ? Math.max(10, Math.min(100, hookPctRaw)) : 0;
   const bannedWords = extractStringList(parsed.bannedWords, 30);
   const requiredHashtags = normalizeHashtags(parsed.requiredHashtags, [], 15);
   const recommendedHooks = extractStringList(parsed.recommendedHooks, 8).map(
@@ -664,10 +664,342 @@ function extractCitationSources(interaction) {
   return Array.from(byUrl.entries()).slice(0, 8).map(([url, title]) => ({ url, title }));
 }
 
+// api/_lib/aiProviderManager.ts
+var AI_TASK_ROUTES = {
+  brief_parsing: {
+    task: "brief_parsing",
+    primaryModel: FAST_MODEL,
+    fallbackModel: void 0,
+    method: "text_reasoning",
+    timeoutMs: 24e3,
+    thinkingLevel: "low",
+    description: "Ekstraksi aturan, larangan, konsep, dan batasan dari brief pengguna."
+  },
+  transcript_extraction: {
+    task: "transcript_extraction",
+    primaryModel: TRANSCRIBE_MODEL,
+    fallbackModel: FAST_MODEL,
+    method: "audio_transcript",
+    timeoutMs: 32e3,
+    fallbackTimeoutMs: 22e3,
+    thinkingLevel: "low",
+    description: "Transkripsi audio ucapan asli dengan timestamp per frasa."
+  },
+  vision_scene_analysis: {
+    task: "vision_scene_analysis",
+    primaryModel: PRO_MODEL,
+    fallbackModel: FAST_MODEL,
+    method: "storyboard_vision",
+    timeoutMs: 65e3,
+    fallbackTimeoutMs: 3e4,
+    thinkingLevel: "low",
+    description: "Analisa storyboard contact sheet ber-timestamp dan konteks dialog untuk memilih momen."
+  },
+  story_planning: {
+    task: "story_planning",
+    primaryModel: PRO_MODEL,
+    fallbackModel: FAST_MODEL,
+    method: "text_reasoning",
+    timeoutMs: 3e4,
+    fallbackTimeoutMs: 18e3,
+    thinkingLevel: "low",
+    description: "Penyusunan alur cerita dan urutan adegan sesuai karakter materi."
+  },
+  creative_direction: {
+    task: "creative_direction",
+    primaryModel: PRO_MODEL,
+    fallbackModel: FAST_MODEL,
+    method: "text_reasoning",
+    timeoutMs: 24e3,
+    fallbackTimeoutMs: 15e3,
+    thinkingLevel: "low",
+    description: "Penentuan pacing, transisi, warna, subtitle, dan audio berdasarkan konteks konten."
+  },
+  copy_generation: {
+    task: "copy_generation",
+    primaryModel: FAST_MODEL,
+    fallbackModel: void 0,
+    method: "text_reasoning",
+    timeoutMs: 2e4,
+    thinkingLevel: "minimal",
+    description: "Pembuatan hook pembuka, judul, caption, dan hashtag sesuai brief."
+  },
+  trend_research: {
+    task: "trend_research",
+    primaryModel: PRO_MODEL,
+    fallbackModel: FAST_MODEL,
+    method: "web_grounded_search",
+    timeoutMs: 36e3,
+    fallbackTimeoutMs: 18e3,
+    thinkingLevel: "minimal",
+    description: "Riset tren opsional berbasis pencarian web real-time (hanya saat diminta pengguna)."
+  },
+  render_critique: {
+    task: "render_critique",
+    primaryModel: FAST_MODEL,
+    fallbackModel: void 0,
+    method: "keyframe_vision",
+    timeoutMs: 25e3,
+    thinkingLevel: "low",
+    description: "Inspeksi visual sampel keyframe hasil render akhir."
+  }
+};
+var MAX_TELEMETRY_HISTORY = 120;
+var telemetryLog = [];
+function recordAITelemetry(entry) {
+  telemetryLog.push(entry);
+  if (telemetryLog.length > MAX_TELEMETRY_HISTORY) {
+    telemetryLog.splice(0, telemetryLog.length - MAX_TELEMETRY_HISTORY);
+  }
+}
+function getAITelemetrySummary() {
+  const totalCalls = telemetryLog.length;
+  if (totalCalls === 0) {
+    return {
+      totalCalls: 0,
+      succeededCalls: 0,
+      fallbackCalls: 0,
+      failedCalls: 0,
+      avgLatencyMs: 0,
+      totalEstimatedTokens: 0,
+      recentCalls: []
+    };
+  }
+  const succeededCalls = telemetryLog.filter((t) => t.ok).length;
+  const fallbackCalls = telemetryLog.filter((t) => t.usedFallback).length;
+  const failedCalls = totalCalls - succeededCalls;
+  const avgLatencyMs = Math.round(
+    telemetryLog.reduce((s, t) => s + t.latencyMs, 0) / totalCalls
+  );
+  const totalEstimatedTokens = telemetryLog.reduce(
+    (s, t) => s + t.estimatedInputTokens + t.estimatedOutputTokens,
+    0
+  );
+  return {
+    totalCalls,
+    succeededCalls,
+    fallbackCalls,
+    failedCalls,
+    avgLatencyMs,
+    totalEstimatedTokens,
+    recentCalls: telemetryLog.slice(-15)
+  };
+}
+function listConfiguredProviders() {
+  const geminiReady = hasGeminiApiKey();
+  return [
+    {
+      id: "gemini",
+      name: "Google Gemini (Server-Side)",
+      configured: geminiReady,
+      role: "primary",
+      capabilities: [
+        "brief_parsing",
+        "transcript_extraction",
+        "vision_scene_analysis",
+        "story_planning",
+        "creative_direction",
+        "copy_generation",
+        "trend_research",
+        "render_critique"
+      ],
+      note: geminiReady ? "API key terpasang di server. Kunci tidak pernah dikirim ke browser." : "GEMINI_API_KEY belum terpasang di environment server \u2014 sistem akan menggunakan mode lokal deterministik."
+    },
+    {
+      id: "local-deterministic",
+      name: "Engine Lokal Deterministik",
+      configured: true,
+      role: "fallback",
+      capabilities: ["brief_parsing", "story_planning", "creative_direction"],
+      note: "Aktif otomatis saat AI tidak tersedia atau gagal. Tidak mengklaim analisa semantik AI."
+    }
+  ];
+}
+function getPublicRoutingSnapshot() {
+  const routes = {};
+  for (const key of Object.keys(AI_TASK_ROUTES)) {
+    const r = AI_TASK_ROUTES[key];
+    routes[key] = {
+      model: r.primaryModel,
+      fallbackModel: r.fallbackModel,
+      method: r.method,
+      description: r.description
+    };
+  }
+  return {
+    providers: listConfiguredProviders(),
+    routes,
+    usage: getAITelemetrySummary()
+  };
+}
+function classifyAIError(err) {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes("AI_TIMEOUT") || raw.toLowerCase().includes("timeout")) return "timeout";
+  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) return "rate_limit";
+  if (raw.includes("API_KEY") || raw.includes("PERMISSION_DENIED") || raw.includes("403")) return "auth";
+  if (raw.includes("EMPTY")) return "empty";
+  if (raw.includes("JSON") || raw.includes("Unexpected token")) return "invalid_json";
+  return "provider_error";
+}
+function isFatalAIAuthOrQuotaError(err) {
+  const kind = classifyAIError(err);
+  return kind === "auth";
+}
+function estimateApproxChars(input) {
+  if (typeof input === "string") return input.length;
+  if (Array.isArray(input)) {
+    return input.reduce((sum, item) => {
+      if (typeof item === "string") return sum + item.length;
+      if (item && typeof item === "object") {
+        const o = item;
+        if (typeof o.text === "string") return sum + o.text.length;
+        if (typeof o.data === "string") return sum + Math.min(2400, Math.round(o.data.length / 800));
+      }
+      return sum + 120;
+    }, 0);
+  }
+  return 0;
+}
+function tryParseJsonObject(rawText) {
+  const cleaned = sanitizeJsonText(rawText);
+  if (!cleaned.trim()) {
+    return { ok: false, error: "Respons JSON kosong." };
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed === null || typeof parsed !== "object") {
+      return { ok: false, error: "Respons bukan objek JSON valid." };
+    }
+    return { ok: true, value: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Gagal parsing JSON respons AI."
+    };
+  }
+}
+async function executeRoutedJsonTask(opts) {
+  const route = AI_TASK_ROUTES[opts.task];
+  const t0 = Date.now();
+  const inputApproxChars = estimateApproxChars(opts.input);
+  const estimatedInputTokens = Math.max(1, Math.round(inputApproxChars / 4));
+  const callModel = async (model, thinkingLevel, timeoutMs) => {
+    if (opts.invokeModel) {
+      return opts.invokeModel({
+        model,
+        systemInstruction: opts.systemInstruction,
+        input: opts.input,
+        thinkingLevel,
+        responseFormat: opts.responseFormat,
+        timeoutMs
+      });
+    }
+    const ai = getGeminiClient();
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model,
+        system_instruction: opts.systemInstruction,
+        input: opts.input,
+        generation_config: { thinking_level: thinkingLevel },
+        store: false,
+        response_format: opts.responseFormat
+      }),
+      timeoutMs
+    );
+    return interaction.output_text ?? "";
+  };
+  const candidates = [
+    {
+      model: route.primaryModel,
+      thinking: opts.thinkingLevel ?? route.thinkingLevel,
+      timeout: opts.timeoutMs ?? route.timeoutMs,
+      isFallback: false
+    }
+  ];
+  if (route.fallbackModel && route.fallbackModel !== route.primaryModel) {
+    candidates.push({
+      model: route.fallbackModel,
+      thinking: opts.fallbackThinkingLevel ?? "medium",
+      timeout: opts.fallbackTimeoutMs ?? Math.round((opts.timeoutMs ?? route.timeoutMs) * 0.6),
+      isFallback: true
+    });
+  }
+  let lastError = null;
+  let attempts = 0;
+  for (const cand of candidates) {
+    attempts++;
+    try {
+      const rawText = await callModel(cand.model, cand.thinking, cand.timeout);
+      if (!rawText || !rawText.trim()) {
+        throw new Error("AI_RESPONSE_EMPTY");
+      }
+      const parsed = tryParseJsonObject(rawText);
+      if (!parsed.ok) {
+        throw new Error(`INVALID_JSON: ${parsed.error}`);
+      }
+      const latencyMs2 = Date.now() - t0;
+      const estimatedOutputTokens = Math.max(1, Math.round(rawText.length / 4));
+      recordAITelemetry({
+        provider: "gemini",
+        task: opts.task,
+        model: cand.model,
+        method: route.method,
+        latencyMs: latencyMs2,
+        usedFallback: cand.isFallback,
+        attempts,
+        inputApproxChars,
+        outputApproxChars: rawText.length,
+        estimatedInputTokens,
+        estimatedOutputTokens,
+        ok: true,
+        timestamp: Date.now()
+      });
+      return {
+        data: parsed.value,
+        aiMeta: {
+          provider: "gemini",
+          task: opts.task,
+          modelUsed: cand.model,
+          usedFallback: cand.isFallback,
+          method: route.method,
+          latencyMs: latencyMs2,
+          attempts,
+          estimatedInputTokens,
+          estimatedOutputTokens
+        }
+      };
+    } catch (err) {
+      lastError = err;
+      if (isFatalAIAuthOrQuotaError(err)) {
+        break;
+      }
+    }
+  }
+  const latencyMs = Date.now() - t0;
+  recordAITelemetry({
+    provider: "gemini",
+    task: opts.task,
+    model: candidates[candidates.length - 1].model,
+    method: route.method,
+    latencyMs,
+    usedFallback: candidates.length > 1 && attempts > 1,
+    attempts,
+    inputApproxChars,
+    outputApproxChars: 0,
+    estimatedInputTokens,
+    estimatedOutputTokens: 0,
+    ok: false,
+    errorKind: classifyAIError(lastError),
+    timestamp: Date.now()
+  });
+  throw lastError instanceof Error ? lastError : new Error(String(lastError || "AI_TASK_FAILED"));
+}
+
 // api/_lib/handlers.ts
 var MAX_SCAN_JSON_BYTES = 48e5;
 var MAX_AUDIO_BASE64_BYTES = 42e5;
 function handleHealth(runtime) {
+  const snapshot = getPublicRoutingSnapshot();
   return {
     status: 200,
     body: {
@@ -678,12 +1010,14 @@ function handleHealth(runtime) {
         director: PRO_MODEL,
         fast: FAST_MODEL,
         transcribe: TRANSCRIBE_MODEL
-      }
+      },
+      providers: snapshot.providers,
+      routes: snapshot.routes,
+      usage: snapshot.usage
     }
   };
 }
 async function handleParseBrief(rawBody) {
-  const t0 = Date.now();
   const body = rawBody ?? {};
   const rawBrief = body?.rawBrief;
   if (typeof rawBrief !== "string" || rawBrief.trim().length < 15) {
@@ -692,116 +1026,108 @@ async function handleParseBrief(rawBody) {
       body: { error: "Tempel teks panduan brief minimal 15 karakter." }
     };
   }
-  const ai = getGeminiClient();
-  const interaction = await withTimeout(
-    ai.interactions.create({
-      model: FAST_MODEL,
-      system_instruction: `Ekstrak SELURUH aturan dari brief campaign video pendek (termasuk Master Creative Brief panjang) menjadi JSON akurat. Jangan mengarang aturan yang tidak tertulis di brief.
+  const routed = await executeRoutedJsonTask({
+    task: "brief_parsing",
+    systemInstruction: `Ekstrak SELURUH aturan dari brief/panduan produksi video pendek (podcast, edukasi, wawancara, film, webinar, vlog, promosi produk, dokumentasi acara, maupun kampanye brand) menjadi JSON akurat. Jangan mengarang aturan yang tidak tertulis di brief.
 WAJIB ekstrak jika tertulis di brief:
-- castList: semua tokoh, karakter, artis, host, atau bintang tamu beserta perannya.
-- requiredPromoMessage: pesan promosi wajib yang harus disampaikan kepada penonton (beda dari CTA jika keduanya terpisah).
-- requiredHookKeywords: kata/nama yang WAJIB muncul di headline/hook pembuka (mis. "Bossman", "My Stupid Boss 3").
+- castList: semua tokoh, pembicara, host, narasumber, atau bintang tamu beserta perannya.
+- requiredPromoMessage: pesan utama atau pesan promosi wajib yang harus disampaikan kepada penonton (beda dari CTA jika keduanya terpisah).
+- requiredHookKeywords: kata/nama/topik yang WAJIB muncul di headline/hook pembuka (biarkan [] bila tidak diwajibkan brief).
 - editorialConcepts: setiap pilihan konsep/ide kreatif resmi (title, theme, headline, flow).
 - recommendedHooks: daftar headline pembuka dari setiap konsep/rekomendasi brief.
-- prohibitedRules: ringkasan larangan campaign yang panjang (mis. dilarang footage film lain, dilarang tanggal tertentu, dilarang hashtag/tag brand tertentu).
-- bannedWords: kata/brand/tag spesifik yang dilarang disebut di teks/caption/hashtag (mis. "falcon").
+- prohibitedRules: ringkasan larangan khusus yang tertulis di brief (biarkan [] bila tidak ada).
+- bannedWords: kata/brand/tag spesifik yang dilarang disebut di teks/caption/hashtag (biarkan [] bila tidak ada).
 - editingStandards: aturan teknis/gaya editing penting (mis. "Satu fokus utama", "Bumper utuh tanpa dipotong", "Transisi sederhana").
-- endingOrder: urutan penutup video (mis. "Pesan promosi \u2192 CTA \u2192 Official Bumper utuh").
-- materialSlots: semua daftar materi resmi yang disebut (Teaser, Klip, Reaksi, Official Bumper, dll).
+- endingOrder: urutan penutup video jika diwajibkan brief (biarkan "" bila tidak diminta).
+- maxHookPercent: 0 bila brief TIDAK membatasi persentase durasi hook eksternal.
+- requireBumperEnding: true HANYA bila brief secara eksplisit mewajibkan bumper/outro penutup.
+- materialSlots: semua daftar materi yang disebut (Klip utama, Reaksi, B-roll, Bumper, dll).
 - requiredHashtags selalu diawali "#". Deteksi mode: universal, podcast, reaksi, film, gaming, affiliate, atau custom.`,
-      input: rawBrief.trim().slice(0, 24e3),
-      generation_config: {
-        thinking_level: rawBrief.trim().length > 1800 ? "low" : "minimal"
-      },
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            mode: {
-              type: "string",
-              enum: ["universal", "podcast", "reaksi", "film", "gaming", "affiliate", "custom"]
-            },
-            objective: { type: "string" },
-            aspectRatio: { type: "string", enum: ["9:16", "4:5", "1:1", "16:9"] },
-            minDuration: { type: "integer" },
-            maxDuration: { type: "integer" },
-            maxHookPercent: { type: "integer" },
-            allowedPlatforms: { type: "array", items: { type: "string" } },
-            requiredHashtags: { type: "array", items: { type: "string" } },
-            requiredCta: { type: "string" },
-            requiredPromoMessage: { type: "string" },
-            requiredHookKeywords: { type: "array", items: { type: "string" } },
-            optionalScreenLabel: { type: "string" },
-            bannedWords: { type: "array", items: { type: "string" } },
-            prohibitedRules: { type: "array", items: { type: "string" } },
-            editingStandards: { type: "array", items: { type: "string" } },
-            endingOrder: { type: "string" },
-            requireReactionFootage: { type: "boolean" },
-            requireMixingAsset: { type: "boolean" },
-            requireBumperEnding: { type: "boolean" },
-            bumperLabel: { type: "string" },
-            recommendedHooks: { type: "array", items: { type: "string" } },
-            editorialConcepts: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  title: { type: "string" },
-                  theme: { type: "string" },
-                  headline: { type: "string" },
-                  flow: { type: "string" }
-                },
-                required: ["title", "headline"]
-              }
-            },
-            castList: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  name: { type: "string" },
-                  role: { type: "string" }
-                },
-                required: ["name", "role"]
-              }
-            },
-            materialSlots: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  category: {
-                    type: "string",
-                    enum: ["reaksi", "trailer", "bloopers", "hook", "bumper", "music", "other"]
-                  },
-                  label: { type: "string" },
-                  required: { type: "boolean" }
-                },
-                required: ["category", "label", "required"]
-              }
+    input: rawBrief.trim().slice(0, 24e3),
+    thinkingLevel: rawBrief.trim().length > 1800 ? "low" : "minimal",
+    timeoutMs: 24e3,
+    responseFormat: {
+      type: "text",
+      mime_type: "application/json",
+      schema: {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          mode: {
+            type: "string",
+            enum: ["universal", "podcast", "reaksi", "film", "gaming", "affiliate", "custom"]
+          },
+          objective: { type: "string" },
+          aspectRatio: { type: "string", enum: ["9:16", "4:5", "1:1", "16:9"] },
+          minDuration: { type: "integer" },
+          maxDuration: { type: "integer" },
+          maxHookPercent: { type: "integer" },
+          allowedPlatforms: { type: "array", items: { type: "string" } },
+          requiredHashtags: { type: "array", items: { type: "string" } },
+          requiredCta: { type: "string" },
+          requiredPromoMessage: { type: "string" },
+          requiredHookKeywords: { type: "array", items: { type: "string" } },
+          optionalScreenLabel: { type: "string" },
+          bannedWords: { type: "array", items: { type: "string" } },
+          prohibitedRules: { type: "array", items: { type: "string" } },
+          editingStandards: { type: "array", items: { type: "string" } },
+          endingOrder: { type: "string" },
+          requireReactionFootage: { type: "boolean" },
+          requireMixingAsset: { type: "boolean" },
+          requireBumperEnding: { type: "boolean" },
+          bumperLabel: { type: "string" },
+          recommendedHooks: { type: "array", items: { type: "string" } },
+          editorialConcepts: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string" },
+                theme: { type: "string" },
+                headline: { type: "string" },
+                flow: { type: "string" }
+              },
+              required: ["title", "headline"]
             }
           },
-          required: ["title", "mode", "objective", "aspectRatio", "minDuration", "maxDuration"]
-        }
+          castList: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                role: { type: "string" }
+              },
+              required: ["name", "role"]
+            }
+          },
+          materialSlots: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                category: {
+                  type: "string",
+                  enum: ["reaksi", "trailer", "bloopers", "hook", "bumper", "music", "other"]
+                },
+                label: { type: "string" },
+                required: { type: "boolean" }
+              },
+              required: ["category", "label", "required"]
+            }
+          }
+        },
+        required: ["title", "mode", "objective", "aspectRatio", "minDuration", "maxDuration"]
       }
-    }),
-    22e3
-  );
-  const rawText = interaction.output_text ?? "";
-  if (!rawText.trim()) {
-    return { status: 502, body: { error: "Respons Gemini kosong saat membaca brief." } };
-  }
-  const parsed = JSON.parse(sanitizeJsonText(rawText));
+    }
+  });
   return {
     status: 200,
     body: {
-      ...normalizeBriefPayload(parsed),
-      modelUsed: FAST_MODEL,
-      latencyMs: Date.now() - t0
+      ...normalizeBriefPayload(routed.data),
+      modelUsed: routed.aiMeta.modelUsed,
+      latencyMs: routed.aiMeta.latencyMs,
+      aiMeta: routed.aiMeta
     }
   };
 }
@@ -856,7 +1182,7 @@ ATURAN WAJIB:
 - Caption harus menyertakan pesan promosi wajib (bila ada), CTA wajib & hashtag wajib persis bila ada.`;
   const hookInput = `Campaign: ${String(briefTitle || "-")}
 Mode Konten: ${String(mode || "universal")}
-Durasi Target: ${Number(minDuration) || 10}\u2013${Number(maxDuration) || 60} detik (Hook luar maks ${Number(maxHookPercent) || 40}%)
+Durasi Target: ${Number(minDuration) || 10}\u2013${Number(maxDuration) || 60} detik${Number(maxHookPercent) > 0 ? ` (Hook luar maks ${Number(maxHookPercent)}%)` : ""}
 Judul Klip: ${String(clipTitle || "-")}
 Hook Saat Ini: ${String(currentHook || "-")}
 Brief / Tujuan: ${String(briefObjective || "-").slice(0, 2200)}
@@ -1007,7 +1333,7 @@ async function handleAnalyzeBrief(rawBody) {
   const bannedWords = extractStringList(briefObj.bannedWords, 30);
   const narratives = extractStringList(briefObj.narratives, 5);
   const castList = formatCastList(briefObj.castList, 12);
-  const maxHookPct = Number(briefObj.maxHookPercent) || 40;
+  const maxHookPct = Number(briefObj.maxHookPercent) || 0;
   const masterDirectives = formatMasterBriefDirectives(briefObj);
   const ai = getGeminiClient();
   const audioBlock = hasAudio ? {
@@ -1108,7 +1434,15 @@ Aturan ketat ANTI-HALUSINASI:
           ],
           modelUsed: TRANSCRIBE_MODEL,
           usedTranscribeStage: true,
-          latencyMs: Date.now() - t0
+          latencyMs: Date.now() - t0,
+          aiMeta: {
+            provider: "gemini",
+            task: "transcript_extraction",
+            modelUsed: TRANSCRIBE_MODEL,
+            method: "audio_transcript",
+            latencyMs: Date.now() - t0,
+            usedFallback: false
+          }
         }
       };
     }
@@ -1204,6 +1538,8 @@ Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/en
         throw firstErr;
       }
     }
+    const totalLatencyMs = Date.now() - t0;
+    const usedFallbackModel = modelUsed !== PRO_MODEL;
     return {
       status: 200,
       body: {
@@ -1222,13 +1558,21 @@ Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/en
         ],
         modelUsed,
         usedTranscribeStage,
-        latencyMs: Date.now() - t0
+        latencyMs: totalLatencyMs,
+        aiMeta: {
+          provider: "gemini",
+          task: "transcript_extraction",
+          modelUsed,
+          method: "audio_transcript",
+          latencyMs: totalLatencyMs,
+          usedFallback: usedFallbackModel
+        }
       }
     };
   }
   const systemInstruction = `Kamu editor video vertikal profesional untuk semua niche clipping Indonesia (podcast, reaksi, film, gaming, affiliate, edukasi).
 Aturan ketat:
-- Durasi target ${minClip}-${maxClip} detik (maks total sumber ${Math.round(maxDuration)} detik, hook luar maks ${maxHookPct}%).
+- Durasi target ${minClip}-${maxClip} detik (maks total sumber ${Math.round(maxDuration)} detik${maxHookPct > 0 ? `, hook luar maks ${maxHookPct}%` : ""}).
 - Hook pembuka maksimal 9 kata, tajam, dan WAJIB memuat kata kunci wajib di brief bila ditentukan.
 - Field subtitles: transkripsikan dialog/ucapan nyata (termasuk panggilan singkat atau dialog di balik musik latar). Pecah per 2\u20134 kata per baris agar ritme cepat gaya TikTok/Reels dengan timestamp detik (start/end) presisi dan tidak melewati ${maxDuration.toFixed(1)} detik. Isi highlightWord dengan 1 kata paling berdampak. Kembalikan [] hanya jika benar-benar tidak ada ucapan sama sekali.
 - Masukkan pesan promosi wajib (bila ada), hashtag wajib (${requiredHashtags.join(", ") || "bebas"}) & CTA wajib (${String(briefObj.requiredCta || "bebas")}) di caption.
@@ -1350,7 +1694,6 @@ function computeTargetViralSec(minD, maxD) {
   return Math.min(48, Math.max(safeMin, 36));
 }
 async function handleScanAssets(rawBody) {
-  const t0 = Date.now();
   const body = rawBody ?? {};
   const approxBytes = JSON.stringify(body ?? {}).length;
   if (approxBytes > MAX_SCAN_JSON_BYTES) {
@@ -1377,78 +1720,74 @@ async function handleScanAssets(rawBody) {
   const masterDirectives = formatMasterBriefDirectives(brief);
   const hookKeywords = extractStringList(brief.requiredHookKeywords, 10);
   const inputBlocks = [];
-  const briefHeader = `TUGAS: Kamu adalah Creative Director & Senior Video Editor pendek viral Indonesia (level Opus Clip / CapCut Pro / Trailer Editor Bioskop).
+  const requireBumperEnding = Boolean(brief.requireBumperEnding);
+  const hookPctCap = Number(brief.maxHookPercent) || 0;
+  const briefHeader = `TUGAS: Kamu adalah Creative Director & Senior Video Editor Universal Indonesia (ahli menangani podcast, wawancara, webinar, edukasi, film/drama, vlog, berita, promosi produk, dokumentasi acara, maupun media sosial).
 Kamu diberi STORYBOARD CONTACT SHEET berisi potongan frame BER-TIMESTAMP KUNING (mis. 00:05.2, 00:14.8, 00:23.4) dari SELURUH durasi setiap video yang diupload.
-JANGAN PERNAH menaruh semua video mentah utuh end-to-end! POTONG dan PILIH HANYA momen terbaik, terpanas, paling emosional, atau paling memancing penasaran!
-PATUHI SELURUH ATURAN MASTER BRIEF DI BAWAH DENGAN KETAT (konsep, kata kunci hook wajib, pesan promosi, urutan ending, larangan campaign, dan bumper utuh!).
+Pilih momen terbaik, paling relevan, paling kuat secara cerita/emosi/informasi \u2014 JANGAN sekadar menaruh semua video mentah utuh tanpa kurasi!
+Sesuaikan gaya editing, pacing, transisi, dan audio dengan KARAKTER ASLI materi serta brief pengguna (jangan pakai satu pola yang sama untuk semua genre!).
 
-BRIEF CAMPAIGN:
-Campaign: ${String(brief.title || "Bebas")}
+KONTEKS BRIEF / PROYEK:
+Judul: ${String(brief.title || "Bebas")}
 Mode: ${String(brief.mode || "universal")}
 Tujuan: ${String(brief.objective || brief.rawBrief || "-").slice(0, 12e3)}
 Batas durasi brief: ${minDur}\u2013${maxDur} detik (Total bahan mentah: ${totalRawDur.toFixed(1)} dtk)
-TARGET DURASI VIRAL IDEAL: ~${idealTotal} detik (WAJIB <= ${maxDur} detik! Buat potongan padat & cepat!)
-Hook luar maks: ${Number(brief.maxHookPercent) || 40}%
-Cast/Tokoh: ${castList.join(", ") || "-"}
+TARGET DURASI IDEAL: ~${idealTotal} detik (WAJIB <= ${maxDur} detik!)
+${hookPctCap > 0 ? `Hook luar maks: ${hookPctCap}%` : "Hook luar: bebas (tidak dibatasi brief)"}
+Bumper penutup wajib: ${requireBumperEnding ? "YA (WAJIB ditaruh paling akhir utuh tanpa dipotong)" : "TIDAK (akhiri secara natural sesuai cerita/CTA)"}
+Cast/Tokoh/Pembicara: ${castList.join(", ") || "-"}
 CTA wajib: ${String(brief.requiredCta || "-")}
 Hashtag wajib: ${reqHashtags.join(" ") || "-"}
 Kata terlarang: ${bannedWords.join(", ") || "-"}
 ${masterDirectives ? `
-=== ATURAN WAJIB MASTER BRIEF ===
+=== ATURAN WAJIB BRIEF ===
 ${masterDirectives}` : ""}
 ${transcriptHint ? `
-KONTEKS DIALOG ASLI & TREN LIVE (PRIORITAS TINGGI! Potong tepat di awal/akhir kalimat atau punchline sesuai timestamp di bawah, JANGAN potong tengah kata!):
+KONTEKS DIALOG ASLI (PRIORITAS TINGGI! Potong tepat di awal/akhir kalimat atau poin penting sesuai timestamp di bawah, JANGAN potong tengah kata!):
 ${transcriptHint}` : ""}
 
 PANDUAN KLASIFIKASI ASSET:
-- "bumper": logo akhir, judul film + tanggal tayang, sponsor end card (selalu taruh paling akhir, orderRank 99).
+- "bumper": logo akhir, outro, end card, sponsor card${requireBumperEnding ? " (WAJIB taruh paling akhir, orderRank 99)" : " (opsional; taruh di akhir hanya bila sesuai konteks penutup)"}.
 - "reaksi": ekspresi penonton/testimoni/orang bicara ke kamera/review/emosi dekat.
-- "hook": cuplikan pembuka yang sangat kuat/menarik perhatian atau podcast hook.
-- "bloopers": adegan lucu belakang layar/gagal take/BTS/santai.
-- "trailer": potongan adegan film/aksi/utama.
+- "hook": cuplikan pembuka yang kuat atau pernyataan paling menarik.
+- "bloopers": adegan santai/belakang layar/BTS.
+- "trailer": potongan adegan utama/presentasi/diskusi/acara.
 - "other": klip tidak relevan dengan brief.
 
-ATURAN WAJIB CUE SHEET (STRUKTUR EDIT PER DETIK \u2014 BERLAKU UNTUK SEMUA NICHE!):
+ATURAN CUE SHEET (BERLAKU UNIVERSAL UNTUK SEMUA GENRE VIDEO):
 1. Baca timestamp kuning pada setiap tile contact sheet${transcriptHint ? " DAN timestamp dialog asli di atas" : ""}! Gunakan startTime & endTime NYATA sesuai detik di masing-masing video (0 <= startTime < endTime <= durasi_dtk).
-2. Buat 2\u20137 potongan tajam (cueSheet) yang alurnya mengikuti SATU konsep & SATU cerita utuh (isi field "selectedConcept" dan "storyArc"):
-   - Cut #1 WAJIB role="hook" durasi 2.5\u20134.5 detik! WAJIB bandingkan SELURUH puncak_energi_audio DAN ekspresi visual di storyboard \u2014 JANGAN malas mengambil detik 0.0 jika ada konflik/tawa/teriakan/punchline yang lebih kuat di tengah atau akhir video! Gunakan teknik cold-open: lempar momen paling bikin penasaran di awal, dengan kalimat pembuka yang UTUH!
-   - KOHERENSI VISUAL, RASIO & CERITA (WAJIB!):
-     \u2022 KONSISTENSI ORIENTASI & TULANG PUNGGUNG: Jika satu asset utama sudah memuat alur cerita/dialog utuh >= 10\u201312 detik, JADIKAN SATU asset itu sebagai tulang punggung utama! JANGAN menyelipkan potongan 2 detik dari video berbeda orientasi (mis. 9:16 vertical teaser disambung mendadak ke 16:9 widescreen dialog) kecuali brief secara eksplisit meminta montage/reaksi terpisah!
-     \u2022 JANGAN PERNAH melompat-lompat zig-zag antar adegan yang tidak nyambung (contoh SALAH: Lokasi A -> Lokasi B -> balik lagi ke Lokasi A!).
-     \u2022 NOL DUPLIKAT BEAT/GAG: Jangan mengambil lelucon, kalimat, atau panggilan yang sama dari TEASER lalu dari KLIP utama secara berurutan! Pilih versi paling utuh, tajam, dan nyambung.
-     \u2022 BATAS KALIMAT UTUH: Setiap potongan WAJIB mulai & selesai di batas kalimat atau jeda natural sesuai dialog (MUTLAK JANGAN memotong tengah kata atau memutus jawaban/punchline!).
-     \u2022 SUBSTANSI CUT MINIMUM: Hindari potongan serpihan super pendek (< 2.5 detik) kecuali memang reaksi punchline yang tajam dan berkesinambungan.
-     \u2022 Susun adegan kronologis natural: Hook -> Setup Situasi -> Konflik/Komedi -> Punchline/Climax.
-   - Jika ada asset kategori "bumper", taruh WAJIB paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh (MUTLAK JANGAN DIPOTONG!).
+2. Buat 2\u20137 potongan terstruktur (cueSheet) yang mengikuti SATU alur utuh (isi field "selectedConcept" dan "storyArc"):
+   - Cut #1 role="hook" durasi 2.5\u20134.5 detik: pilih pernyataan/momen pembuka paling relevan dan menarik dari seluruh durasi video (tidak harus detik 0.0 bila ada momen kuat di tengah).
+   - KOHERENSI VISUAL, RASIO & CERITA:
+     \u2022 Utamakan satu video tulang punggung yang utuh dan relevan bila ada; hindari lompatan orientasi mendadak (mis. 9:16 disambung 16:9 tanpa alasan kuat).
+     \u2022 Jangan melompat zig-zag antar adegan tanpa benang merah dan hindari pengulangan gag/kalimat identik.
+     \u2022 Mulai & akhiri potongan di batas kalimat atau jeda natural (JANGAN memotong tengah kata/poin penting!).
+     \u2022 Hindari potongan serpihan super pendek (< 2.5 detik) kecuali memang reaksi/accent yang tajam.
+     \u2022 Untuk edukasi/webinar/podcast: utamakan alur Pertanyaan/Masalah -> Penjelasan -> Insight/Kesimpulan. Untuk film/cerita: Setup -> Konflik -> Puncak/Emosi. Untuk promo: Hook -> Manfaat/Demo -> CTA. Untuk acara: Opening -> Momen Puncak -> Recap/Penutup.
+   ${requireBumperEnding ? '- Karena brief MEWAJIBKAN bumper akhir: taruh asset kategori "bumper" paling akhir dengan role="bumper", startTime=0, endTime=durasi_dtk utuh (JANGAN DIPOTONG).' : "- Jika tidak ada kewajiban bumper di brief, JANGAN memaksa harus ada bumper; tutup dengan kalimat/momen penutup yang bersih."}
 3. Total durasi semua cut cueSheet WAJIB padat (~${idealTotal} dtk bila bahan cukup) dan MUTLAK <= ${maxDur} dtk!
-4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual/dialog timestamp) kenapa momen detik itu dipilih, dan "energy" 1\u20135 (5 paling panas/viral).
-5. Isi "storyArc" (1 kalimat ringkas alur awal -> tengah -> punchline -> ending) dan "briefCompliance" (daftar audit tiap aturan penting brief dengan status "met" atau "warning" + alasan singkat!).
-6. Zoom: 1.0\u20131.14 (hook/reaksi/puncak bisa 1.06\u20131.12, bumper WAJIB 1.0).
-7. ANTI DUPLIKAT VARIAN: Jika terdapat dua file materi yang isinya sama beda rasio (misal "VERTICAL" vs "SOSMED/LANDSCAPE"), PILIH SATU saja (utamakan versi vertikal/portrait untuk format 9:16) agar potongan tidak mengulang adegan identik!
+4. Isi "reason" singkat (1 kalimat konkret berdasarkan visual/dialog timestamp) menjelaskan ALASAN KREATIF kenapa momen tersebut dipilih, dan "energy" 1\u20135.
+5. Isi "storyArc" (1 kalimat ringkas alur awal -> tengah -> akhir) dan "briefCompliance" (audit aturan penting brief dengan status "met" atau "warning" + alasan singkat!).
+6. Zoom: 1.0\u20131.14 (hook/reaksi/puncak bisa 1.05\u20131.12; bumper/slide edukasi/presentasi cukup 1.0).
+7. ANTI DUPLIKAT VARIAN: Jika terdapat dua file identik beda rasio (misal vertical vs landscape), pilih satu yang paling sesuai rasio target agar tidak mengulang adegan.
 
-ATURAN WAJIB HOOK (anti bias & patuh brief!):
-- Buat "hookOptions": 3 kalimat hook SANGAT BERBEDA, MAKS 9 KATA, merujuk ke adegan Cut #1 (role="hook") + konsep yang dipilih${hookKeywords.length ? ` \u2014 DAN WAJIB MENYEBUT SALAH SATU: ${hookKeywords.join(" / ")}!` : "!"}
-- HARAM memakai kata klise/generik seperti "Jangan lupa", "Nonton sekarang", "Wajib tonton", "Keseruan", "Momen seru", "Behind the scenes".
-- "suggestedHook" = pilihan hook TERKUAT dari "hookOptions".
-- "suggestedCaption" = caption natural yang memuat pesan promosi wajib (bila ada), CTA wajib, hashtag wajib, dan ZERO kata/larangan campaign.
+ATURAN HOOK:
+- Buat "hookOptions": 3 kalimat hook BERBEDA, MAKS 9 KATA, merujuk isi nyata Cut #1 + konteks utama${hookKeywords.length ? ` \u2014 WAJIB memuat salah satu kata kunci: ${hookKeywords.join(" / ")}!` : "."}
+- Hindari kalimat klise kosong ("Jangan lupa", "Nonton sekarang", "Wajib tonton", "Keseruan", "Momen seru").
+- "suggestedHook" = pilihan hook terkuat dari "hookOptions".
+- "suggestedCaption" = caption natural yang memuat pesan wajib (bila ada), CTA wajib, hashtag wajib, dan bebas kata terlarang.
 
 PENTING LAINNYA:
-- Deteksi "hasBakedSubtitles" = true HANYA bila terlihat **subtitle dialog terbakar yang berganti-ganti mengikuti ucapan** di bagian tengah/bawah video. JANGAN tandai true hanya karena judul film, kartu promo, logo, tanggal tayang, atau watermark!
-- "editDirection": WAJIB selaraskan sound design (sfxPack & sfxVolume) serta transisi dengan ENERGI & MOOD AUDIO ASLI (bukan asal ramai!):
-  \u2022 Jika dialog padat/emosional/serius, turunkan sfxVolume ke 0.38\u20130.55 & pilih sfxPack "subtle" atau "podcast" agar suara pembicara tidak tertimpa SFX.
-  \u2022 Jika komedi/reaksi/viral cepat, gunakan "comedy" atau "hype" (sfxVolume 0.58\u20130.72) dan pastikan "bgmDucking": true.
-  \u2022 Jika ada adegan aksi/trailer gelap/horor, pakai "cinema" (sfxVolume 0.68\u20130.8).
-  \u2022 Panduan paket visual & audio:
-  \u2022 Horor / misteri / plot twist / gelap -> preset "drama-noir", grade "noir-drama", transisi "flash-black", sfxPack "cinema", sfxVolume 0.8, letterboxBars true, cutShake true, vignetteIntensity 0.28, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Film komedi / keluarga / drama hangat / promosi bioskop -> preset "cinema-film", grade "cinema", transisi "film-burn" atau "crossfade", sfxPack "comedy" (jika komedi/lucu) atau "cinema", sfxVolume 0.72, letterboxBars false, cutShake false, vignetteIntensity 0.12, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Trailer aksi/epik gelap -> preset "cinema-film", grade "cinema", transisi "zoom-blur" atau "crossfade", sfxPack "cinema", sfxVolume 0.82, letterboxBars false, cutShake false, vignetteIntensity 0.18, hookStyle "cinema-stack", hookFont "bebas".
-  \u2022 Podcast / edukasi / bisnis / opini tajam -> preset "hormozi", grade "punch", transisi "slide-left" atau "whip-zoom", sfxPack "podcast" atau "hype", sfxVolume 0.68, letterboxBars false, hookStyle "impact-bar", hookFont "anton", captionStyle "bold-pop", subtitleFont "anton", subtitleUppercase true.
-  \u2022 Gaming / clutch / aksi cepat -> preset "gaming-hype", grade "cyber-gaming", transisi "glitch-rgb", sfxPack "gaming", sfxVolume 0.78, cutShake true, letterboxBars false, hookStyle "accent", hookFont "anton".
-  \u2022 Review produk / affiliate / UGC terang -> preset "ugc-affiliate", grade "warm-ugc", transisi "slide-left" atau "crossfade", sfxPack "subtle", sfxVolume 0.62, letterboxBars false, hookStyle "pill-marker", hookFont "montserrat", captionStyle "karaoke-amber".
-  \u2022 Konten santai / story / editorial bersih -> preset "clean-editorial", grade "punch", transisi "crossfade", sfxPack "podcast" atau "subtle", sfxVolume 0.58, letterboxBars false, hookStyle "glass", hookFont "jakarta", captionStyle "box-highlight".
-  \u2022 Isi "directorNote" dengan 1 kalimat Bahasa Indonesia tajam & spesifik menyebut isi video dan alasan potongan, warna, transisi, serta SFX.
-- "viralityScore" (0..99) dan "scoreBreakdown" ({ hook, pacing, emotion, clarity } masing-masing 0..99): beri penilaian jujur berdasarkan kualitas hook, ritme potongan, puncak emosi/reaksi, dan kejelasan pesan terhadap brief!
-- "scoredHooks": kembalikan 3 hook terbaik dengan format { text, angle, score } (selaras dengan hookOptions).`;
+- Deteksi "hasBakedSubtitles" = true HANYA bila terlihat subtitle dialog terbakar yang berganti-ganti mengikuti ucapan.
+- "editDirection": sesuaikan sound design, pacing, dan transisi dengan KARAKTER KONTEN:
+  \u2022 Podcast / wawancara / webinar / edukasi / berita -> preset "clean-editorial" atau "hormozi", transisi "crossfade", sfxPack "podcast" atau "subtle", sfxVolume 0.35\u20130.52, cutShake false, bgmDucking true (utamakan kejernihan suara!).
+  \u2022 Komedi / reaksi / vlog dinamis -> preset "hormozi" atau "clean-editorial", transisi "slide-left" atau "whip-zoom", sfxPack "comedy" atau "hype", sfxVolume 0.55\u20130.7, bgmDucking true.
+  \u2022 Film / drama / dokumenter / storytelling emosional -> preset "cinema-film" atau "drama-noir", transisi "crossfade" atau "film-burn", sfxPack "cinema", sfxVolume 0.55\u20130.75, cutShake false.
+  \u2022 Gaming / esport / aksi cepat -> preset "gaming-hype", transisi "glitch-rgb" atau "whip-zoom", sfxPack "gaming", sfxVolume 0.7\u20130.8.
+  \u2022 Promosi produk / bisnis / UMKM / affiliate -> preset "ugc-affiliate", transisi "slide-left" atau "crossfade", sfxPack "subtle", sfxVolume 0.5\u20130.65.
+  \u2022 Isi "directorNote" dengan 1 kalimat Bahasa Indonesia spesifik menjelaskan alasan pilihan gaya, transisi, warna, dan audio untuk materi ini.
+- "viralityScore" (0..99) dan "scoreBreakdown" ({ hook, pacing, emotion, clarity } 0..99): estimasi jujur kualitas kreatif internal (bukan jaminan viral).
+- "scoredHooks": kembalikan 3 hook terbaik dengan format { text, angle, score }.`;
   inputBlocks.push({ type: "text", text: briefHeader });
   for (let i = 0; i < assets.length; i++) {
     const a = assets[i];
@@ -1487,8 +1826,7 @@ puncak_energi_audio: ${peaksText}`
       }
     }
   }
-  const ai = getGeminiClient();
-  const scanSystemInstruction = "Kamu senior editor video pendek viral Indonesia. Baca timestamp kuning pada storyboard contact sheet DAN dialog ber-timestamp (jika tersedia). Potong tepat pada batas kalimat & punchline komedi/emosi (jangan dump video mentah utuh dan jangan potong tengah kata!), tulis 3 hook tajam non-generik, dan tentukan paket edit bersih tanpa flash keras untuk konten komedi/promo. Kembalikan JSON ketat sesuai schema.";
+  const scanSystemInstruction = "Kamu senior editor video pendek universal Indonesia. Baca timestamp kuning pada storyboard contact sheet DAN dialog ber-timestamp (jika tersedia). Potong tepat pada batas kalimat & poin penting (jangan dump video mentah utuh dan jangan potong tengah kata!), tulis 3 hook tajam non-generik, dan sesuaikan paket edit (warna, transisi, audio, pacing) dengan karakter asli materi. Kembalikan JSON ketat sesuai schema.";
   const scanResponseFormat = {
     type: "text",
     mime_type: "application/json",
@@ -1653,55 +1991,25 @@ puncak_energi_audio: ${peaksText}`
       ]
     }
   };
-  let rawText = "";
-  let modelUsed = PRO_MODEL;
-  try {
-    const proInteraction = await withTimeout(
-      ai.interactions.create({
-        model: PRO_MODEL,
-        system_instruction: scanSystemInstruction,
-        input: inputBlocks,
-        generation_config: { thinking_level: "low" },
-        store: false,
-        response_format: scanResponseFormat
-      }),
-      65e3
-    );
-    rawText = proInteraction.output_text ?? "";
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("API_KEY") || msg.includes("PERMISSION_DENIED") || msg.includes("403")) {
-      throw err;
-    }
-    rawText = "";
-  }
-  if (!rawText.trim()) {
-    modelUsed = FAST_MODEL;
-    const fastInteraction = await withTimeout(
-      ai.interactions.create({
-        model: FAST_MODEL,
-        system_instruction: scanSystemInstruction,
-        input: inputBlocks,
-        generation_config: { thinking_level: "medium" },
-        store: false,
-        response_format: scanResponseFormat
-      }),
-      3e4
-    );
-    rawText = fastInteraction.output_text ?? "";
-  }
-  if (!rawText.trim()) {
-    return { status: 502, body: { error: "Respons Gemini Vision kosong." } };
-  }
-  const parsed = JSON.parse(sanitizeJsonText(rawText));
-  const sanitized = sanitizeScanResponse(parsed, assets, bannedWords);
+  const routedScan = await executeRoutedJsonTask({
+    task: "vision_scene_analysis",
+    systemInstruction: scanSystemInstruction,
+    input: inputBlocks,
+    thinkingLevel: "low",
+    fallbackThinkingLevel: "medium",
+    timeoutMs: 65e3,
+    fallbackTimeoutMs: 3e4,
+    responseFormat: scanResponseFormat
+  });
+  const sanitized = sanitizeScanResponse(routedScan.data, assets, bannedWords);
   return {
     status: 200,
     body: {
       ...sanitized,
-      modelUsed,
-      usedProModel: modelUsed === PRO_MODEL,
-      latencyMs: Date.now() - t0
+      modelUsed: routedScan.aiMeta.modelUsed,
+      usedProModel: routedScan.aiMeta.modelUsed === PRO_MODEL,
+      latencyMs: routedScan.aiMeta.latencyMs,
+      aiMeta: routedScan.aiMeta
     }
   };
 }
@@ -1858,7 +2166,6 @@ ${rawBrief}` : "",
   };
 }
 async function handleCritiqueRender(rawBody) {
-  const t0 = Date.now();
   const body = rawBody ?? {};
   const frames = Array.isArray(body.framesBase64) ? body.framesBase64.filter((f) => typeof f === "string" && f.length > 100).slice(0, 5) : [];
   if (frames.length === 0) {
@@ -1886,59 +2193,50 @@ async function handleCritiqueRender(rawBody) {
       data: frame.replace(/^data:image\/[a-z]+;base64,/, "")
     });
   }
-  const ai = getGeminiClient();
-  const interaction = await withTimeout(
-    ai.interactions.create({
-      model: FAST_MODEL,
-      system_instruction: "Kamu inspektor QC video profesional. Nilailah frame hasil render secara jujur dan objektif dalam Bahasa Indonesia. Kembalikan JSON ketat sesuai schema.",
-      input: inputBlocks,
-      generation_config: { thinking_level: "low" },
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            findings: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  status: { type: "string", enum: ["PASS", "WARNING", "FAIL"] },
-                  severity: { type: "string", enum: ["critical", "major", "minor", "info"] },
-                  category: {
-                    type: "string",
-                    enum: [
-                      "opening_hook",
-                      "subtitle_readability",
-                      "visual_framing",
-                      "color_consistency",
-                      "ending_quality",
-                      "technical_integrity"
-                    ]
-                  },
-                  evidence: { type: "string" },
-                  explanation: { type: "string" },
-                  suggestedCorrection: { type: "string" },
-                  confidence: { type: "number" }
+  const routedCritique = await executeRoutedJsonTask({
+    task: "render_critique",
+    systemInstruction: "Kamu inspektor QC video profesional. Nilailah frame hasil render secara jujur dan objektif dalam Bahasa Indonesia. Kembalikan JSON ketat sesuai schema.",
+    input: inputBlocks,
+    thinkingLevel: "low",
+    timeoutMs: 25e3,
+    responseFormat: {
+      type: "text",
+      mime_type: "application/json",
+      schema: {
+        type: "object",
+        properties: {
+          findings: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                status: { type: "string", enum: ["PASS", "WARNING", "FAIL"] },
+                severity: { type: "string", enum: ["critical", "major", "minor", "info"] },
+                category: {
+                  type: "string",
+                  enum: [
+                    "opening_hook",
+                    "subtitle_readability",
+                    "visual_framing",
+                    "color_consistency",
+                    "ending_quality",
+                    "technical_integrity"
+                  ]
                 },
-                required: ["status", "severity", "category", "evidence", "explanation", "suggestedCorrection", "confidence"]
-              }
+                evidence: { type: "string" },
+                explanation: { type: "string" },
+                suggestedCorrection: { type: "string" },
+                confidence: { type: "number" }
+              },
+              required: ["status", "severity", "category", "evidence", "explanation", "suggestedCorrection", "confidence"]
             }
-          },
-          required: ["findings"]
-        }
+          }
+        },
+        required: ["findings"]
       }
-    }),
-    25e3
-  );
-  const rawText = (interaction.output_text ?? "").trim();
-  if (!rawText) {
-    return { status: 502, body: { error: "Respons Gemini Vision QC kosong." } };
-  }
-  const parsed = JSON.parse(sanitizeJsonText(rawText));
-  const safeFindings = (Array.isArray(parsed.findings) ? parsed.findings : []).slice(0, 6).map((f) => ({
+    }
+  });
+  const safeFindings = (Array.isArray(routedCritique.data.findings) ? routedCritique.data.findings : []).slice(0, 6).map((f) => ({
     status: f.status === "FAIL" || f.status === "WARNING" || f.status === "PASS" ? f.status : "WARNING",
     severity: f.severity === "critical" || f.severity === "major" || f.severity === "minor" || f.severity === "info" ? f.severity : "minor",
     category: typeof f.category === "string" && [
@@ -1958,9 +2256,10 @@ async function handleCritiqueRender(rawBody) {
     status: 200,
     body: {
       findings: safeFindings,
-      modelUsed: FAST_MODEL,
+      modelUsed: routedCritique.aiMeta.modelUsed,
       framesInspected: frames.length,
-      latencyMs: Date.now() - t0
+      latencyMs: routedCritique.aiMeta.latencyMs,
+      aiMeta: routedCritique.aiMeta
     }
   };
 }

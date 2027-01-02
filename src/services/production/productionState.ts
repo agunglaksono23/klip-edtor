@@ -19,11 +19,11 @@ export const STAGE_LABELS: Record<ProductionStageKey, string> = {
   planning_story: 'Engine 04 · Story Intelligence',
   directing: 'Engine 05 · AI Creative Director',
   building_edl: 'Engine 06 · Master EDL',
-  editing: 'Engine 06 · Eksekusi Edit & Subtitle',
-  rendering: 'Engine 07 · Render Video',
-  inspecting: 'Engine 08 · AI Video Critic & QC',
-  revising: 'Engine 09 · Self-Revision',
-  finalizing: 'Engine 10 · Paket Publikasi',
+  editing: 'Engine 07 · Edit Execution & Subtitle',
+  rendering: 'Engine 08 · Autonomous Render Engine',
+  inspecting: 'Engine 09 · AI Video Critic & QC',
+  revising: 'Engine 10a · Self-Revision Loop',
+  finalizing: 'Engine 10b · Publication Package',
 };
 
 export const ALL_PRODUCTION_STAGES: ProductionStageKey[] = [

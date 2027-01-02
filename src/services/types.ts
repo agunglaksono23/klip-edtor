@@ -18,8 +18,38 @@ import type {
   TransitionId,
   ViralStylePresetId,
 } from '../types/clip';
+import type { AIUsageRecord } from './ai/aiTaskRouter';
+import type { DeviceCapabilityReport } from './capabilities/deviceCapabilities';
 
-export type ProcessingProvenance = 'ai' | 'deterministic' | 'fallback';
+export type ProcessingProvenance = 'ai' | 'hybrid' | 'deterministic' | 'fallback';
+
+export type RenderQualityProfile = 'fast' | 'balanced' | 'high';
+
+export type ContentGenre =
+  | 'podcast'
+  | 'interview'
+  | 'webinar'
+  | 'education'
+  | 'film'
+  | 'news'
+  | 'vlog'
+  | 'promo'
+  | 'event'
+  | 'storytelling'
+  | 'gaming'
+  | 'reaction'
+  | 'universal';
+
+export interface ProductionLogEntry {
+  id: string;
+  timestamp: number;
+  level: 'info' | 'warning' | 'error';
+  stage: ProductionStageKey | 'system';
+  message: string;
+  provenance?: ProcessingProvenance;
+  model?: string;
+  latencyMs?: number;
+}
 
 export type ProductionJobStatus =
   | 'idle'
@@ -97,6 +127,7 @@ export interface ProductionJobState {
   assetsSignature?: string;
   edlSignature?: string;
   provenanceLog: Partial<Record<ProductionStageKey, ProcessingProvenance>>;
+  logs?: ProductionLogEntry[];
 }
 
 export interface ProductionProgressEvent {
@@ -193,6 +224,19 @@ export interface ProductionConstraints {
   castNames: string[];
 }
 
+export interface ConstraintTaxonomy {
+  /** Rules strictly required by the user's brief (blocking if violated). */
+  mandatoryRules: string[];
+  /** Creative preferences from user configuration (non-blocking guidance). */
+  userPreferences: string[];
+  /** Recommendations suggested by AI or genre analysis (optional). */
+  aiRecommendations: string[];
+  /** Technical limits derived from the active device/browser capabilities. */
+  technicalConstraints: string[];
+  /** Target platform norms (aspect ratio, safe zone, duration range). */
+  platformRules: string[];
+}
+
 export interface ProductionBriefSpec {
   specVersion: 1;
   briefId: string;
@@ -207,6 +251,8 @@ export interface ProductionBriefSpec {
   editorialConcepts: EditorialConcept[];
   conflicts: BriefConflict[];
   constraints: ProductionConstraints;
+  constraintTaxonomy?: ConstraintTaxonomy;
+  detectedGenre?: ContentGenre;
   missingRequiredMaterials: Array<{
     category: AssetCategory;
     label: string;
@@ -327,6 +373,8 @@ export interface SceneMoment {
   energy: number; // 1..5
   confidence: number; // 0..1
   isVerifiedFact: boolean;
+  topic?: string;
+  aiRationale?: string;
   provenance: ProcessingProvenance;
 }
 
@@ -355,9 +403,16 @@ export interface SemanticAssetIndex {
 export type NarrativeTemplateId =
   | 'cold_open_arc'
   | 'question_answer'
+  | 'interview_qa'
+  | 'educational_breakdown'
   | 'problem_demo_cta'
+  | 'problem_explanation_solution'
   | 'teaser_reveal_promo'
   | 'reaction_callback'
+  | 'highlight_compilation'
+  | 'emotional_storytelling'
+  | 'narrative_recap'
+  | 'event_recap'
   | 'brief_custom';
 
 export interface StoryCandidateScore {
@@ -387,6 +442,7 @@ export interface StoryCandidate {
   estimatedDurationSec: number;
   score: StoryCandidateScore;
   warnings: string[];
+  aiRationale?: string;
   provenance: ProcessingProvenance;
 }
 
@@ -766,4 +822,9 @@ export interface ProductionRunResult {
   revisions: RevisionRecord[];
   publicationPackage: PublicationPackage;
   updatedAssets: MediaAsset[];
+  aiUsage?: AIUsageRecord[];
+  deviceCapabilities?: DeviceCapabilityReport;
+  logs?: ProductionLogEntry[];
+  analysisMethodSummary?: string;
+  qualityProfile?: RenderQualityProfile;
 }

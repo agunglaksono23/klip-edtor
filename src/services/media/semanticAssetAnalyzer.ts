@@ -190,6 +190,9 @@ export function buildSemanticAssetIndex(
     const qualityPct = Math.round((analysis?.visual?.visualQuality ?? 0.78) * 100);
     const isDup = droppedDuplicateIds.has(asset.id);
 
+    const isAiBacked = builtWith === 'ai' || builtWith === 'hybrid';
+    const hasGroundedEvidence = Boolean(transcript || analysis?.visualSummary);
+
     coveredAssets.add(asset.id);
     moments.push({
       momentId: `mom-ai-${i}-${asset.id.slice(-5)}`,
@@ -212,8 +215,14 @@ export function buildSemanticAssetIndex(
       comedicPotential: isBumper ? 5 : signals.comedicPotential,
       visualQuality: qualityPct,
       energy: cue.energy,
-      confidence: builtWith === 'ai' ? 0.88 : 0.62,
-      isVerifiedFact: builtWith === 'ai' && Boolean(transcript || analysis?.visualSummary),
+      confidence: builtWith === 'ai' ? 0.88 : builtWith === 'hybrid' ? 0.82 : 0.62,
+      isVerifiedFact: isAiBacked && hasGroundedEvidence,
+      topic: cue.label || undefined,
+      aiRationale:
+        cue.reason ||
+        (isAiBacked
+          ? 'Dipilih AI Vision dari kombinasi timestamp storyboard & konteks brief.'
+          : 'Dipilih berdasarkan puncak energi lokal.'),
       provenance: builtWith,
     });
   }
@@ -295,6 +304,10 @@ export function buildSemanticAssetIndex(
           energy,
           confidence: transcript ? 0.68 : 0.48,
           isVerifiedFact: false,
+          topic: role === 'climax' ? 'Puncak Energi' : role === 'hook' ? 'Kandidat Pembuka' : 'Konteks',
+          aiRationale: transcript
+            ? 'Dipilih secara lokal berdasarkan puncak energi audio dan ketersediaan dialog.'
+            : 'Dipilih secara lokal berdasarkan puncak energi audio (analisa semantik AI tidak aktif).',
           provenance: 'deterministic',
         });
       });

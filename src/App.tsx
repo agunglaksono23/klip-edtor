@@ -8,6 +8,7 @@ import { MediaBinPanel } from './components/MediaBinPanel';
 import { PreviewStage } from './components/PreviewStage';
 import { QueueView } from './components/QueueView';
 import { TopBar } from './components/TopBar';
+import { planAudioTranscriptionChunks } from './services/media/mediaAnalyzer';
 import {
   rerenderAndInspectManualEdit,
   runAutonomousProduction,
@@ -17,6 +18,7 @@ import type {
   ProductionJobState,
   ProductionRunResult,
   RenderProfileResolution,
+  RenderQualityProfile,
 } from './services/types';
 import { CLIPPING_MODE_META, INITIAL_BRIEFS } from './data/seedData';
 import type {
@@ -1772,44 +1774,65 @@ export default function App() {
             `Mengekstrak subtitle per klip (${pos + 1}/${missingIndices.length}): ${slot.clip.title}...`
           );
           try {
-            const clipWav = await extractSingleClipAudioWavBase64(
-              asset.file,
-              slot.clip.startTime,
-              slot.clip.endTime,
-              45
-            );
-            const response = await fetch('/api/analyze-brief', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                brief: activeBrief,
-                audioBase64: clipWav.base64,
-                audioMimeType: clipWav.mimeType,
-                durationSeconds: clipWav.durationSec,
-                niche: activeBrief.mode,
-                sourceTitle: slot.clip.title,
-                subtitleOnly: true,
-              }),
-            });
-            const res = await readJsonSafe<{
-              subtitles?: Array<Record<string, unknown>>;
-              clips?: Array<Record<string, unknown>>;
-            }>(response);
-            if (!res.ok || !res.data) {
-              failedClips++;
-              lastSubErr = res.error || lastSubErr;
-              continue;
+            const clipSrcDur = Math.max(0.5, slot.clip.endTime - slot.clip.startTime);
+            const chunks = planAudioTranscriptionChunks(clipSrcDur, 45, 0.5, 8);
+            const speed = slot.clip.speed || 1;
+            const slotCollected: RawTimedSubtitle[] = [];
+            for (let ci = 0; ci < chunks.length; ci++) {
+              const ch = chunks[ci];
+              if (chunks.length > 1) {
+                setAnalyzeStatus(
+                  `Mengekstrak subtitle klip ${pos + 1}/${missingIndices.length} (segmen ${ci + 1}/${chunks.length}): ${slot.clip.title}...`
+                );
+              }
+              const clipWav = await extractSingleClipAudioWavBase64(
+                asset.file,
+                slot.clip.startTime + ch.start,
+                slot.clip.startTime + ch.end,
+                45
+              );
+              const response = await fetch('/api/analyze-brief', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  brief: activeBrief,
+                  audioBase64: clipWav.base64,
+                  audioMimeType: clipWav.mimeType,
+                  durationSeconds: clipWav.durationSec,
+                  niche: activeBrief.mode,
+                  sourceTitle: slot.clip.title,
+                  subtitleOnly: true,
+                }),
+              });
+              const res = await readJsonSafe<{
+                subtitles?: Array<Record<string, unknown>>;
+                clips?: Array<Record<string, unknown>>;
+              }>(response);
+              if (!res.ok || !res.data) {
+                failedClips++;
+                lastSubErr = res.error || lastSubErr;
+                continue;
+              }
+              const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
+              const aiSubs = Array.isArray(res.data.subtitles)
+                ? res.data.subtitles
+                : Array.isArray(firstClip?.subtitles)
+                  ? firstClip.subtitles
+                  : [];
+              const rawRows: RawTimedSubtitle[] = sanitizeAiSubtitleRows(aiSubs);
+              for (const r of rawRows) {
+                slotCollected.push({
+                  ...r,
+                  start: Number((ch.start + r.start).toFixed(2)),
+                  end: Number((ch.start + r.end).toFixed(2)),
+                });
+              }
             }
-            const firstClip = Array.isArray(res.data.clips) ? res.data.clips[0] : null;
-            const aiSubs = Array.isArray(res.data.subtitles)
-              ? res.data.subtitles
-              : Array.isArray(firstClip?.subtitles)
-                ? firstClip.subtitles
-                : [];
-            const rawRows: RawTimedSubtitle[] = sanitizeAiSubtitleRows(aiSubs);
-            collectedSubs.push(
-              ...offsetSubtitleSegments(rawRows, slot.seqStart, slot.seqEnd, slot.clip.speed || 1)
-            );
+            if (slotCollected.length > 0) {
+              collectedSubs.push(
+                ...offsetSubtitleSegments(slotCollected, slot.seqStart, slot.seqEnd, speed)
+              );
+            }
           } catch (err) {
             failedClips++;
             lastSubErr = err instanceof Error ? err.message : lastSubErr;
@@ -3289,7 +3312,9 @@ export default function App() {
         onStartProduction={async (opts: {
           shouldRender: boolean;
           resolution: RenderProfileResolution;
+          qualityProfile?: RenderQualityProfile;
           preferredCandidateId?: string;
+          startFromStage?: 'planning_story' | 'building_edl' | 'rendering';
         }) => {
           productionAbortRef.current?.abort();
           const ctrl = new AbortController();
@@ -3303,10 +3328,13 @@ export default function App() {
               baseProject: project,
               aiEnabled: aiConfigured === true,
               shouldRender: opts.shouldRender,
+              qualityProfile: opts.qualityProfile,
               resolution: opts.resolution,
               fps: 30,
               maxRevisions: 3,
               preferredCandidateId: opts.preferredCandidateId,
+              startFromStage: opts.startFromStage,
+              previousResult: opts.startFromStage ? productionResult : null,
               transcriptCache: perClipTranscriptRef.current,
               signal: ctrl.signal,
               onJobUpdate: (nextJob) => setProductionJob(nextJob),

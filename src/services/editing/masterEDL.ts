@@ -12,7 +12,9 @@ import {
 import { resolveSafeFitMode } from '../../utils/cueSheetEngine';
 import { enforceBriefCaption, scrubBannedWords } from '../../utils/overlayStyles';
 import { resolveClimaxSfx, resolveCtaSfx, resolveSmartCueSfx } from '../../utils/sfxEngine';
+import { snapEndToSafeBoundary } from './boundarySnap';
 import type {
+  AssetAnalysisResult,
   CreativeDirectionSpec,
   EDLItem,
   EDLOverlayCue,
@@ -224,12 +226,14 @@ export function buildMasterEDL(input: {
     });
   });
 
-  // Always enforce bumper strictly last
-  const ordered = [...rawItems].sort((a, b) => {
-    if (a.category === 'bumper' && b.category !== 'bumper') return 1;
-    if (a.category !== 'bumper' && b.category === 'bumper') return -1;
-    return a.order - b.order;
-  });
+  // Enforce bumper strictly last ONLY when required by the brief
+  const ordered = spec.constraints.requireBumperEnding
+    ? [...rawItems].sort((a, b) => {
+        if (a.category === 'bumper' && b.category !== 'bumper') return 1;
+        if (a.category !== 'bumper' && b.category === 'bumper') return -1;
+        return a.order - b.order;
+      })
+    : [...rawItems];
 
   const timed = recalcEDLSequenceTimes(ordered);
   const subs = (input.subtitles ?? [])
@@ -337,8 +341,13 @@ export function validateEDL(
     if (item.sourceStart < -0.05 || item.sourceEnd > asset.duration + 0.15 || item.sourceEnd <= item.sourceStart) {
       errors.push(`Timestamp sumber tidak valid pada "${item.assetName}" (${item.sourceStart}–${item.sourceEnd}s dari ${asset.duration.toFixed(1)}s).`);
     }
-    if (item.category !== 'bumper' && idx > 0 && edl.items[idx - 1].category === 'bumper') {
-      errors.push('Ada klip non-bumper setelah bumper penutup — urutan ending melanggar aturan.');
+    if (
+      spec.constraints.requireBumperEnding &&
+      item.category !== 'bumper' &&
+      idx > 0 &&
+      edl.items[idx - 1].category === 'bumper'
+    ) {
+      errors.push('Ada klip non-bumper setelah bumper penutup — urutan ending melanggar brief.');
     }
   });
 
@@ -388,15 +397,19 @@ export function validateEDL(
 export function optimizeEDL(
   edl: MasterEDL,
   assets: MediaAsset[],
-  spec: ProductionBriefSpec
+  spec: ProductionBriefSpec,
+  assetAnalyses?: AssetAnalysisResult[]
 ): MasterEDL {
-  const ordered = [...edl.items].sort((a, b) => {
-    if (a.category === 'bumper' && b.category !== 'bumper') return 1;
-    if (a.category !== 'bumper' && b.category === 'bumper') return -1;
-    return a.order - b.order;
-  });
+  const analysisMap = new Map((assetAnalyses ?? []).map((a) => [a.assetId, a]));
+  const ordered = spec.constraints.requireBumperEnding
+    ? [...edl.items].sort((a, b) => {
+        if (a.category === 'bumper' && b.category !== 'bumper') return 1;
+        if (a.category !== 'bumper' && b.category === 'bumper') return -1;
+        return a.order - b.order;
+      })
+    : [...edl.items];
 
-  // Trim setup/reaction items gently before touching hook/climax when exceeding maxDuration
+  // Trim setup/reaction items gently before touching hook/climax, snapping to sentence/silence boundaries
   const maxD = spec.constraints.maxDurationSec;
   let timed = recalcEDLSequenceTimes(ordered);
   let excess = timed.totalDurationSec - maxD;
@@ -419,8 +432,23 @@ export function optimizeEDL(
       const room = Math.max(0, curSrcDur - floor * it.speed);
       if (room > 0) {
         const takeSrc = Math.min(room, excess * it.speed);
-        it.sourceEnd = round2(it.sourceEnd - takeSrc);
-        excess -= takeSrc / it.speed;
+        const rawTargetEnd = it.sourceEnd - takeSrc;
+        const analysis = analysisMap.get(it.assetId);
+        const snappedEnd = snapEndToSafeBoundary({
+          sourceStart: it.sourceStart,
+          targetEnd: rawTargetEnd,
+          minEnd: it.sourceStart + floor * it.speed,
+          maxEnd: it.sourceEnd,
+          transcriptRows: analysis?.transcriptRows,
+          silenceIntervals: analysis?.audio?.silenceIntervals,
+          searchBackSec: 2.0,
+          searchForwardSec: 0.75,
+        });
+        const actualTaken = Math.max(0, it.sourceEnd - snappedEnd);
+        if (actualTaken > 0.05) {
+          it.sourceEnd = round2(snappedEnd);
+          excess -= actualTaken / it.speed;
+        }
       }
     }
     timed = recalcEDLSequenceTimes(mutable);

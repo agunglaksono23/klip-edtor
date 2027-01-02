@@ -257,7 +257,7 @@ export function normalizeBriefPayload(parsed: Record<string, unknown>): Record<s
     ? Math.max(minDuration, Math.min(300, maxRaw))
     : Math.max(minDuration + 15, 60);
   const hookPctRaw = Math.round(Number(parsed.maxHookPercent));
-  const maxHookPercent = Number.isFinite(hookPctRaw) ? Math.max(10, Math.min(100, hookPctRaw)) : 40;
+  const maxHookPercent = Number.isFinite(hookPctRaw) && hookPctRaw > 0 ? Math.max(10, Math.min(100, hookPctRaw)) : 0;
   const bannedWords = extractStringList(parsed.bannedWords, 30);
   const requiredHashtags = normalizeHashtags(parsed.requiredHashtags, [], 15);
   const recommendedHooks = extractStringList(parsed.recommendedHooks, 8).map((h) =>
