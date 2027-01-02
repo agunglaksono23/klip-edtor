@@ -46,7 +46,7 @@ export function formatCueStamp(sec: number): string {
   return `${String(m).padStart(2, '0')}:${s.toFixed(1).padStart(4, '0')}`;
 }
 
-function isLikelyBumperAsset(asset: MediaAsset): boolean {
+export function isLikelyBumperAsset(asset: MediaAsset): boolean {
   if (asset.category === 'bumper') return true;
   const lower = asset.name.toLowerCase();
   return (

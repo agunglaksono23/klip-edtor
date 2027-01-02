@@ -51,6 +51,7 @@ interface MediaBinPanelProps {
   onAiParseBrief: (rawBrief: string) => Promise<{ latencyMs?: number }>;
   onScanAssetsWithAi: () => void;
   onRunAutoEdit: () => void;
+  onOpenAutonomous?: () => void;
 }
 
 const ALL_CATEGORIES: AssetCategory[] = [
@@ -85,6 +86,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
   onAiParseBrief,
   onScanAssetsWithAi,
   onRunAutoEdit,
+  onOpenAutonomous,
 }: MediaBinPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const slotCategoryRef = useRef<AssetCategory | undefined>(undefined);
@@ -607,6 +609,19 @@ export const MediaBinPanel = memo(function MediaBinPanel({
             </div>
           )}
 
+          {onOpenAutonomous && (
+            <button
+              type="button"
+              disabled={!assets.some((a) => a.kind === 'video')}
+              onClick={onOpenAutonomous}
+              data-testid="mediabin-autonomous-btn"
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#FF5A1F] px-3 py-2.5 text-xs font-bold text-[#0B0C0E] transition-colors hover:bg-[#FF7340] disabled:cursor-not-allowed disabled:bg-[#181B21] disabled:text-[#6E7685]"
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              PRODUKSI VIDEO OTOMATIS
+            </button>
+          )}
+
           <button
             type="button"
             disabled={isFullAutoRunning || isScanningAssets || !assets.some((a) => a.kind === 'video')}
@@ -614,7 +629,9 @@ export const MediaBinPanel = memo(function MediaBinPanel({
             className={`flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${
               assets.some((a) => a.kind === 'video') && !isFullAutoRunning
                 ? readiness.canAutoEdit
-                  ? 'bg-[#FF5A1F] text-[#0B0C0E] hover:bg-[#FF7340]'
+                  ? onOpenAutonomous
+                    ? 'border border-[#3A404D] bg-[#181B21] text-[#E2E8F0] hover:border-[#FF5A1F]'
+                    : 'bg-[#FF5A1F] text-[#0B0C0E] hover:bg-[#FF7340]'
                   : 'border border-[#F59E0B]/55 bg-[#F59E0B]/18 text-[#FDE68A] hover:bg-[#F59E0B]/28'
                 : 'cursor-not-allowed border border-[#3A3120] bg-[#181B21] text-[#6E7685]'
             }`}
@@ -626,9 +643,9 @@ export const MediaBinPanel = memo(function MediaBinPanel({
               </>
             ) : (
               <>
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
                 {readiness.canAutoEdit
-                  ? '1-Klik Edit Viral (AI)'
+                  ? 'Susun Cepat Timeline (AI)'
                   : 'Analisa & Cek Kelengkapan'}
               </>
             )}

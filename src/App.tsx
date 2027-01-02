@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AutonomousProductionModal } from './components/AutonomousProductionModal';
 import { BriefLibraryView } from './components/BriefLibraryView';
 import { ExportModal } from './components/ExportModal';
 import { GuideView } from './components/GuideView';
@@ -7,6 +8,16 @@ import { MediaBinPanel } from './components/MediaBinPanel';
 import { PreviewStage } from './components/PreviewStage';
 import { QueueView } from './components/QueueView';
 import { TopBar } from './components/TopBar';
+import {
+  rerenderAndInspectManualEdit,
+  runAutonomousProduction,
+} from './services/production/productionOrchestrator';
+import { loadPersistedJobState } from './services/production/productionState';
+import type {
+  ProductionJobState,
+  ProductionRunResult,
+  RenderProfileResolution,
+} from './services/types';
 import { CLIPPING_MODE_META, INITIAL_BRIEFS } from './data/seedData';
 import type {
   AiEditDirection,
@@ -279,6 +290,14 @@ export default function App() {
   const [trendError, setTrendError] = useState<string | null>(null);
 
   const [exportOpen, setExportOpen] = useState<boolean>(false);
+  const [autonomousOpen, setAutonomousOpen] = useState<boolean>(false);
+  const [isAutonomousRunning, setIsAutonomousRunning] = useState<boolean>(false);
+  const [productionJob, setProductionJob] = useState<ProductionJobState | null>(() =>
+    loadPersistedJobState()
+  );
+  const [productionResult, setProductionResult] = useState<ProductionRunResult | null>(null);
+  const [productionError, setProductionError] = useState<string | null>(null);
+  const productionAbortRef = useRef<AbortController | null>(null);
   const [seekCommand, setSeekCommand] = useState<{ seqTime: number; nonce: number } | null>(null);
   const [bgmPeaks, setBgmPeaks] = useState<number[]>([]);
   const [bgmBeats, setBgmBeats] = useState<number[]>([]);
@@ -2144,18 +2163,14 @@ export default function App() {
         }
       }
 
-      // 1b) Automatically research public figures/artists & live trends via Google Search Grounding
+      // 1b) Source Policy: NEVER auto-fetch external Google Search trends during autonomous cut.
+      // Only reuse trend research if the user explicitly ran Riset Tren manually earlier for this brief.
       const currentBriefSig = computeBriefSignature(effectiveBrief);
       const cachedTrendMatches = project.trendResearch?.briefSignature === currentBriefSig;
-      let liveTrend: TrendResearchResult | null = cachedTrendMatches
+      const liveTrend: TrendResearchResult | null = cachedTrendMatches
         ? project.trendResearch ?? null
         : null;
-      let trendRefreshed = false;
-      if (!liveTrend && aiConfigured === true) {
-        setFullAutoStageText('1/4 Gemini + Google Search meriset tokoh, artis & tren live...');
-        liveTrend = await handleResearchTrends(undefined, effectiveBrief);
-        trendRefreshed = Boolean(liveTrend);
-      }
+      const trendRefreshed = false;
       const trendContextForScan = liveTrend
         ? [
             liveTrend.detectedFigures.length > 0
@@ -2727,8 +2742,7 @@ export default function App() {
         .filter((s) => s.end > s.start + 0.15);
 
       const rawChosenHook = scrubBannedWords(
-        liveTrend?.bestHook ||
-          scanHook ||
+        scanHook ||
           builtMeta.hookText ||
           project.hookText ||
           effectiveBrief.recommendedHooks[0] ||
@@ -3048,6 +3062,7 @@ export default function App() {
         activeView={activeView}
         onSelectView={setActiveView}
         onOpenExport={() => setExportOpen(true)}
+        onOpenAutonomous={() => setAutonomousOpen(true)}
         onSaveDraft={handleSaveToQueue}
         onSaveAsNewDraft={handleSaveAsNewDraft}
         onNewProject={handleNewProject}
@@ -3091,6 +3106,7 @@ export default function App() {
               onAiParseBrief={handleAiParseIntoActiveBrief}
               onScanAssetsWithAi={handleScanAssetsWithAi}
               onRunAutoEdit={handleOneClickFullAutoCut}
+              onOpenAutonomous={() => setAutonomousOpen(true)}
             />
           </div>
 
@@ -3255,6 +3271,100 @@ export default function App() {
         assets={assets}
         brief={activeBrief}
         onClose={() => setExportOpen(false)}
+      />
+
+      <AutonomousProductionModal
+        open={autonomousOpen}
+        onClose={() => setAutonomousOpen(false)}
+        hasVideoAssets={assets.some((a) => a.kind === 'video')}
+        videoCount={assets.filter((a) => a.kind === 'video').length}
+        aiConfigured={aiConfigured}
+        isRunning={isAutonomousRunning}
+        job={productionJob}
+        result={productionResult}
+        errorMessage={productionError}
+        onCancel={() => {
+          productionAbortRef.current?.abort();
+        }}
+        onStartProduction={async (opts: {
+          shouldRender: boolean;
+          resolution: RenderProfileResolution;
+          preferredCandidateId?: string;
+        }) => {
+          productionAbortRef.current?.abort();
+          const ctrl = new AbortController();
+          productionAbortRef.current = ctrl;
+          setIsAutonomousRunning(true);
+          setProductionError(null);
+          try {
+            const res = await runAutonomousProduction({
+              brief: activeBrief,
+              assets,
+              baseProject: project,
+              aiEnabled: aiConfigured === true,
+              shouldRender: opts.shouldRender,
+              resolution: opts.resolution,
+              fps: 30,
+              maxRevisions: 3,
+              preferredCandidateId: opts.preferredCandidateId,
+              transcriptCache: perClipTranscriptRef.current,
+              signal: ctrl.signal,
+              onJobUpdate: (nextJob) => setProductionJob(nextJob),
+            });
+            recordHistory(projectRef.current);
+            setProductionResult(res);
+            setProductionJob(res.job);
+            setAssets(res.updatedAssets);
+            saveMediaAssetsToIdb(res.updatedAssets).catch(() => {});
+            setActiveBrief(res.briefSpec.normalizedBrief);
+            setProject(res.project);
+            setSelectedClipId(res.project.clips[0]?.id ?? null);
+            setSeekCommand({ seqTime: 0, nonce: Date.now() });
+            setAutoEditNotice(
+              `Produksi otomatis selesai: ${res.project.clips.length} klip, status ${res.qcReport.scores.publicationStatus}.`
+            );
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') {
+              setProductionError('Produksi dibatalkan oleh pengguna.');
+            } else {
+              setProductionError(
+                err instanceof Error ? err.message : 'Gagal menjalankan produksi otomatis.'
+              );
+            }
+          } finally {
+            setIsAutonomousRunning(false);
+          }
+        }}
+        onRerenderManualEdit={async (resolution: RenderProfileResolution) => {
+          if (!productionResult) return;
+          productionAbortRef.current?.abort();
+          const ctrl = new AbortController();
+          productionAbortRef.current = ctrl;
+          setIsAutonomousRunning(true);
+          setProductionError(null);
+          try {
+            const updated = await rerenderAndInspectManualEdit({
+              project: projectRef.current,
+              assets,
+              previousResult: productionResult,
+              resolution,
+              fps: 30,
+              aiEnabled: aiConfigured === true,
+              signal: ctrl.signal,
+            });
+            setProductionResult(updated);
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') {
+              setProductionError('Render ulang dibatalkan.');
+            } else {
+              setProductionError(
+                err instanceof Error ? err.message : 'Gagal merender ulang hasil suntingan.'
+              );
+            }
+          } finally {
+            setIsAutonomousRunning(false);
+          }
+        }}
       />
     </div>
   );

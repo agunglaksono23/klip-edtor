@@ -9,7 +9,10 @@
     "start": "node server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "node --import tsx --test src/utils/*.test.ts src/services/*.unit.test.ts",
+    "test:integration": "node --import tsx --test src/services/*.integration.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

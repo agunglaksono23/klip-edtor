@@ -1,0 +1,1116 @@
+# MASTER RECONSTRUCTION DIRECTIVE
+## KLIP EDITOR 2.0 — AUTONOMOUS AI VIDEO PRODUCTION ENGINE
+
+You are acting as a Principal Software Architect, Senior AI Engineer, Computer Vision Engineer, Professional Video Editor, Audio Engineer, and QA Automation Engineer.
+
+Your task is to reconstruct and significantly upgrade the existing Klip Editor repository into a production-grade, end-to-end autonomous AI video production platform.
+
+This is NOT a request to create a new UI prototype, add decorative features, or merely improve existing prompts.
+
+You must inspect, understand, refactor, implement, test, and validate the actual existing source code.
+
+The final system must transform a user's creative brief and uploaded video/audio materials into a professionally edited, technically valid, publication-ready video with minimal manual intervention.
+
+---
+
+# 1. PRODUCT VISION
+
+Build:
+
+KLIP EDITOR 2.0
+AUTONOMOUS AI VIDEO PRODUCTION STUDIO
+
+Core user experience:
+
+1. User pastes a complete campaign/master creative brief.
+2. User uploads their own video, audio, music, reaction footage, and bumper assets.
+3. User clicks ONE-CLICK FULL AI PRODUCTION.
+4. AI comprehensively understands the brief and all uploaded media.
+5. AI determines the strongest narrative and editing strategy.
+6. AI creates a precise editing decision list.
+7. Editing engine automatically performs all editing operations.
+8. The application renders the complete video.
+9. AI evaluates the actual rendered output.
+10. Failed quality checks trigger automatic revision and re-rendering.
+11. User receives the final MP4, caption, hashtags, thumbnail, and QC report.
+
+The user must not be required to manually assemble the timeline for normal production.
+
+Manual timeline editing must remain available as an advanced feature.
+
+IMPORTANT SOURCE POLICY:
+
+All video footage must originate from materials uploaded by the user.
+
+Do not download, scrape, or automatically retrieve external video footage.
+
+Do not replace missing footage with invented or unrelated material.
+
+If the brief requires an asset that has not been uploaded, clearly identify the missing asset. The AI may still produce the best possible version from available materials, but must report the limitation.
+
+External trend research must not automatically override the creative brief or influence footage selection.
+
+---
+
+# 2. NON-NEGOTIABLE REPOSITORY RULES
+
+Before modifying code:
+
+- Inspect the entire repository.
+- Understand the existing architecture and dependencies.
+- Identify the actual execution path of every existing feature.
+- Identify duplicated logic, hidden dependencies, race conditions, and error handling weaknesses.
+- Map existing functions to the new architecture.
+- Preserve working functionality.
+
+Existing important components include, but are not limited to:
+
+- src/App.tsx
+- src/types/clip.ts
+- src/utils/briefEngine.ts
+- src/utils/cueSheetEngine.ts
+- src/utils/localSmartAnalyzer.ts
+- src/utils/faceTracker.ts
+- src/utils/audioTools.ts
+- src/utils/beatDetector.ts
+- src/utils/sfxEngine.ts
+- src/utils/viralStyles.ts
+- src/utils/overlayStyles.ts
+- src/utils/videoExporter.ts
+- src/utils/webCodecsExporter.ts
+- src/utils/projectStorage.ts
+- src/utils/batchGenerator.ts
+- api/_lib/handlers.ts
+- api/parse-brief.ts
+- api/scan-assets.ts
+- api/analyze-brief.ts
+
+Preserve the existing Gemini integration and environment configuration unless a demonstrable architectural issue requires modification.
+
+Do not blindly replace existing rendering engines.
+
+Do not remove existing timeline functionality, subtitle editing, audio controls, preset systems, brief library, project persistence, export functionality, or manual editing features.
+
+Do not create fake AI features that merely generate text but do not affect actual editing.
+
+Every newly introduced feature must be connected to a working execution path.
+
+Maintain backward compatibility with existing project data and saved media.
+
+Use incremental migrations when data structures change.
+
+---
+
+# 3. TARGET ARCHITECTURE
+
+Build ten integrated production engines.
+
+## ENGINE 01 — MASTER BRIEF INTELLIGENCE
+
+Create a dedicated brief-processing service.
+
+Responsibilities:
+
+- Read the entire raw brief.
+- Preserve original brief text.
+- Extract every campaign instruction.
+- Identify required and optional instructions.
+- Identify prohibited content.
+- Identify required characters, brands, names, hashtags, and promotional messages.
+- Identify required video duration and aspect ratio.
+- Identify mandatory asset types.
+- Identify ending sequence requirements.
+- Identify narrative and editorial concepts.
+- Identify editing standards.
+- Detect contradictory instructions.
+- Track the provenance of every extracted rule.
+- Validate that all extracted information is represented in the structured brief.
+
+Create a canonical ProductionBriefSpec type.
+
+The brief must become the single source of truth for all production engines.
+
+Do not truncate long briefs silently.
+
+If input exceeds model limits, use hierarchical chunking, document segmentation, and consolidation.
+
+Every rule must have:
+
+- ruleId
+- category
+- originalText
+- normalizedInstruction
+- priority
+- mandatory
+- confidence
+- sourceLocation
+- validationMethod
+
+Implement:
+
+parseMasterBrief()
+validateMasterBrief()
+resolveBriefConflicts()
+createProductionConstraints()
+getMissingRequiredMaterials()
+
+Never silently discard a mandatory rule.
+
+## ENGINE 02 — MEDIA INTELLIGENCE
+
+Create a comprehensive uploaded-media analysis pipeline.
+
+Analyze every uploaded asset.
+
+For video:
+
+- Duration.
+- Resolution.
+- Aspect ratio.
+- FPS.
+- Codec.
+- Audio availability.
+- Scene changes.
+- Shot boundaries.
+- Face and subject presence.
+- Visual quality.
+- Motion intensity.
+- Blur.
+- Lighting.
+- Composition.
+- Dominant colors.
+- Embedded subtitles.
+- Important objects.
+
+For audio:
+
+- Speech presence.
+- Speech segments.
+- Silence.
+- Loudness.
+- Peaks.
+- Background music.
+- Noise.
+- Speaker changes where supported.
+- Beat and BPM where applicable.
+
+Use existing tools wherever appropriate:
+
+- mediaUtils.ts
+- localSmartAnalyzer.ts
+- faceTracker.ts
+- audioTools.ts
+- beatDetector.ts
+
+Do not unnecessarily duplicate existing capabilities.
+
+Create an AssetAnalysisResult with a stable asset ID and source timestamps.
+
+Implement progressive processing for large files.
+
+Avoid sending large video files directly as oversized JSON/base64 payloads.
+
+Use:
+
+- Contact sheets.
+- Timestamped frame sampling.
+- Chunked audio.
+- Bounded concurrency.
+- Incremental API requests.
+- Cached analysis results.
+- Cancellation support.
+- Retry policies.
+
+Remove the current practical limitation where only the first 12 assets can be analyzed in a single scan.
+
+Implement batching without losing global context.
+
+## ENGINE 03 — SEMANTIC ASSET INTELLIGENCE
+
+Build a semantic scene understanding system.
+
+Create a structured SceneMoment representation.
+
+Each moment must contain:
+
+- assetId
+- sourceStart
+- sourceEnd
+- sceneDescription
+- transcript
+- speakerNames
+- visibleSubjects
+- actions
+- emotions
+- visualContext
+- audioContext
+- narrativeRole
+- relevanceScore
+- hookPotential
+- emotionalIntensity
+- comedicPotential
+- visualQuality
+- confidence
+
+Analyze the relationship between visual events and spoken dialogue.
+
+Understand:
+
+- Who speaks.
+- Who responds.
+- What happens.
+- What triggers a reaction.
+- Which dialogue belongs together.
+- Which scene establishes context.
+- Which moment contains the strongest payoff.
+
+Do not classify footage using filename alone.
+
+Use filename metadata only as supplementary information.
+
+Detect duplicate and near-duplicate footage.
+
+Detect different aspect-ratio versions of the same content and avoid unnecessary repetition.
+
+Ensure source timestamps are accurate.
+
+AI-generated interpretations must retain confidence scores.
+
+Low-confidence interpretations must not be presented as verified facts.
+
+## ENGINE 04 — STORY INTELLIGENCE
+
+Create an AI storytelling engine.
+
+The engine must construct coherent short-form video narratives from uploaded materials.
+
+Possible narrative structures:
+
+- Cold open → setup → conflict → reaction → climax → punchline.
+- Question → context → answer → conclusion.
+- Problem → demonstration → solution → CTA.
+- Teaser → anticipation → reveal → promotional ending.
+- Reaction → original scene → reaction payoff.
+- Custom structures derived from the campaign brief.
+
+Do not force one narrative template onto all campaigns.
+
+Generate multiple candidate storylines internally.
+
+Evaluate each candidate according to:
+
+- Brief compliance.
+- Story coherence.
+- Context preservation.
+- Dialogue completeness.
+- Visual continuity.
+- Hook strength.
+- Emotional progression.
+- Comedic payoff.
+- Duration constraints.
+- Asset quality.
+- Repetition avoidance.
+
+Select the strongest feasible storyline.
+
+Never create a misleading sequence that changes the meaning of a real person's dialogue or actions.
+
+Do not fabricate dialogue or events.
+
+Preserve complete sentences and natural conversational boundaries whenever possible.
+
+The engine must distinguish actual source content from creative interpretation.
+
+## ENGINE 05 — AI CREATIVE DIRECTOR
+
+Build a structured creative direction engine.
+
+The creative director determines:
+
+- Overall editing style.
+- Storytelling approach.
+- Hook treatment.
+- Cutting rhythm.
+- Transition strategy.
+- Color grading.
+- Typography.
+- Subtitle style.
+- Music direction.
+- SFX strategy.
+- Audio ducking.
+- Framing.
+- Zoom.
+- Motion graphics.
+- Ending treatment.
+
+Creative decisions must be contextual.
+
+Examples:
+
+Comedy:
+- Natural reactions.
+- Well-timed pauses.
+- Controlled punch zoom.
+- Selective comedic SFX.
+- Preserve important reaction timing.
+
+Podcast:
+- Prioritize speaker clarity.
+- Maintain dialogue continuity.
+- Avoid unnecessary transitions.
+- Use controlled subtitle highlighting.
+
+Cinema:
+- Preserve atmosphere.
+- Use cinematic framing.
+- Avoid excessive effects.
+- Match color treatment to source footage.
+
+Affiliate:
+- Prioritize product visibility.
+- Preserve demonstrations.
+- Emphasize benefits and CTA.
+
+Never apply effects merely because they are available.
+
+Create a CreativeDirectionSpec and connect every direction to the actual renderer.
+
+## ENGINE 06 — INTELLIGENT EDITING ENGINE
+
+This is the main execution engine.
+
+Create a canonical Edit Decision List (EDL).
+
+Every editing component must consume the same EDL.
+
+EDL must contain:
+
+- Clip source ID.
+- Source in/out.
+- Sequence in/out.
+- Narrative role.
+- Clip order.
+- Speed.
+- Framing.
+- Focus keyframes.
+- Zoom.
+- Transition.
+- Color treatment.
+- Subtitle references.
+- Audio treatment.
+- SFX cues.
+- Overlay cues.
+- Editing rationale.
+
+Implement:
+
+buildMasterEDL()
+validateEDL()
+optimizeEDL()
+applyCreativeDirection()
+generateTimelineProject()
+
+Editing requirements:
+
+A. VIDEO CUTTING
+
+- Select the best source moments.
+- Avoid duplicated content.
+- Preserve meaningful context.
+- Avoid abrupt dialogue cuts.
+- Preserve required bumper integrity.
+- Respect brief duration.
+- Use natural scene boundaries.
+- Avoid unnecessary micro-cuts.
+
+B. SMART FRAMING
+
+- Detect faces and relevant subjects.
+- Apply subject-aware crop.
+- Track movement when possible.
+- Prevent heads and important objects from being cropped.
+- Avoid excessive zoom.
+- Support all configured aspect ratios.
+
+C. SUBTITLE ENGINE
+
+- Generate subtitles from actual speech.
+- Maintain accurate source timestamps.
+- Map source timestamps to sequence timestamps.
+- Support speed changes and split clips.
+- Prevent duplicated subtitles.
+- Correct names using official campaign cast data.
+- Detect subtitle overflow.
+- Respect platform safe zones.
+- Provide word highlighting where appropriate.
+
+Do not hallucinate dialogue.
+
+If transcription is uncertain, mark the segment for review.
+
+D. AUDIO ENGINE
+
+- Preserve intelligible original dialogue.
+- Apply intelligent BGM ducking.
+- Balance music and dialogue.
+- Normalize loudness using measured output.
+- Prevent clipping.
+- Detect silence and excessive noise.
+- Apply SFX only when contextually appropriate.
+- Synchronize audio and video.
+- Avoid music overpowering dialogue.
+
+E. MOTION GRAPHICS
+
+- Dynamic subtitles.
+- Hook animations.
+- Text emphasis.
+- Punch zoom.
+- Controlled motion.
+- Progress indicators where appropriate.
+- CTA animation.
+- Consistent typography.
+- Brand and campaign-safe overlays.
+
+Maintain existing rendering capabilities where possible.
+
+## ENGINE 07 — AUTONOMOUS RENDER ENGINE
+
+Upgrade the existing rendering architecture.
+
+Preserve and improve:
+
+- webCodecsExporter.ts
+- videoExporter.ts
+
+Requirements:
+
+- Correct MP4 encoding.
+- Audio/video synchronization.
+- Stable frame timing.
+- Correct duration.
+- Correct resolution.
+- Correct aspect ratio.
+- Correct audio encoding.
+- Progress reporting.
+- Cancellation.
+- Recovery.
+- Memory monitoring.
+- Safe fallback.
+- Export validation.
+
+Support practical export profiles:
+
+- 720p.
+- 1080p.
+- 30 FPS.
+- 60 FPS when supported.
+
+Do not falsely label WebM as MP4.
+
+Do not report successful export before the file is finalized and validated.
+
+Handle WebCodecs limitations gracefully.
+
+Do not load unnecessarily large media buffers into memory.
+
+Use bounded queues and resource cleanup.
+
+## ENGINE 08 — AI VIDEO CRITIC
+
+Create a separate post-render quality assessment service.
+
+The critic must evaluate the actual rendered output, not merely the project configuration.
+
+Analyze rendered video through sampled frames and rendered audio through audio analysis.
+
+Evaluate:
+
+1. Brief compliance.
+2. Opening hook.
+3. Story coherence.
+4. Scene continuity.
+5. Dialogue clarity.
+6. Subtitle synchronization.
+7. Subtitle readability.
+8. Visual framing.
+9. Color consistency.
+10. Audio balance.
+11. SFX appropriateness.
+12. Transition quality.
+13. Ending quality.
+14. CTA presence.
+15. Technical integrity.
+
+Produce structured QC results.
+
+Each finding must include:
+
+- issueId
+- severity
+- category
+- timestamp
+- evidence
+- explanation
+- suggestedCorrection
+- affectedEDLItems
+- confidence
+
+Distinguish:
+
+- PASS.
+- WARNING.
+- FAIL.
+- NOT_VERIFIABLE.
+
+Never mark an aspect as verified if it was not actually inspected.
+
+## ENGINE 09 — SELF-REVISION ENGINE
+
+Build a controlled feedback loop.
+
+Workflow:
+
+RENDER
+→ POST-RENDER ANALYSIS
+→ QC
+→ REVISION PLAN
+→ EDL UPDATE
+→ RE-RENDER
+→ QC AGAIN
+
+Requirements:
+
+- Maximum three automatic revision cycles by default.
+- Fix only identified problems.
+- Preserve already passing components.
+- Maintain revision history.
+- Prevent repeated identical failed revisions.
+- Track quality improvement.
+- Stop when all mandatory checks pass or the revision limit is reached.
+
+Separate mandatory compliance from subjective creative quality.
+
+Mandatory campaign violations must block publication-ready status.
+
+A subjective creativity score must not override a mandatory failure.
+
+If unresolved failures remain, clearly report them.
+
+## ENGINE 10 — PUBLICATION PACKAGE
+
+Generate:
+
+- Final MP4.
+- Final thumbnail.
+- Caption.
+- Required hashtags.
+- Suggested hashtags.
+- Campaign CTA.
+- Video title.
+- Duration.
+- Resolution.
+- Frame rate.
+- Audio information.
+- QC report.
+- Revision history.
+- Optional alternative version.
+
+All text outputs must comply with the original brief.
+
+---
+
+# 4. AUTONOMOUS PIPELINE ORCHESTRATION
+
+Refactor the current large one-click callback into independent services.
+
+Suggested structure:
+
+src/
+  services/
+    production/
+      productionOrchestrator.ts
+      productionState.ts
+      productionRecovery.ts
+      productionProgress.ts
+
+    brief/
+      briefIntelligence.ts
+      briefValidator.ts
+      briefNormalizer.ts
+
+    media/
+      mediaAnalyzer.ts
+      sceneDetector.ts
+      audioAnalyzer.ts
+      transcriptionService.ts
+      semanticAssetAnalyzer.ts
+
+    storytelling/
+      storyIntelligence.ts
+      narrativePlanner.ts
+      candidateEvaluator.ts
+
+    director/
+      creativeDirector.ts
+      directionValidator.ts
+
+    editing/
+      masterEDL.ts
+      editingExecutor.ts
+      subtitlePipeline.ts
+      smartFraming.ts
+      audioMixPipeline.ts
+
+    rendering/
+      renderOrchestrator.ts
+      renderValidator.ts
+
+    quality/
+      videoCritic.ts
+      visualQC.ts
+      audioQC.ts
+      complianceQC.ts
+
+    revision/
+      selfRevisionEngine.ts
+      revisionPlanner.ts
+
+    publication/
+      publicationPackage.ts
+
+Keep existing utilities when they already provide the required capabilities.
+
+Do not duplicate all existing utility files just to match this proposed folder structure.
+
+Use a persistent production job state.
+
+Possible states:
+
+- idle
+- ingesting
+- parsing_brief
+- analyzing_assets
+- understanding_scenes
+- planning_story
+- directing
+- building_edl
+- editing
+- rendering
+- inspecting
+- revising
+- finalizing
+- completed
+- completed_with_warnings
+- failed
+- cancelled
+
+Every job must have:
+
+- jobId
+- projectId
+- status
+- currentStage
+- stageProgress
+- startedAt
+- updatedAt
+- errorDetails
+- retryCount
+- revisionCount
+- cancellationToken
+
+The user must be able to cancel the production safely.
+
+Do not lose already completed asset analyses when one stage fails.
+
+Cache analysis by asset identity, file fingerprint, and analysis version.
+
+If the user changes only the brief, do not unnecessarily reprocess unchanged media.
+
+If the user changes only a subtitle style, do not rerun the entire media intelligence stage.
+
+Implement dependency-aware invalidation.
+
+---
+
+# 5. PERFORMANCE AND RELIABILITY
+
+The current pipeline contains sequential processing loops and large request payloads.
+
+Improve them.
+
+Requirements:
+
+- Bounded parallel processing.
+- Avoid unbounded Promise.all on large media collections.
+- Chunk audio and contact-sheet requests.
+- Cache completed model responses.
+- Cache extracted audio.
+- Cache frame analysis.
+- Use stable asset identifiers.
+- Use AbortController for cancellation.
+- Implement exponential backoff for transient API errors.
+- Distinguish quota, network, authentication, timeout, and invalid-response failures.
+- Prevent duplicated jobs.
+- Prevent stale state updates.
+- Clean up object URLs.
+- Clean up media elements.
+- Release AudioContext resources.
+- Release video encoders.
+- Release audio encoders.
+- Avoid memory leaks.
+- Preserve project data after refresh.
+
+Create a clear performance dashboard showing:
+
+- Asset processing time.
+- AI response time.
+- Story planning time.
+- Editing time.
+- Rendering time.
+- QC time.
+- Total production time.
+
+Do not optimize by reducing analysis accuracy without disclosure.
+
+---
+
+# 6. UI/UX RECONSTRUCTION
+
+Keep the existing design language where appropriate, but make the autonomous production workflow much clearer.
+
+Main workspace should provide:
+
+A. MASTER BRIEF PANEL
+
+- Full brief input.
+- Parsed brief summary.
+- Mandatory rules.
+- Prohibited rules.
+- Missing materials.
+- Brief compliance status.
+
+B. MEDIA INTELLIGENCE PANEL
+
+- Uploaded assets.
+- Analysis progress.
+- Asset category.
+- Scene summaries.
+- Transcript availability.
+- Relevance.
+- Duplicate warnings.
+- Analysis confidence.
+
+C. AUTONOMOUS PRODUCTION CONTROL
+
+One prominent action:
+
+PRODUKSI VIDEO OTOMATIS
+
+Below it, show live production progress.
+
+Do not show fake percentage progress.
+
+The progress must be connected to real pipeline events.
+
+D. PRODUCTION MONITOR
+
+Show:
+
+- Current engine.
+- Current operation.
+- Current asset.
+- Completed stages.
+- Failed stages.
+- Warnings.
+- Estimated remaining work when reliably measurable.
+
+E. FINAL VIDEO REVIEW
+
+Show:
+
+- Actual final video.
+- Playback.
+- Duration.
+- QC score.
+- QC findings.
+- Revision count.
+- Publication status.
+
+F. MANUAL OVERRIDE
+
+Allow the user to:
+
+- Change selected storyline.
+- Replace a scene.
+- Adjust a cut.
+- Change subtitle.
+- Adjust BGM.
+- Adjust crop.
+- Change visual treatment.
+- Re-render.
+
+Manual edits must update the master EDL and invalidate only affected production stages.
+
+---
+
+# 7. QUALITY SCORING
+
+Create separate scoring systems.
+
+A. MANDATORY COMPLIANCE
+
+Score 0–100 based on measurable brief requirements.
+
+B. CREATIVE QUALITY
+
+Assess:
+
+- Hook.
+- Storytelling.
+- Pacing.
+- Emotional engagement.
+- Clarity.
+- Ending.
+
+C. TECHNICAL QUALITY
+
+Assess:
+
+- Encoding.
+- Playback integrity.
+- Audio clipping.
+- Frame integrity.
+- Subtitle timing.
+- Resolution.
+- Duration.
+
+D. PUBLICATION READINESS
+
+Publication readiness must be determined by hard requirements and actual QC findings.
+
+Do not promise virality.
+
+Do not use fabricated engagement predictions.
+
+A viral potential score must be explicitly labeled as an estimate, not a measured probability.
+
+---
+
+# 8. TESTING AND VALIDATION
+
+Create a real test suite.
+
+Add npm scripts for:
+
+- test
+- test:unit
+- test:integration
+- lint
+- build
+
+Test:
+
+1. Brief extraction.
+2. Long brief handling.
+3. Brief rule preservation.
+4. Asset batching.
+5. Scene timestamp validity.
+6. Transcript timestamp validity.
+7. EDL consistency.
+8. Duplicate prevention.
+9. Subtitle source-to-sequence mapping.
+10. Audio synchronization.
+11. Bumper preservation.
+12. Duration compliance.
+13. Rendering.
+14. Export integrity.
+15. QC classification.
+16. Revision loop.
+17. Cancellation.
+18. Job recovery.
+19. Persistence.
+20. Legacy project compatibility.
+
+Use mocked AI responses for deterministic tests.
+
+Use actual browser integration tests for rendering and media operations when supported.
+
+Never report a test as passed unless it was executed.
+
+Never delete existing tests to make the suite green.
+
+Document environment limitations separately.
+
+---
+
+# 9. IMPLEMENTATION STRATEGY
+
+Do not attempt a reckless single-pass rewrite.
+
+Implement in phases.
+
+PHASE 0 — REPOSITORY AUDIT
+
+- Map dependencies.
+- Map existing execution flow.
+- Identify reusable modules.
+- Identify critical defects.
+- Record compatibility risks.
+
+PHASE 1 — CORE ARCHITECTURE
+
+- Production types.
+- Job state.
+- Orchestrator.
+- Progress system.
+- Cancellation.
+- Recovery.
+
+PHASE 2 — BRIEF AND MEDIA INTELLIGENCE
+
+- Full brief parsing.
+- Rule tracking.
+- Asset batching.
+- Scene analysis.
+- Transcript analysis.
+- Semantic indexing.
+
+PHASE 3 — STORY INTELLIGENCE
+
+- Candidate storylines.
+- Narrative evaluation.
+- Context preservation.
+- Best storyline selection.
+
+PHASE 4 — CREATIVE DIRECTOR AND EDL
+
+- Creative direction.
+- Master EDL.
+- EDL validation.
+- Editing executor.
+
+PHASE 5 — ADVANCED EDITING
+
+- Smart cuts.
+- Smart framing.
+- Subtitles.
+- Audio.
+- SFX.
+- Motion graphics.
+
+PHASE 6 — RENDERING
+
+- Stable MP4 output.
+- Resource management.
+- Export verification.
+- Recovery.
+
+PHASE 7 — AI VIDEO CRITIC
+
+- Actual rendered frame analysis.
+- Audio QC.
+- Technical QC.
+- Brief compliance.
+
+PHASE 8 — SELF-REVISION
+
+- Revision planning.
+- Selective EDL modification.
+- Re-render.
+- Final QC.
+
+PHASE 9 — PUBLICATION PACKAGE
+
+- Thumbnail.
+- Caption.
+- Hashtags.
+- Final report.
+
+PHASE 10 — FINAL INTEGRATION
+
+- Full regression tests.
+- Build.
+- Performance checks.
+- UI integration.
+- Deployment readiness.
+
+---
+
+# 10. DEFINITION OF DONE
+
+The project is not complete merely because it compiles.
+
+The production pipeline must demonstrate:
+
+1. A full brief is processed without silently losing mandatory rules.
+2. Every uploaded asset is analyzed or explicitly reported as not analyzed.
+3. AI understands the actual uploaded footage.
+4. AI creates a coherent storyline.
+5. AI creates a valid EDL.
+6. Editing operations are actually applied.
+7. Subtitle timestamps match the final sequence.
+8. Audio is synchronized and intelligible.
+9. The renderer generates a valid final file.
+10. The final rendered output is inspected.
+11. Detected issues generate real revisions.
+12. The final output is revalidated.
+13. The user receives an honest publication-readiness report.
+14. Existing manual editing capabilities remain functional.
+15. Existing projects remain recoverable.
+
+A successful build is not equivalent to a successful production pipeline.
+
+A successful render is not equivalent to a high-quality video.
+
+A high creative score is not equivalent to guaranteed virality.
+
+---
+
+# 11. REQUIRED WORKING METHOD
+
+Before implementing each phase:
+
+1. Inspect the relevant existing code.
+2. Explain the current execution path.
+3. Identify exact files to modify.
+4. Identify compatibility risks.
+5. Implement the smallest complete vertical slice.
+6. Run relevant tests.
+7. Fix actual failures.
+8. Verify the integration.
+9. Report changed files and behavior.
+
+Do not produce a superficial checklist instead of code.
+
+Do not stop after writing interfaces and placeholder services.
+
+Do not leave TODOs for core production functionality.
+
+Do not fabricate API responses.
+
+Do not silently use heuristic fallback while reporting that AI analysis succeeded.
+
+Clearly distinguish AI-powered, deterministic, and fallback processing.
+
+If an external model cannot perform a requested operation, provide a truthful fallback or a clear limitation.
+
+At the end of each phase, report:
+
+- Implemented functionality.
+- Files changed.
+- Existing functionality preserved.
+- Tests executed.
+- Test results.
+- Remaining defects.
+- Next phase.
+
+START NOW WITH PHASE 0.
+
+Inspect the repository comprehensively and produce the architecture migration plan before making destructive changes.
+
+Then implement each phase incrementally, preserving all working features and ensuring every new engine is connected to the real production workflow.
+
+The ultimate objective is:
+
+ONE BRIEF + USER-UPLOADED MATERIALS → AUTONOMOUS AI PRODUCTION → SELF-CRITIQUE → SELF-REVISION → VERIFIED FINAL VIDEO.

@@ -1385,7 +1385,7 @@ PATUHI SELURUH ATURAN MASTER BRIEF DI BAWAH DENGAN KETAT (konsep, kata kunci hoo
 BRIEF CAMPAIGN:
 Campaign: ${String(brief.title || "Bebas")}
 Mode: ${String(brief.mode || "universal")}
-Tujuan: ${String(brief.objective || brief.rawBrief || "-").slice(0, 3200)}
+Tujuan: ${String(brief.objective || brief.rawBrief || "-").slice(0, 12e3)}
 Batas durasi brief: ${minDur}\u2013${maxDur} detik (Total bahan mentah: ${totalRawDur.toFixed(1)} dtk)
 TARGET DURASI VIRAL IDEAL: ~${idealTotal} detik (WAJIB <= ${maxDur} detik! Buat potongan padat & cepat!)
 Hook luar maks: ${Number(brief.maxHookPercent) || 40}%
@@ -1857,6 +1857,113 @@ ${rawBrief}` : "",
     }
   };
 }
+async function handleCritiqueRender(rawBody) {
+  const t0 = Date.now();
+  const body = rawBody ?? {};
+  const frames = Array.isArray(body.framesBase64) ? body.framesBase64.filter((f) => typeof f === "string" && f.length > 100).slice(0, 5) : [];
+  if (frames.length === 0) {
+    return { status: 400, body: { error: "Minimal 1 frame hasil render diperlukan untuk inspeksi visual." } };
+  }
+  const inputBlocks = [
+    {
+      type: "text",
+      text: [
+        "TUGAS: Kamu adalah Senior Video QC Inspector untuk video pendek vertikal (TikTok/Reels/Shorts).",
+        "Periksa frame AKTUAL hasil render yang dilampirkan. Laporkan HANYA masalah yang benar-benar tampak pada gambar (jangan mengarang!).",
+        `Ringkasan Brief: ${String(body.briefSummary || "-").slice(0, 1200)}`,
+        `Hook Pembuka: ${String(body.hookText || "-").slice(0, 240)}`,
+        `Caption: ${String(body.caption || "-").slice(0, 400)}`,
+        `Durasi Render: ${Number(body.durationSec || 0).toFixed(1)} detik`,
+        "",
+        "Evaluasi maksimal 5 temuan nyata (pembingkaian wajah/subjek terpotong, subtitle menumpuk/sulit dibaca, kontras/warna gelap/overexposed, layar hitam, atau ending kurang jelas)."
+      ].join("\n")
+    }
+  ];
+  for (const frame of frames) {
+    inputBlocks.push({
+      type: "image",
+      mime_type: "image/jpeg",
+      data: frame.replace(/^data:image\/[a-z]+;base64,/, "")
+    });
+  }
+  const ai = getGeminiClient();
+  const interaction = await withTimeout(
+    ai.interactions.create({
+      model: FAST_MODEL,
+      system_instruction: "Kamu inspektor QC video profesional. Nilailah frame hasil render secara jujur dan objektif dalam Bahasa Indonesia. Kembalikan JSON ketat sesuai schema.",
+      input: inputBlocks,
+      generation_config: { thinking_level: "low" },
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            findings: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  status: { type: "string", enum: ["PASS", "WARNING", "FAIL"] },
+                  severity: { type: "string", enum: ["critical", "major", "minor", "info"] },
+                  category: {
+                    type: "string",
+                    enum: [
+                      "opening_hook",
+                      "subtitle_readability",
+                      "visual_framing",
+                      "color_consistency",
+                      "ending_quality",
+                      "technical_integrity"
+                    ]
+                  },
+                  evidence: { type: "string" },
+                  explanation: { type: "string" },
+                  suggestedCorrection: { type: "string" },
+                  confidence: { type: "number" }
+                },
+                required: ["status", "severity", "category", "evidence", "explanation", "suggestedCorrection", "confidence"]
+              }
+            }
+          },
+          required: ["findings"]
+        }
+      }
+    }),
+    25e3
+  );
+  const rawText = (interaction.output_text ?? "").trim();
+  if (!rawText) {
+    return { status: 502, body: { error: "Respons Gemini Vision QC kosong." } };
+  }
+  const parsed = JSON.parse(sanitizeJsonText(rawText));
+  const safeFindings = (Array.isArray(parsed.findings) ? parsed.findings : []).slice(0, 6).map((f) => ({
+    status: f.status === "FAIL" || f.status === "WARNING" || f.status === "PASS" ? f.status : "WARNING",
+    severity: f.severity === "critical" || f.severity === "major" || f.severity === "minor" || f.severity === "info" ? f.severity : "minor",
+    category: typeof f.category === "string" && [
+      "opening_hook",
+      "subtitle_readability",
+      "visual_framing",
+      "color_consistency",
+      "ending_quality",
+      "technical_integrity"
+    ].includes(f.category) ? f.category : "visual_framing",
+    evidence: String(f.evidence || "").slice(0, 260),
+    explanation: String(f.explanation || "").slice(0, 320),
+    suggestedCorrection: String(f.suggestedCorrection || "").slice(0, 260),
+    confidence: Math.max(0.2, Math.min(1, Number(f.confidence) || 0.7))
+  })).filter((f) => f.explanation.length > 0);
+  return {
+    status: 200,
+    body: {
+      findings: safeFindings,
+      modelUsed: FAST_MODEL,
+      framesInspected: frames.length,
+      latencyMs: Date.now() - t0
+    }
+  };
+}
 
 // server.ts
 var __filename = fileURLToPath(import.meta.url);
@@ -1893,6 +2000,7 @@ mountHandler("/api/parse-brief", handleParseBrief, "membaca brief");
 mountHandler("/api/rewrite-hook", handleRewriteHook, "membuat variasi hook");
 mountHandler("/api/analyze-brief", handleAnalyzeBrief, "menganalisis audio/transkrip");
 mountHandler("/api/scan-assets", handleScanAssets, "menganalisa storyboard video");
+mountHandler("/api/critique-render", handleCritiqueRender, "menginspeksi visual hasil render");
 mountHandler("/api/research-trends", handleResearchTrends, "meriset tren live");
 async function startServer() {
   if (!isProd) {

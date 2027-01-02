@@ -1,0 +1,1143 @@
+import type {
+  AiEditDirection,
+  CampaignBrief,
+  CueSheetItem,
+  MediaAsset,
+  SequenceProject,
+  SubtitleSegment,
+} from '../../types/clip';
+import {
+  buildSequenceSlots,
+  inferAssetCategory,
+} from '../../utils/briefEngine';
+import {
+  offsetSubtitleSegments,
+  sliceAndOffsetSubtitles,
+  type RawTimedSubtitle,
+} from '../../utils/audioTools';
+import { sanitizeAiCueSheet, snapCueSheetToTranscriptBoundaries } from '../../utils/cueSheetEngine';
+import {
+  chunkSubtitlesForViral,
+  cleanSequentialDuplicateSubtitles,
+  readJsonSafe,
+  scrubBannedWords,
+} from '../../utils/overlayStyles';
+import { sanitizeAiEditDirection } from '../../utils/viralStyles';
+import { trackSubjectKeyframesInClip } from '../../utils/faceTracker';
+import { detectBgmBeats, snapClipsToBeats } from '../../utils/beatDetector';
+import { parseMasterBrief } from '../brief/briefIntelligence';
+import { buildCreativeDirection } from '../director/creativeDirector';
+import {
+  buildMasterEDL,
+  generateTimelineProject,
+  optimizeEDL,
+  recalcEDLSequenceTimes,
+} from '../editing/masterEDL';
+import {
+  analyzeAllAssets,
+  buildAssetScanBatches,
+  buildTranscriptHintForBatch,
+  prepareStoryboardBatchPayload,
+  type ScanBatchPayloadItem,
+} from '../media/mediaAnalyzer';
+import { buildSemanticAssetIndex } from '../media/semanticAssetAnalyzer';
+import { buildPublicationPackage } from '../publication/publicationPackage';
+import { critiqueRenderedVideo } from '../quality/videoCritic';
+import { executeValidatedRender } from '../rendering/renderOrchestrator';
+import { runSelfRevisionLoop } from '../revision/selfRevisionEngine';
+import { planBestStory } from '../storytelling/storyIntelligence';
+import { ProductionProgressBus } from './productionProgress';
+import {
+  classifyProductionError,
+  throwIfAborted,
+  withRetryBackoff,
+} from './productionRecovery';
+import {
+  computeAssetsSignature,
+  computeBriefSignatureFull,
+  createInitialJobState,
+  finalizeJobState,
+  markStageComplete,
+  markStageStart,
+  persistJobState,
+} from './productionState';
+import type {
+  AssetAnalysisResult,
+  MasterEDL,
+  ProcessingProvenance,
+  ProductionBriefSpec,
+  ProductionJobState,
+  ProductionRunResult,
+  QCFinding,
+  RenderExecutionResult,
+  RenderProfileFps,
+  RenderProfileResolution,
+  StoryPlan,
+} from '../types';
+
+export interface ScanBatchResponse {
+  overallSummary?: string;
+  storyArc?: string;
+  suggestedHook?: string;
+  hookOptions?: string[];
+  suggestedCaption?: string;
+  cueSheet?: CueSheetItem[];
+  editDirection?: Partial<AiEditDirection>;
+  assets?: Array<{
+    id: string;
+    category?: MediaAsset['category'];
+    hasBakedSubtitles?: boolean;
+    visualSummary?: string;
+    orderRank?: number;
+    matchesBrief?: boolean;
+    briefNote?: string;
+  }>;
+}
+
+export interface ProductionAdapters {
+  parseBriefWithAi?: (chunkText: string, signal?: AbortSignal) => Promise<Partial<CampaignBrief>>;
+  transcribeClip?: (
+    asset: MediaAsset,
+    wavBase64: string,
+    mimeType: string,
+    durationSec: number,
+    brief: CampaignBrief,
+    signal?: AbortSignal
+  ) => Promise<RawTimedSubtitle[]>;
+  scanAssetsBatch?: (
+    payload: {
+      brief: CampaignBrief;
+      assets: ScanBatchPayloadItem[];
+      transcriptHint?: string;
+    },
+    signal?: AbortSignal
+  ) => Promise<ScanBatchResponse>;
+  renderSequence?: (
+    project: SequenceProject,
+    assets: MediaAsset[],
+    opts: {
+      resolution: RenderProfileResolution;
+      fps: RenderProfileFps;
+      normalizeLoudness: boolean;
+      previewCanvas?: HTMLCanvasElement | null;
+      signal?: AbortSignal;
+      onProgress?: (pct: number, message: string) => void;
+    }
+  ) => Promise<RenderExecutionResult>;
+  critiqueFrames?: (payload: {
+    briefSummary: string;
+    hookText: string;
+    caption: string;
+    durationSec: number;
+    framesBase64: string[];
+  }) => Promise<Array<Partial<QCFinding>>>;
+}
+
+export interface RunAutonomousProductionInput {
+  brief: CampaignBrief;
+  assets: MediaAsset[];
+  baseProject: SequenceProject;
+  aiEnabled: boolean;
+  shouldRender: boolean;
+  resolution?: RenderProfileResolution;
+  fps?: RenderProfileFps;
+  maxRevisions?: number;
+  preferredCandidateId?: string;
+  previewCanvas?: HTMLCanvasElement | null;
+  transcriptCache?: Map<string, RawTimedSubtitle[]>;
+  signal?: AbortSignal;
+  progressBus?: ProductionProgressBus;
+  onJobUpdate?: (job: ProductionJobState) => void;
+  adapters?: ProductionAdapters;
+}
+
+/**
+ * Default browser adapters calling existing Express/Vercel server routes.
+ * NOTE: Strictly respects Source Policy — NEVER triggers Google Search trend
+ * research or injects external web trends during autonomous production.
+ */
+export function createDefaultBrowserAdapters(): ProductionAdapters {
+  return {
+    parseBriefWithAi: async (chunkText, signal) => {
+      const res = await fetch('/api/parse-brief', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rawBrief: chunkText }),
+        signal,
+      });
+      const json = await readJsonSafe<Record<string, unknown>>(res);
+      if (!json.ok || !json.data) throw new Error(String(json.error || `HTTP ${res.status}`));
+      const parsed = (json.data.brief ?? json.data) as Partial<CampaignBrief>;
+      return parsed;
+    },
+
+    transcribeClip: async (asset, wavBase64, mimeType, durationSec, brief, signal) => {
+      const res = await fetch('/api/analyze-brief', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: wavBase64,
+          audioMimeType: mimeType,
+          durationSec,
+          brief,
+          mode: 'transcribe_only',
+          sourceLabel: asset.name,
+        }),
+        signal,
+      });
+      const json = await readJsonSafe<{
+        clips?: Array<{ subtitles?: RawTimedSubtitle[] }>;
+        error?: string;
+      }>(res);
+      if (!json.ok || !json.data) throw new Error(json.error || `HTTP ${res.status}`);
+      const firstSubs = json.data.clips?.[0]?.subtitles;
+      if (!Array.isArray(firstSubs)) return [];
+      return firstSubs
+        .map((s) => ({
+          start: Math.max(0, Number(s.start) || 0),
+          end: Math.max((Number(s.start) || 0) + 0.25, Number(s.end) || 0.5),
+          text: String(s.text || '').trim(),
+          highlightWord: s.highlightWord ? String(s.highlightWord) : undefined,
+        }))
+        .filter((s) => s.text.length > 0);
+    },
+
+    scanAssetsBatch: async (payload, signal) => {
+      const res = await fetch('/api/scan-assets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      });
+      const json = await readJsonSafe<ScanBatchResponse & { error?: string }>(res);
+      if (!json.ok || !json.data) throw new Error(json.error || `HTTP ${res.status}`);
+      return json.data;
+    },
+
+    renderSequence: async (project, assets, opts) => {
+      return executeValidatedRender(project, assets, {
+        resolution: opts.resolution,
+        fps: opts.fps,
+        normalizeLoudness: opts.normalizeLoudness,
+        previewCanvas: opts.previewCanvas,
+        sampleFramesForAi: true,
+        signal: opts.signal,
+        onProgress: (p, engine) => {
+          opts.onProgress?.(p.percent, `[${engine === 'webcodecs' ? 'MP4' : 'WebM'}] ${p.currentClipTitle}`);
+        },
+      });
+    },
+
+    critiqueFrames: async (payload) => {
+      const res = await fetch('/api/critique-render', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await readJsonSafe<{ findings?: Array<Partial<QCFinding>>; error?: string }>(res);
+      if (!json.ok || !json.data) throw new Error(json.error || `HTTP ${res.status}`);
+      return Array.isArray(json.data.findings) ? json.data.findings : [];
+    },
+  };
+}
+
+function mergeSubtitleRowsForEDL(
+  edl: MasterEDL,
+  analysisMap: Map<string, AssetAnalysisResult>,
+  bannedWords: string[]
+): SubtitleSegment[] {
+  const combined: RawTimedSubtitle[] = [];
+  for (const item of edl.items) {
+    if (item.category === 'bumper') continue;
+    const rows = analysisMap.get(item.assetId)?.transcriptRows ?? [];
+    if (rows.length === 0) continue;
+    const sliced = sliceAndOffsetSubtitles(
+      rows,
+      item.sourceStart,
+      item.sourceEnd,
+      item.seqStart,
+      item.seqEnd,
+      item.speed
+    );
+    combined.push(...sliced);
+  }
+  if (combined.length === 0) return [];
+  const rawSegments: SubtitleSegment[] = combined
+    .map((r, idx) => ({
+      id: `sub-auto-${idx}-${Date.now()}`,
+      start: Number(r.start.toFixed(2)),
+      end: Number(Math.min(edl.bodyDurationSec, Math.max(r.start + 0.3, r.end)).toFixed(2)),
+      text: scrubBannedWords(r.text, bannedWords).clean,
+      highlightWord: r.highlightWord,
+    }))
+    .filter((s) => s.text.length > 0 && s.start < edl.bodyDurationSec - 0.12);
+
+  const deduped = cleanSequentialDuplicateSubtitles(rawSegments);
+  return chunkSubtitlesForViral(deduped, 3);
+}
+
+/**
+ * Full 10-Engine Autonomous AI Video Production Orchestrator:
+ *   ONE BRIEF + USER-UPLOADED MATERIALS
+ *     → MASTER BRIEF INTELLIGENCE (01)
+ *     → MEDIA INTELLIGENCE (02)
+ *     → SEMANTIC ASSET INTELLIGENCE (03, batched >12 assets)
+ *     → STORY INTELLIGENCE (04, multi-candidate scoring)
+ *     → AI CREATIVE DIRECTOR (05)
+ *     → MASTER EDL & EDITING (06)
+ *     → RENDER & VALIDATION (07)
+ *     → AI VIDEO CRITIC & QC (08)
+ *     → SELF-REVISION LOOP (09, max 3 cycles)
+ *     → PUBLICATION PACKAGE (10)
+ */
+export async function runAutonomousProduction(
+  input: RunAutonomousProductionInput
+): Promise<ProductionRunResult> {
+  const bus = input.progressBus ?? new ProductionProgressBus();
+  const adapters = input.adapters ?? createDefaultBrowserAdapters();
+  const maxRevisions = Math.max(0, Math.min(3, input.maxRevisions ?? 3));
+  const resolution: RenderProfileResolution = input.resolution ?? 1080;
+  const fps: RenderProfileFps = input.fps ?? 30;
+  const transcriptCache = input.transcriptCache ?? new Map<string, RawTimedSubtitle[]>();
+
+  let job = createInitialJobState(input.baseProject.id, maxRevisions);
+  const syncJob = (next: ProductionJobState) => {
+    job = next;
+    persistJobState(job);
+    input.onJobUpdate?.(job);
+  };
+  const emit = (
+    stage: NonNullable<ProductionJobState['currentStage']>,
+    operation: string,
+    extra: {
+      assetName?: string;
+      completedUnits?: number;
+      totalUnits?: number;
+      stageProgress?: number;
+      provenance?: ProcessingProvenance;
+      warning?: string;
+    } = {}
+  ) => {
+    const ev = bus.emit({
+      jobId: job.jobId,
+      status: stage,
+      stage,
+      operation,
+      ...extra,
+    });
+    syncJob({
+      ...job,
+      status: stage,
+      currentStage: stage,
+      currentOperation: operation,
+      currentAssetName: extra.assetName ?? job.currentAssetName,
+      stageProgress: ev.stageProgress,
+      warnings: extra.warning ? Array.from(new Set([...job.warnings, extra.warning])) : job.warnings,
+      updatedAt: Date.now(),
+    });
+  };
+
+  let activeStage: NonNullable<ProductionJobState['currentStage']> = 'ingesting';
+
+  try {
+    // ========================================================================
+    // STAGE 0: INGEST & VALIDATION
+    // ========================================================================
+    activeStage = 'ingesting';
+    syncJob(markStageStart(job, 'ingesting', 'Memeriksa bahan video & konfigurasi...'));
+    throwIfAborted(input.signal, 'ingesting');
+
+    const videoAssets = input.assets.filter((a) => a.kind === 'video');
+    if (videoAssets.length === 0) {
+      throw new Error('Upload minimal 1 video terlebih dahulu sebelum menjalankan produksi otomatis.');
+    }
+
+    syncJob({
+      ...markStageComplete(
+        job,
+        'ingesting',
+        'done',
+        `${videoAssets.length} video & ${input.assets.length - videoAssets.length} audio siap diproses.`,
+        'deterministic'
+      ),
+      briefSignature: computeBriefSignatureFull(input.brief),
+      assetsSignature: computeAssetsSignature(input.assets),
+    });
+
+    // ========================================================================
+    // ENGINE 01: MASTER BRIEF INTELLIGENCE (long-brief chunking, zero truncation)
+    // ========================================================================
+    activeStage = 'parsing_brief';
+    syncJob(markStageStart(job, 'parsing_brief', 'Mengurai seluruh aturan & konflik master brief...'));
+    throwIfAborted(input.signal, 'parsing_brief');
+
+    const briefSpec: ProductionBriefSpec = await parseMasterBrief(input.brief, {
+      aiEnabled: input.aiEnabled,
+      aiParser: adapters.parseBriefWithAi,
+      assets: input.assets,
+      signal: input.signal,
+      onProgress: (done, total, prov) => {
+        emit('parsing_brief', `Mengurai segmen brief ${done}/${total}`, {
+          completedUnits: done,
+          totalUnits: total,
+          provenance: prov,
+        });
+      },
+    });
+
+    const briefStatus =
+      briefSpec.conflicts.some((c) => !c.resolvedAutomatically) ||
+      briefSpec.missingRequiredMaterials.length > 0
+        ? 'warning'
+        : 'done';
+    if (briefSpec.coverageWarnings.length > 0) {
+      syncJob({
+        ...job,
+        warnings: Array.from(new Set([...job.warnings, ...briefSpec.coverageWarnings])),
+      });
+    }
+    syncJob(
+      markStageComplete(
+        job,
+        'parsing_brief',
+        briefStatus,
+        `${briefSpec.rules.filter((r) => r.mandatory).length} aturan wajib (${briefSpec.chunkCount} segmen).`,
+        briefSpec.parsedWith
+      )
+    );
+
+    // ========================================================================
+    // ENGINE 02: MEDIA INTELLIGENCE (bounded concurrency, fingerprint cache)
+    // ========================================================================
+    activeStage = 'analyzing_assets';
+    syncJob(
+      markStageStart(
+        job,
+        'analyzing_assets',
+        `Menganalisa audio, puncak energi & metadata ${input.assets.length} file...`
+      )
+    );
+    throwIfAborted(input.signal, 'analyzing_assets');
+
+    const assetAnalyses = await analyzeAllAssets(input.assets, {
+      brief: briefSpec.normalizedBrief,
+      aiEnabled: input.aiEnabled,
+      concurrency: 2,
+      signal: input.signal,
+      transcriptCache,
+      transcribeClip: adapters.transcribeClip,
+      onProgress: (done, total, assetName, operation, prov) => {
+        emit('analyzing_assets', operation, {
+          assetName,
+          completedUnits: done,
+          totalUnits: total,
+          provenance: prov,
+        });
+      },
+    });
+
+    const analysisMap = new Map(assetAnalyses.map((a) => [a.assetId, a]));
+    const anyAiTranscript = assetAnalyses.some((a) => a.transcriptSource === 'ai');
+    syncJob(
+      markStageComplete(
+        job,
+        'analyzing_assets',
+        'done',
+        `${assetAnalyses.length} file dianalisa (${assetAnalyses.filter((a) => a.transcriptRows.length > 0).length} memiliki transkrip dialog).`,
+        anyAiTranscript ? 'ai' : 'deterministic'
+      )
+    );
+
+    // ========================================================================
+    // ENGINE 03: SEMANTIC ASSET INTELLIGENCE (batched AI Vision, NO 12-asset cap!)
+    // ========================================================================
+    activeStage = 'understanding_scenes';
+    syncJob(
+      markStageStart(
+        job,
+        'understanding_scenes',
+        `Memahami adegan & kategori dari ${videoAssets.length} video secara bertahap...`
+      )
+    );
+    throwIfAborted(input.signal, 'understanding_scenes');
+
+    let updatedAssets = input.assets.map((asset) => {
+      const an = analysisMap.get(asset.id);
+      if (!an) return asset;
+      return {
+        ...asset,
+        category: asset.category !== 'other' ? asset.category : an.inferredCategory,
+      };
+    });
+
+    const updatedVideos = updatedAssets.filter((a) => a.kind === 'video');
+    const batches = buildAssetScanBatches(updatedVideos, 6);
+    const mergedAiCueItems: CueSheetItem[] = [];
+    const scanHookOptions: string[] = [];
+    let scanPreferredHook = '';
+    let scanStoryArc = '';
+    let scanCaption = '';
+    let scanDirectionRaw: Partial<AiEditDirection> | null = null;
+    let sceneProvenance: ProcessingProvenance = 'deterministic';
+
+    if (input.aiEnabled && adapters.scanAssetsBatch && batches.length > 0) {
+      let anyBatchSuccess = false;
+      let anyBatchFail = false;
+
+      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        throwIfAborted(input.signal, 'understanding_scenes');
+        const batch = batches[bIdx];
+        emit(
+          'understanding_scenes',
+          `Memindai adegan visual batch ${bIdx + 1}/${batches.length} (${batch.length} video)`,
+          {
+            completedUnits: bIdx,
+            totalUnits: batches.length,
+            provenance: 'ai',
+          }
+        );
+
+        try {
+          const payloadAssets = await prepareStoryboardBatchPayload(
+            batch,
+            analysisMap,
+            3_600_000,
+            input.signal
+          );
+          const transcriptHint = buildTranscriptHintForBatch(batch, analysisMap, 2800);
+          const { value: scanRes } = await withRetryBackoff(
+            () =>
+              adapters.scanAssetsBatch!(
+                {
+                  brief: briefSpec.normalizedBrief,
+                  assets: payloadAssets,
+                  transcriptHint: transcriptHint || undefined,
+                },
+                input.signal
+              ),
+            {
+              maxRetries: 1,
+              baseDelayMs: 900,
+              signal: input.signal,
+              stage: 'understanding_scenes',
+            }
+          );
+
+          anyBatchSuccess = true;
+          // Apply AI metadata back to updatedAssets & analysisMap
+          if (Array.isArray(scanRes.assets)) {
+            const byId = new Map(scanRes.assets.map((x) => [x.id, x]));
+            updatedAssets = updatedAssets.map((a) => {
+              const hit = byId.get(a.id);
+              if (!hit) return a;
+              const safeCat = hit.category ?? inferAssetCategory(a.name, a.kind);
+              const prevAn = analysisMap.get(a.id);
+              if (prevAn) {
+                analysisMap.set(a.id, {
+                  ...prevAn,
+                  inferredCategory: safeCat,
+                  categoryConfidence: 0.9,
+                  visualSummary: hit.visualSummary || prevAn.visualSummary,
+                  matchesBrief: hit.matchesBrief ?? true,
+                  briefNote: hit.briefNote,
+                  aiOrderRank: hit.orderRank ?? prevAn.aiOrderRank,
+                  provenance: 'ai',
+                });
+              }
+              return {
+                ...a,
+                category: safeCat,
+                hasBakedSubtitles: Boolean(hit.hasBakedSubtitles),
+                visualSummary: hit.visualSummary || a.visualSummary,
+                aiOrderRank: hit.orderRank ?? a.aiOrderRank,
+                matchesBrief: hit.matchesBrief ?? true,
+                briefNote: hit.briefNote,
+                aiScanned: true,
+              };
+            });
+          }
+
+          if (Array.isArray(scanRes.cueSheet) && scanRes.cueSheet.length > 0) {
+            const cleanCues = sanitizeAiCueSheet(
+              scanRes.cueSheet,
+              updatedAssets,
+              briefSpec.normalizedBrief
+            );
+            mergedAiCueItems.push(...cleanCues);
+          }
+
+          if (Array.isArray(scanRes.hookOptions)) {
+            scanHookOptions.push(...scanRes.hookOptions.filter((h) => typeof h === 'string' && h.trim()));
+          }
+          if (!scanPreferredHook && scanRes.suggestedHook?.trim()) {
+            scanPreferredHook = scanRes.suggestedHook.trim();
+          }
+          if (!scanStoryArc && scanRes.storyArc?.trim()) {
+            scanStoryArc = scanRes.storyArc.trim();
+          }
+          if (!scanCaption && scanRes.suggestedCaption?.trim()) {
+            scanCaption = scanRes.suggestedCaption.trim();
+          }
+          if (!scanDirectionRaw && scanRes.editDirection) {
+            scanDirectionRaw = scanRes.editDirection;
+          }
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') throw err;
+          anyBatchFail = true;
+          const warnMsg = `Batch AI Vision ${bIdx + 1}/${batches.length} gagal (${err instanceof Error ? err.message.slice(0, 80) : 'error'}) — memakai analisa lokal untuk batch ini.`;
+          emit('understanding_scenes', warnMsg, { warning: warnMsg, provenance: 'fallback' });
+        }
+      }
+
+      sceneProvenance =
+        anyBatchSuccess && !anyBatchFail
+          ? 'ai'
+          : anyBatchSuccess
+            ? 'fallback'
+            : anyBatchFail
+              ? 'fallback'
+              : 'deterministic';
+    }
+
+    // Snap AI cues to real transcript sentence boundaries when transcripts exist
+    const allTranscripts = updatedVideos
+      .map((v) => ({
+        assetId: v.id,
+        rows: analysisMap.get(v.id)?.transcriptRows ?? [],
+      }))
+      .filter((x) => x.rows.length > 0);
+    const snappedAiCues =
+      allTranscripts.length > 0 && mergedAiCueItems.length > 0
+        ? snapCueSheetToTranscriptBoundaries(
+            mergedAiCueItems,
+            new Map(allTranscripts.map((x) => [x.assetId, x.rows])),
+            updatedAssets,
+            briefSpec.normalizedBrief
+          )
+        : mergedAiCueItems;
+
+    const finalAnalyses = Array.from(analysisMap.values());
+    const semanticIndex = buildSemanticAssetIndex(
+      updatedAssets,
+      finalAnalyses,
+      snappedAiCues,
+      briefSpec.normalizedBrief,
+      sceneProvenance
+    );
+
+    syncJob(
+      markStageComplete(
+        job,
+        'understanding_scenes',
+        sceneProvenance === 'fallback' ? 'warning' : 'done',
+        `${semanticIndex.moments.length} momen terpetakan (${semanticIndex.duplicates.length} grup duplikat terdeteksi).`,
+        sceneProvenance
+      )
+    );
+
+    // ========================================================================
+    // ENGINE 04: STORY INTELLIGENCE (multi-candidate scoring & selection)
+    // ========================================================================
+    activeStage = 'planning_story';
+    syncJob(markStageStart(job, 'planning_story', 'Menyusun & menilai beberapa opsi alur cerita...'));
+    throwIfAborted(input.signal, 'planning_story');
+
+    const aiMomentIds = semanticIndex.moments
+      .filter((m) => m.momentId.startsWith('mom-ai-'))
+      .map((m) => m.momentId);
+
+    const storyPlan: StoryPlan = planBestStory({
+      spec: briefSpec,
+      semanticIndex,
+      assets: updatedAssets,
+      aiPreferredHook: scanPreferredHook || undefined,
+      aiHookOptions: Array.from(new Set(scanHookOptions)),
+      aiStoryArc: scanStoryArc || undefined,
+      aiOrderedMomentIds: aiMomentIds.length > 0 ? aiMomentIds : undefined,
+      preferredCandidateId: input.preferredCandidateId,
+    });
+
+    syncJob(
+      markStageComplete(
+        job,
+        'planning_story',
+        'done',
+        `Terpilih "${storyPlan.selected.title}" (${storyPlan.selected.score.weightedTotal}/100 dari ${storyPlan.candidates.length} kandidat).`,
+        storyPlan.builtWith
+      )
+    );
+
+    // ========================================================================
+    // ENGINE 05: AI CREATIVE DIRECTOR
+    // ========================================================================
+    activeStage = 'directing';
+    syncJob(markStageStart(job, 'directing', 'Menentukan arahan visual, warna, transisi & SFX...'));
+    throwIfAborted(input.signal, 'directing');
+
+    const sanitizedAiDir = scanDirectionRaw
+      ? sanitizeAiEditDirection(scanDirectionRaw, briefSpec.mode)
+      : null;
+    const direction = buildCreativeDirection(briefSpec, sanitizedAiDir);
+
+    syncJob(
+      markStageComplete(
+        job,
+        'directing',
+        'done',
+        `Preset "${direction.styleId}", ritme ${direction.cuttingRhythm}, transisi ${direction.transitionStrategy}.`,
+        direction.provenance
+      )
+    );
+
+    // ========================================================================
+    // ENGINE 06: MASTER EDL & EDITING EXECUTION
+    // ========================================================================
+    activeStage = 'building_edl';
+    syncJob(markStageStart(job, 'building_edl', 'Menyusun Master EDL tervalidasi...'));
+    throwIfAborted(input.signal, 'building_edl');
+
+    let masterEDL = buildMasterEDL({
+      projectId: input.baseProject.id,
+      spec: briefSpec,
+      storyPlan,
+      direction,
+      assets: updatedAssets,
+      caption: scanCaption || undefined,
+      hashtags: briefSpec.constraints.requiredHashtags,
+    });
+    masterEDL = optimizeEDL(masterEDL, updatedAssets, briefSpec);
+
+    syncJob(
+      markStageComplete(
+        job,
+        'building_edl',
+        masterEDL.validationErrors.length > 0 ? 'warning' : 'done',
+        `${masterEDL.items.length} klip, total ${masterEDL.totalDurationSec.toFixed(1)}s.`,
+        'deterministic'
+      )
+    );
+
+    activeStage = 'editing';
+    syncJob(markStageStart(job, 'editing', 'Menyinkronkan subtitle, framing & BGM...'));
+    throwIfAborted(input.signal, 'editing');
+
+    // Sync real transcript subtitles strictly to final EDL item windows
+    const mappedSubs = mergeSubtitleRowsForEDL(
+      masterEDL,
+      analysisMap,
+      briefSpec.constraints.bannedWords
+    );
+    if (mappedSubs.length > 0) {
+      masterEDL = optimizeEDL({ ...masterEDL, subtitles: mappedSubs }, updatedAssets, briefSpec);
+    }
+
+    // Optional browser-only subject framing & BGM beat-snap
+    let workingProject = generateTimelineProject(masterEDL, input.baseProject);
+    if (typeof window !== 'undefined' && direction.framingStrategy.enableFaceTracking) {
+      const updatedClips = [...workingProject.clips];
+      for (let i = 0; i < updatedClips.length; i++) {
+        throwIfAborted(input.signal, 'editing');
+        const clip = updatedClips[i];
+        if (clip.category === 'bumper') continue;
+        const asset = updatedAssets.find((a) => a.id === clip.assetId);
+        if (!asset || asset.kind !== 'video') continue;
+        try {
+          const tracked = await trackSubjectKeyframesInClip(asset.objectUrl, clip.startTime, clip.endTime);
+          if (tracked && tracked.confidence >= 0.45) {
+            updatedClips[i] = {
+              ...clip,
+              focusX: tracked.focusX,
+              focusY: tracked.focusY,
+              focusEndX: tracked.focusEndX,
+              focusEndY: tracked.focusEndY,
+            };
+          }
+        } catch {
+          // Keep default safe framing
+        }
+      }
+      workingProject = { ...workingProject, clips: updatedClips };
+      // Mirror tracked focus back into canonical MasterEDL
+      masterEDL = {
+        ...masterEDL,
+        items: masterEDL.items.map((item) => {
+          const c = updatedClips.find((x) => x.id === item.edlItemId);
+          if (!c) return item;
+          return {
+            ...item,
+            focusStart: { x: c.focusX, y: c.focusY },
+            focusEnd:
+              typeof c.focusEndX === 'number' && typeof c.focusEndY === 'number'
+                ? { x: c.focusEndX, y: c.focusEndY }
+                : undefined,
+          };
+        }),
+      };
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      direction.framingStrategy.enableBeatSync &&
+      workingProject.bgmAssetId
+    ) {
+      const bgm = updatedAssets.find((a) => a.id === workingProject.bgmAssetId);
+      const bgmAnalysis = bgm ? analysisMap.get(bgm.id) : undefined;
+      if (bgm) {
+        try {
+          const beats =
+            bgmAnalysis?.audio.beats && bgmAnalysis.audio.beats.length > 0
+              ? bgmAnalysis.audio.beats
+              : (await detectBgmBeats(bgm.file, 60)).beats;
+          if (beats.length >= 4) {
+            const snapped = snapClipsToBeats(
+              workingProject.clips,
+              beats,
+              workingProject.bgmStartOffset || 0
+            );
+            const durAfter = buildSequenceSlots(snapped.clips).reduce((m, s) => Math.max(m, s.seqEnd), 0);
+            if (durAfter <= briefSpec.constraints.maxDurationSec + 0.3) {
+              workingProject = { ...workingProject, clips: snapped.clips };
+              const nextItems = recalcEDLSequenceTimes(
+                masterEDL.items.map((it) => {
+                  const sc = snapped.clips.find((c) => c.id === it.edlItemId);
+                  return sc ? { ...it, sourceStart: sc.startTime, sourceEnd: sc.endTime } : it;
+                })
+              );
+              masterEDL = {
+                ...masterEDL,
+                items: nextItems.items,
+                totalDurationSec: nextItems.totalDurationSec,
+                bodyDurationSec: nextItems.bodyDurationSec,
+              };
+            }
+          }
+        } catch {
+          // Optional beat-snap failure is non-blocking
+        }
+      }
+    }
+
+    // Keep offset helper referenced only via clean pipeline sync
+    void offsetSubtitleSegments;
+
+    syncJob(
+      markStageComplete(
+        job,
+        'editing',
+        'done',
+        `${masterEDL.subtitles.length} baris subtitle & ${masterEDL.sfxCues.length} SFX cue terpasang.`,
+        'deterministic'
+      )
+    );
+
+    // ========================================================================
+    // ENGINE 07: RENDERING & VALIDATION
+    // ========================================================================
+    let renderResult: RenderExecutionResult | null = null;
+    if (input.shouldRender && adapters.renderSequence) {
+      activeStage = 'rendering';
+      syncJob(markStageStart(job, 'rendering', `Merender video akhir ${resolution}p @ ${fps}fps...`));
+      throwIfAborted(input.signal, 'rendering');
+
+      renderResult = await adapters.renderSequence(workingProject, updatedAssets, {
+        resolution,
+        fps,
+        normalizeLoudness: direction.audioStrategy.normalizeLoudness,
+        previewCanvas: input.previewCanvas,
+        signal: input.signal,
+        onProgress: (pct, message) => {
+          emit('rendering', message, {
+            stageProgress: Math.max(0, Math.min(1, pct / 100)),
+            provenance: 'deterministic',
+          });
+        },
+      });
+
+      syncJob(
+        markStageComplete(
+          job,
+          'rendering',
+          renderResult.inspection.verified ? 'done' : 'warning',
+          `${renderResult.extension.toUpperCase()} ${renderResult.width}x${renderResult.height}, ${renderResult.durationSec.toFixed(1)}s (${renderResult.engine}).`,
+          'deterministic'
+        )
+      );
+    } else {
+      syncJob(
+        markStageComplete(
+          job,
+          'rendering',
+          'skipped',
+          'Mode susun timeline — render MP4 dilewati sampai diminta.',
+          'deterministic'
+        )
+      );
+    }
+
+    // ========================================================================
+    // ENGINE 08 & 09: POST-RENDER AI VIDEO CRITIC & SELF-REVISION LOOP
+    // ========================================================================
+    activeStage = 'inspecting';
+    syncJob(markStageStart(job, 'inspecting', 'Menginspeksi kepatuhan brief & kualitas hasil...'));
+    throwIfAborted(input.signal, 'inspecting');
+
+    const aiCriticFn = input.aiEnabled ? adapters.critiqueFrames : undefined;
+
+    const revisionOutcome = await runSelfRevisionLoop({
+      initialEDL: masterEDL,
+      baseProject: workingProject,
+      assets: updatedAssets,
+      spec: briefSpec,
+      initialRender: renderResult,
+      maxRevisions,
+      signal: input.signal,
+      aiCritic: aiCriticFn,
+      rerender:
+        input.shouldRender && adapters.renderSequence
+          ? async (revisedProject, revIdx) => {
+              emit('revising', `Render ulang otomatis (Revisi #${revIdx})...`, {
+                completedUnits: revIdx,
+                totalUnits: maxRevisions,
+                provenance: 'deterministic',
+              });
+              return adapters.renderSequence!(revisedProject, updatedAssets, {
+                resolution,
+                fps,
+                normalizeLoudness: direction.audioStrategy.normalizeLoudness,
+                previewCanvas: input.previewCanvas,
+                signal: input.signal,
+                onProgress: (pct, message) => {
+                  emit('revising', `[Revisi #${revIdx}] ${message}`, {
+                    stageProgress: Math.max(0, Math.min(1, pct / 100)),
+                  });
+                },
+              });
+            }
+          : undefined,
+      onRevisionEvent: (revIdx, actions, qc) => {
+        emit(
+          'revising',
+          `Revisi #${revIdx}: ${actions.map((a) => a.type).join(', ')} → kepatuhan ${qc.scores.mandatoryComplianceScore}/100`,
+          {
+            completedUnits: revIdx,
+            totalUnits: maxRevisions,
+            provenance: qc.criticProvenance,
+          }
+        );
+      },
+    });
+
+    masterEDL = revisionOutcome.finalEDL;
+    workingProject = revisionOutcome.finalProject;
+    renderResult = revisionOutcome.finalRender;
+    const qcReport = revisionOutcome.finalQC;
+
+    syncJob(
+      markStageComplete(
+        job,
+        'inspecting',
+        qcReport.scores.publicationStatus === 'BLOCKED'
+          ? 'warning'
+          : qcReport.scores.publicationStatus === 'READY_WITH_WARNINGS'
+            ? 'warning'
+            : 'done',
+        qcReport.summary,
+        qcReport.criticProvenance
+      )
+    );
+
+    syncJob({
+      ...markStageComplete(
+        job,
+        'revising',
+        revisionOutcome.revisions.length > 0 ? 'done' : 'skipped',
+        revisionOutcome.revisions.length > 0
+          ? `${revisionOutcome.revisions.length} siklus revisi otomatis (${revisionOutcome.stoppedReason}).`
+          : `Tidak perlu revisi tambahan (${revisionOutcome.stoppedReason}).`,
+        qcReport.criticProvenance
+      ),
+      revisionCount: revisionOutcome.revisions.length,
+      edlSignature: `${masterEDL.items.length}:${masterEDL.totalDurationSec}`,
+    });
+
+    // ========================================================================
+    // ENGINE 10: PUBLICATION PACKAGE
+    // ========================================================================
+    activeStage = 'finalizing';
+    syncJob(markStageStart(job, 'finalizing', 'Menyusun paket publikasi lengkap...'));
+    throwIfAborted(input.signal, 'finalizing');
+
+    const publicationPackage = await buildPublicationPackage({
+      project: workingProject,
+      assets: updatedAssets,
+      spec: briefSpec,
+      edl: masterEDL,
+      storyPlan,
+      renderResult,
+      qcReport,
+      revisions: revisionOutcome.revisions,
+      generateThumbnail: true,
+    });
+
+    syncJob(
+      markStageComplete(
+        job,
+        'finalizing',
+        'done',
+        `Paket siap (${publicationPackage.containerFormat.toUpperCase()}, ${qcReport.scores.publicationStatus}).`,
+        'deterministic'
+      )
+    );
+
+    const hasWarnings =
+      job.warnings.length > 0 || qcReport.scores.publicationStatus !== 'READY';
+    syncJob(
+      finalizeJobState(
+        job,
+        hasWarnings ? 'completed_with_warnings' : 'completed',
+        qcReport.summary
+      )
+    );
+
+    return {
+      job,
+      briefSpec,
+      assetAnalyses: finalAnalyses,
+      semanticIndex,
+      storyPlan,
+      direction,
+      masterEDL,
+      project: workingProject,
+      renderResult,
+      qcReport,
+      revisions: revisionOutcome.revisions,
+      publicationPackage,
+      updatedAssets,
+    };
+  } catch (err) {
+    const info = classifyProductionError(err, activeStage);
+    const isCancel = info.code === 'cancelled';
+    if (!isCancel) {
+      job = markStageComplete(job, activeStage, 'failed', info.message);
+    }
+    syncJob(
+      finalizeJobState(
+        job,
+        isCancel ? 'cancelled' : 'failed',
+        isCancel ? 'Produksi dibatalkan oleh pengguna.' : info.message,
+        info
+      )
+    );
+    throw err;
+  }
+}
+
+/**
+ * Re-renders, re-inspects, and rebuilds the Publication Package after a user
+ * makes manual timeline edits inside the studio (preserving their exact cuts).
+ */
+export async function rerenderAndInspectManualEdit(input: {
+  project: SequenceProject;
+  assets: MediaAsset[];
+  previousResult: ProductionRunResult;
+  resolution?: RenderProfileResolution;
+  fps?: RenderProfileFps;
+  aiEnabled: boolean;
+  previewCanvas?: HTMLCanvasElement | null;
+  signal?: AbortSignal;
+  adapters?: ProductionAdapters;
+}): Promise<ProductionRunResult> {
+  const adapters = input.adapters ?? createDefaultBrowserAdapters();
+  const resolution = input.resolution ?? 1080;
+  const fps = input.fps ?? 30;
+  const prev = input.previousResult;
+
+  // Rebuild EDL strictly from user's edited timeline clips
+  const slots = buildSequenceSlots(input.project.clips);
+  const editedItems = slots.map((s, idx) => ({
+    edlItemId: s.clip.id,
+    order: idx,
+    assetId: s.clip.assetId,
+    assetName: s.clip.title,
+    category: s.clip.category,
+    sourceStart: s.clip.startTime,
+    sourceEnd: s.clip.endTime,
+    seqStart: s.seqStart,
+    seqEnd: s.seqEnd,
+    narrativeRole: s.clip.cueRole ?? (s.clip.category === 'bumper' ? 'bumper' : 'setup'),
+    speed: s.clip.speed || 1,
+    fitMode: s.clip.fitMode,
+    focusStart: { x: s.clip.focusX, y: s.clip.focusY },
+    focusEnd:
+      typeof s.clip.focusEndX === 'number' && typeof s.clip.focusEndY === 'number'
+        ? { x: s.clip.focusEndX, y: s.clip.focusEndY }
+        : undefined,
+    zoom: s.clip.zoom,
+    kenBurnsZoom: s.clip.kenBurnsZoom,
+    flipX: s.clip.flipX,
+    transitionIn: input.project.transitionStyle ?? 'crossfade',
+    colorGrade: input.project.colorGrade ?? 'none',
+    subtitleIds: input.project.subtitles
+      .filter((sub) => sub.end > s.seqStart + 0.05 && sub.start < s.seqEnd - 0.05)
+      .map((sub) => sub.id),
+    audioGain: s.clip.volume ?? 1,
+    hasBakedSubtitles: s.clip.hasBakedSubtitles,
+    rationale: s.clip.cueReason ?? 'Disunting manual di Studio.',
+    lockedByUser: true,
+  }));
+  const timed = recalcEDLSequenceTimes(editedItems);
+  const editedEDL: MasterEDL = {
+    ...prev.masterEDL,
+    items: timed.items,
+    totalDurationSec: timed.totalDurationSec,
+    bodyDurationSec: timed.bodyDurationSec,
+    subtitles: input.project.subtitles,
+    caption: input.project.caption,
+    hashtags: input.project.hashtags,
+    hookText: input.project.hookText,
+    bgmAssetId: input.project.bgmAssetId,
+    bgmVolume: input.project.bgmVolume,
+    bgmStartOffset: input.project.bgmStartOffset,
+    updatedAt: Date.now(),
+  };
+
+  const renderResult = adapters.renderSequence
+    ? await adapters.renderSequence(input.project, input.assets, {
+        resolution,
+        fps,
+        normalizeLoudness: prev.direction.audioStrategy.normalizeLoudness,
+        previewCanvas: input.previewCanvas,
+        signal: input.signal,
+      })
+    : null;
+
+  const qcReport = await critiqueRenderedVideo({
+    edl: editedEDL,
+    spec: prev.briefSpec,
+    renderResult,
+    revisionIndex: prev.revisions.length,
+    aiCritic: input.aiEnabled ? adapters.critiqueFrames : undefined,
+  });
+
+  const publicationPackage = await buildPublicationPackage({
+    project: input.project,
+    assets: input.assets,
+    spec: prev.briefSpec,
+    edl: editedEDL,
+    storyPlan: prev.storyPlan,
+    renderResult,
+    qcReport,
+    revisions: prev.revisions,
+    generateThumbnail: true,
+  });
+
+  return {
+    ...prev,
+    masterEDL: editedEDL,
+    project: input.project,
+    renderResult,
+    qcReport,
+    publicationPackage,
+    updatedAssets: input.assets,
+  };
+}

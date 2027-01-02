@@ -1,11 +1,12 @@
 import { memo, useEffect, useRef, useState } from 'react';
-import { BookmarkPlus, Check, CopyPlus, Download, FilePlus2, Trash2 } from 'lucide-react';
+import { BookmarkPlus, Check, CopyPlus, Download, FilePlus2, Sparkles, Trash2 } from 'lucide-react';
 import type { AppView } from '../types/clip';
 
 interface TopBarProps {
   activeView: AppView;
   onSelectView: (view: AppView) => void;
   onOpenExport: () => void;
+  onOpenAutonomous?: () => void;
   onSaveDraft: () => void;
   onSaveAsNewDraft: () => void;
   onNewProject: (saveCurrentFirst: boolean) => void;
@@ -25,6 +26,7 @@ export const TopBar = memo(function TopBar({
   activeView,
   onSelectView,
   onOpenExport,
+  onOpenAutonomous,
   onSaveDraft,
   onSaveAsNewDraft,
   onNewProject,
@@ -193,6 +195,19 @@ export const TopBar = memo(function TopBar({
             </div>
           )}
         </div>
+
+        {onOpenAutonomous && (
+          <button
+            type="button"
+            onClick={onOpenAutonomous}
+            aria-label="Produksi Video Otomatis"
+            data-testid="topbar-autonomous-btn"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#FF5A1F]/60 bg-[#FF5A1F]/12 px-2 py-1.5 text-xs font-semibold text-[#FF956B] transition-colors hover:bg-[#FF5A1F]/22 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#FF5A1F] sm:px-2.5"
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden lg:inline">Produksi Otomatis</span>
+          </button>
+        )}
 
         <button
           type="button"

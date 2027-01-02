@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { mapGeminiError } from './api/_lib/gemini';
 import {
   handleAnalyzeBrief,
+  handleCritiqueRender,
   handleHealth,
   handleParseBrief,
   handleResearchTrends,
@@ -56,6 +57,7 @@ mountHandler('/api/parse-brief', handleParseBrief, 'membaca brief');
 mountHandler('/api/rewrite-hook', handleRewriteHook, 'membuat variasi hook');
 mountHandler('/api/analyze-brief', handleAnalyzeBrief, 'menganalisis audio/transkrip');
 mountHandler('/api/scan-assets', handleScanAssets, 'menganalisa storyboard video');
+mountHandler('/api/critique-render', handleCritiqueRender, 'menginspeksi visual hasil render');
 mountHandler('/api/research-trends', handleResearchTrends, 'meriset tren live');
 
 async function startServer() {
