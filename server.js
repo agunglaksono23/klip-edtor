@@ -66,7 +66,16 @@ function getGeminiClient() {
     cachedKey = apiKey;
     cachedClient = new GoogleGenAI({
       apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      httpOptions: {
+        headers: { "User-Agent": "aistudio-build" },
+        // Only retry transient 5xx blips briefly; fail fast on 429 so fallback runs in <1s
+        retryOptions: {
+          attempts: 2,
+          initialDelay: 0.5,
+          maxDelay: 1.5,
+          httpStatusCodes: [500, 502, 503]
+        }
+      }
     });
   }
   return cachedClient;
@@ -81,7 +90,15 @@ function getAudioGeminiClient() {
     cachedAudioClient = new GoogleGenAI({
       apiKey,
       apiVersion: "v1beta",
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      httpOptions: {
+        headers: { "User-Agent": "aistudio-build" },
+        retryOptions: {
+          attempts: 2,
+          initialDelay: 0.5,
+          maxDelay: 1.5,
+          httpStatusCodes: [500, 502, 503]
+        }
+      }
     });
   }
   return cachedAudioClient;
@@ -808,6 +825,24 @@ function getAITelemetrySummary() {
     recentCalls: telemetryLog.slice(-15)
   };
 }
+var modelRateLimitUntil = /* @__PURE__ */ new Map();
+function markModelRateLimited(model, cooldownMs = 6e4) {
+  if (!model) return;
+  const until = Date.now() + Math.max(5e3, cooldownMs);
+  const prev = modelRateLimitUntil.get(model) ?? 0;
+  if (until > prev) {
+    modelRateLimitUntil.set(model, until);
+  }
+}
+function isModelRateLimited(model) {
+  const until = modelRateLimitUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelRateLimitUntil.delete(model);
+    return false;
+  }
+  return true;
+}
 function listConfiguredProviders() {
   const geminiReady = hasGeminiApiKey();
   return [
@@ -859,10 +894,13 @@ function classifyAIError(err) {
   const raw = err instanceof Error ? err.message : String(err);
   const statusObj = err;
   const errStatus = Number(statusObj?.status ?? statusObj?.code);
-  if (raw.includes("AI_TIMEOUT") || raw.toLowerCase().includes("timeout") || raw.toLowerCase().includes("deadline exceeded") || errStatus === 504) {
+  const lower = raw.toLowerCase();
+  if (raw.includes("AI_TIMEOUT") || lower.includes("timeout") || lower.includes("deadline exceeded") || errStatus === 504) {
     return "timeout";
   }
-  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED") || errStatus === 429) return "rate_limit";
+  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED") || lower.includes("rate limit") || errStatus === 429) {
+    return "rate_limit";
+  }
   if (raw.includes("API_KEY") || raw.includes("PERMISSION_DENIED") || raw.includes("403") || errStatus === 401 || errStatus === 403) {
     return "auth";
   }
@@ -912,7 +950,7 @@ async function executeRoutedJsonTask(opts) {
   const t0 = Date.now();
   const inputApproxChars = estimateApproxChars(opts.input);
   const estimatedInputTokens = Math.max(1, Math.round(inputApproxChars / 4));
-  const callModel = async (model, thinkingLevel, timeoutMs) => {
+  const callModel = async (model, thinkingLevel, timeoutMs, isFallback) => {
     if (opts.invokeModel) {
       return opts.invokeModel({
         model,
@@ -925,14 +963,18 @@ async function executeRoutedJsonTask(opts) {
     }
     const ai = getGeminiClient();
     const interaction = await withTimeout(
-      ai.interactions.create({
-        model,
-        system_instruction: opts.systemInstruction,
-        input: opts.input,
-        generation_config: { thinking_level: thinkingLevel },
-        store: false,
-        response_format: opts.responseFormat
-      }),
+      ai.interactions.create(
+        {
+          model,
+          system_instruction: opts.systemInstruction,
+          input: opts.input,
+          generation_config: { thinking_level: thinkingLevel },
+          store: false,
+          response_format: opts.responseFormat
+        },
+        // Prevent SDK default 1-hour backoff loop on HTTP 429 so fallback triggers immediately
+        { maxRetries: isFallback ? 1 : 0, timeout: timeoutMs }
+      ),
       timeoutMs
     );
     return interaction.output_text ?? "";
@@ -957,9 +999,13 @@ async function executeRoutedJsonTask(opts) {
   let fallbackReason;
   let attempts = 0;
   for (const cand of candidates) {
+    if (!cand.isFallback && candidates.length > 1 && isModelRateLimited(cand.model)) {
+      fallbackReason = `rate_limit_cooldown (${cand.model})`;
+      continue;
+    }
     attempts++;
     try {
-      const rawText = await callModel(cand.model, cand.thinking, cand.timeout);
+      const rawText = await callModel(cand.model, cand.thinking, cand.timeout, cand.isFallback);
       if (!rawText || !rawText.trim()) {
         throw new Error("AI_RESPONSE_EMPTY");
       }
@@ -1001,10 +1047,13 @@ async function executeRoutedJsonTask(opts) {
       };
     } catch (err) {
       lastError = err;
+      const kind = classifyAIError(err);
+      if (kind === "rate_limit") {
+        markModelRateLimited(cand.model, 6e4);
+      }
       if (!cand.isFallback) {
-        const kind = classifyAIError(err);
         const msg = err instanceof Error ? err.message : String(err);
-        fallbackReason = kind === "provider_error" ? `${kind}: ${msg.replace(/\s+/g, " ").slice(0, 60)}` : kind;
+        fallbackReason = kind === "provider_error" || kind === "rate_limit" ? `${kind}: ${msg.replace(/\s+/g, " ").slice(0, 60)}` : kind;
       }
       if (isFatalAIAuthOrQuotaError(err)) {
         break;
@@ -1421,39 +1470,49 @@ Aturan ketat ANTI-HALUSINASI:
     let usedTranscribeStage = false;
     let firstErr = null;
     let fallbackReason;
-    try {
-      const tier1Timeout = Math.min(18e3, remainingMs(deadlineMs));
-      if (tier1Timeout >= 4e3) {
-        const audioAi = getAudioGeminiClient();
-        const transcribeHint = castList.length ? `Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Nama tokoh resmi: ${castList.join(", ")}. Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.` : "Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.";
-        const txRes = await withTimeout(
-          audioAi.interactions.create({
-            model: TRANSCRIBE_MODEL,
-            input: [audioBlock, { type: "text", text: transcribeHint }],
-            store: false
-          }),
-          tier1Timeout
-        );
-        const txText = (txRes.output_text ?? "").trim();
-        const isNoSpeechMarker = !txText || txText.length < 2 || /^(no speech|tidak ada ucapan|musik saja|silence|\[music\]|\(music\)|\[musik\]|instrumental|hening|\.+|\-+)$/i.test(
-          txText
-        );
-        if (!isNoSpeechMarker) {
-          verbatimTranscript = correctCastNamesInText(txText.slice(0, 8e3), castBareNames);
-          usedTranscribeStage = true;
+    if (!isModelRateLimited(TRANSCRIBE_MODEL)) {
+      try {
+        const tier1Timeout = Math.min(18e3, remainingMs(deadlineMs));
+        if (tier1Timeout >= 4e3) {
+          const audioAi = getAudioGeminiClient();
+          const transcribeHint = castList.length ? `Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Nama tokoh resmi: ${castList.join(", ")}. Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.` : "Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.";
+          const txRes = await withTimeout(
+            audioAi.interactions.create(
+              {
+                model: TRANSCRIBE_MODEL,
+                input: [audioBlock, { type: "text", text: transcribeHint }],
+                store: false
+              },
+              { maxRetries: 0, timeout: tier1Timeout }
+            ),
+            tier1Timeout
+          );
+          const txText = (txRes.output_text ?? "").trim();
+          const isNoSpeechMarker = !txText || txText.length < 2 || /^(no speech|tidak ada ucapan|musik saja|silence|\[music\]|\(music\)|\[musik\]|instrumental|hening|\.+|\-+)$/i.test(
+            txText
+          );
+          if (!isNoSpeechMarker) {
+            verbatimTranscript = correctCastNamesInText(txText.slice(0, 8e3), castBareNames);
+            usedTranscribeStage = true;
+          }
         }
+      } catch (err) {
+        if (isFatalAuthOrQuotaError(err)) throw err;
+        if (classifyAIError(err) === "rate_limit") {
+          markModelRateLimited(TRANSCRIBE_MODEL, 45e3);
+        }
+        firstErr = err;
+        fallbackReason = err instanceof Error ? err.message.slice(0, 60) : "transcribe_error";
       }
-    } catch (err) {
-      if (isFatalAuthOrQuotaError(err)) throw err;
-      firstErr = err;
-      fallbackReason = err instanceof Error ? err.message.slice(0, 48) : "transcribe_error";
     }
     let normalizedSubs = [];
     let modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${PRO_MODEL}` : PRO_MODEL;
     let proOrFastSucceeded = false;
     let usedFallbackModel = false;
     const tier2Timeout = Math.min(6e4, remainingMs(deadlineMs));
-    if (tier2Timeout >= 1e4) {
+    if (isModelRateLimited(PRO_MODEL)) {
+      fallbackReason = `rate_limit_cooldown (${PRO_MODEL})`;
+    } else if (tier2Timeout >= 1e4) {
       const proPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
 Mode: ${String(briefObj.mode || niche || "universal")}
 ${castList.length ? `Daftar nama tokoh/istilah resmi (gunakan ejaan tepat bila terdengar): ${castList.join(", ")}` : ""}
@@ -1464,14 +1523,17 @@ ${verbatimTranscript}
 Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar!) menjadi frasa subtitle 2\u20134 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk).` : `Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar dan akhir kalimat!) menjadi frasa subtitle 2\u20134 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk). Jika benar-benar musik/hening saja, kembalikan [].`}`;
       try {
         const proRes = await withTimeout(
-          ai.interactions.create({
-            model: PRO_MODEL,
-            system_instruction: subSysInstruction,
-            input: [audioBlock, { type: "text", text: proPrompt }],
-            generation_config: { thinking_level: "low" },
-            store: false,
-            response_format: subFormat
-          }),
+          ai.interactions.create(
+            {
+              model: PRO_MODEL,
+              system_instruction: subSysInstruction,
+              input: [audioBlock, { type: "text", text: proPrompt }],
+              generation_config: { thinking_level: "low" },
+              store: false,
+              response_format: subFormat
+            },
+            { maxRetries: 0, timeout: tier2Timeout }
+          ),
           tier2Timeout
         );
         const proText = proRes.output_text ?? "";
@@ -1490,8 +1552,11 @@ Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata
         }
       } catch (err) {
         if (isFatalAuthOrQuotaError(err)) throw err;
+        if (classifyAIError(err) === "rate_limit") {
+          markModelRateLimited(PRO_MODEL, 6e4);
+        }
         if (!firstErr) firstErr = err;
-        fallbackReason = err instanceof Error ? err.message.slice(0, 48) : "pro_error";
+        fallbackReason = err instanceof Error ? err.message.slice(0, 60) : "pro_error";
         normalizedSubs = [];
       }
     }
@@ -1510,14 +1575,17 @@ ${verbatimTranscript}
 Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/end (0..${maxDuration.toFixed(1)} dtk). Perbaiki ejaan nama tokoh bila cocok dengan daftar resmi.` : `Transkripsikan HANYA ucapan manusia nyata dalam audio terlampir menjadi frasa 2\u20134 kata dengan timestamp start/end (0..${maxDuration.toFixed(1)} dtk). Jika hening/musik saja, kembalikan [].`}`;
         try {
           const fastRes = await withTimeout(
-            ai.interactions.create({
-              model: FAST_MODEL,
-              system_instruction: subSysInstruction,
-              input: [audioBlock, { type: "text", text: fastPrompt }],
-              generation_config: { thinking_level: "low" },
-              store: false,
-              response_format: subFormat
-            }),
+            ai.interactions.create(
+              {
+                model: FAST_MODEL,
+                system_instruction: subSysInstruction,
+                input: [audioBlock, { type: "text", text: fastPrompt }],
+                generation_config: { thinking_level: "low" },
+                store: false,
+                response_format: subFormat
+              },
+              { maxRetries: 1, timeout: tier3Timeout }
+            ),
             tier3Timeout
           );
           const fastText = fastRes.output_text ?? "";
@@ -1536,7 +1604,7 @@ Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/en
           if (isFatalAuthOrQuotaError(err)) throw err;
           if (!firstErr) firstErr = err;
           if (!fallbackReason) {
-            fallbackReason = err instanceof Error ? err.message.slice(0, 48) : "fast_align_error";
+            fallbackReason = err instanceof Error ? err.message.slice(0, 60) : "fast_align_error";
           }
           normalizedSubs = [];
         }
@@ -1665,23 +1733,30 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
     }
   };
   const analyzeDeadlineMs = t0 + 1e5;
-  let analyzeModel = hasAudio ? PRO_MODEL : FAST_MODEL;
+  let analyzeModel = hasAudio && !isModelRateLimited(PRO_MODEL) ? PRO_MODEL : FAST_MODEL;
   let rawText = "";
   try {
+    const primaryAnalyzeTimeout = hasAudio && analyzeModel === PRO_MODEL ? 6e4 : 35e3;
     const interaction = await withTimeout(
-      ai.interactions.create({
-        model: analyzeModel,
-        system_instruction: systemInstruction,
-        input: inputBlocks,
-        generation_config: { thinking_level: hasAudio ? "low" : "minimal" },
-        store: false,
-        response_format: analyzeFormat
-      }),
-      hasAudio ? 6e4 : 35e3
+      ai.interactions.create(
+        {
+          model: analyzeModel,
+          system_instruction: systemInstruction,
+          input: inputBlocks,
+          generation_config: { thinking_level: hasAudio ? "low" : "minimal" },
+          store: false,
+          response_format: analyzeFormat
+        },
+        { maxRetries: analyzeModel === PRO_MODEL ? 0 : 1, timeout: primaryAnalyzeTimeout }
+      ),
+      primaryAnalyzeTimeout
     );
     rawText = interaction.output_text ?? "";
   } catch (err) {
-    if (!hasAudio || isFatalAuthOrQuotaError(err)) throw err;
+    if (!hasAudio || analyzeModel !== PRO_MODEL || isFatalAuthOrQuotaError(err)) throw err;
+    if (classifyAIError(err) === "rate_limit") {
+      markModelRateLimited(PRO_MODEL, 6e4);
+    }
     rawText = "";
   }
   if (!rawText.trim() && hasAudio) {
@@ -1689,14 +1764,17 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
     if (fbTimeout >= 6e3) {
       analyzeModel = FAST_MODEL;
       const fastInteraction = await withTimeout(
-        ai.interactions.create({
-          model: FAST_MODEL,
-          system_instruction: systemInstruction,
-          input: inputBlocks,
-          generation_config: { thinking_level: "low" },
-          store: false,
-          response_format: analyzeFormat
-        }),
+        ai.interactions.create(
+          {
+            model: FAST_MODEL,
+            system_instruction: systemInstruction,
+            input: inputBlocks,
+            generation_config: { thinking_level: "low" },
+            store: false,
+            response_format: analyzeFormat
+          },
+          { maxRetries: 1, timeout: fbTimeout }
+        ),
         fbTimeout
       );
       rawText = fastInteraction.output_text ?? "";
@@ -2103,12 +2181,15 @@ ${rawBrief}` : "",
   ].filter(Boolean).join("\n");
   const trendsDeadlineMs = t0 + 1e5;
   const grounded = await withTimeout(
-    ai.interactions.create({
-      model: PRO_MODEL,
-      input: searchPrompt,
-      tools: [{ type: "google_search" }],
-      store: false
-    }),
+    ai.interactions.create(
+      {
+        model: PRO_MODEL,
+        input: searchPrompt,
+        tools: [{ type: "google_search" }],
+        store: false
+      },
+      { maxRetries: 0, timeout: 6e4 }
+    ),
     6e4
   );
   const groundedText = (grounded.output_text ?? "").trim();
@@ -2117,76 +2198,79 @@ ${rawBrief}` : "",
   }
   const sources = extractCitationSources(grounded);
   const structInteraction = await withTimeout(
-    ai.interactions.create({
-      model: FAST_MODEL,
-      system_instruction: "Kamu adalah Clipper Pro Indonesia & Creative Director. Ubah hasil riset web live menjadi rencana hook, gaya edit, dan caption viral dalam JSON valid. Hook wajib pendek (maks 12 kata), nampol di 3 detik pertama, berbasis fakta riset, dan bebas kata terlarang. Jangan mengarang fakta di luar hasil riset.",
-      input: [
-        `Mode: ${mode}`,
-        `Brief: ${briefTitle}`,
-        `CTA wajib: ${requiredCta || "-"}`,
-        `Hashtag wajib: ${requiredHashtags.join(" ") || "-"}`,
-        `Kata terlarang: ${bannedWords.join(", ") || "-"}`,
-        "",
-        "HASIL RISET LIVE:",
-        groundedText.slice(0, 7500)
-      ].join("\n"),
-      generation_config: { thinking_level: "minimal" },
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            researchSummary: { type: "string" },
-            detectedFigures: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  name: { type: "string" },
-                  role: { type: "string" },
-                  trendAngle: { type: "string" }
-                },
-                required: ["name", "role", "trendAngle"]
-              }
+    ai.interactions.create(
+      {
+        model: FAST_MODEL,
+        system_instruction: "Kamu adalah Clipper Pro Indonesia & Creative Director. Ubah hasil riset web live menjadi rencana hook, gaya edit, dan caption viral dalam JSON valid. Hook wajib pendek (maks 12 kata), nampol di 3 detik pertama, berbasis fakta riset, dan bebas kata terlarang. Jangan mengarang fakta di luar hasil riset.",
+        input: [
+          `Mode: ${mode}`,
+          `Brief: ${briefTitle}`,
+          `CTA wajib: ${requiredCta || "-"}`,
+          `Hashtag wajib: ${requiredHashtags.join(" ") || "-"}`,
+          `Kata terlarang: ${bannedWords.join(", ") || "-"}`,
+          "",
+          "HASIL RISET LIVE:",
+          groundedText.slice(0, 7500)
+        ].join("\n"),
+        generation_config: { thinking_level: "minimal" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              researchSummary: { type: "string" },
+              detectedFigures: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    role: { type: "string" },
+                    trendAngle: { type: "string" }
+                  },
+                  required: ["name", "role", "trendAngle"]
+                }
+              },
+              trendingTopics: { type: "array", items: { type: "string" } },
+              viralHooks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    text: { type: "string" },
+                    angle: { type: "string" },
+                    score: { type: "integer" }
+                  },
+                  required: ["text", "angle", "score"]
+                }
+              },
+              bestHook: { type: "string" },
+              recommendedPreset: {
+                type: "string",
+                enum: ["hormozi", "cinema-film", "gaming-hype", "ugc-affiliate", "clean-editorial", "drama-noir"]
+              },
+              directorNote: { type: "string" },
+              captionIdea: { type: "string" },
+              suggestedHashtags: { type: "array", items: { type: "string" } }
             },
-            trendingTopics: { type: "array", items: { type: "string" } },
-            viralHooks: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  text: { type: "string" },
-                  angle: { type: "string" },
-                  score: { type: "integer" }
-                },
-                required: ["text", "angle", "score"]
-              }
-            },
-            bestHook: { type: "string" },
-            recommendedPreset: {
-              type: "string",
-              enum: ["hormozi", "cinema-film", "gaming-hype", "ugc-affiliate", "clean-editorial", "drama-noir"]
-            },
-            directorNote: { type: "string" },
-            captionIdea: { type: "string" },
-            suggestedHashtags: { type: "array", items: { type: "string" } }
-          },
-          required: [
-            "researchSummary",
-            "detectedFigures",
-            "trendingTopics",
-            "viralHooks",
-            "bestHook",
-            "recommendedPreset",
-            "directorNote",
-            "captionIdea",
-            "suggestedHashtags"
-          ]
+            required: [
+              "researchSummary",
+              "detectedFigures",
+              "trendingTopics",
+              "viralHooks",
+              "bestHook",
+              "recommendedPreset",
+              "directorNote",
+              "captionIdea",
+              "suggestedHashtags"
+            ]
+          }
         }
-      }
-    }),
+      },
+      { maxRetries: 1, timeout: Math.min(25e3, Math.max(8e3, remainingMs(trendsDeadlineMs))) }
+    ),
     Math.min(25e3, Math.max(8e3, remainingMs(trendsDeadlineMs)))
   );
   const parsedTrend = tryParseJsonObject(structInteraction.output_text ?? "");

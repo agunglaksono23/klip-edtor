@@ -68,7 +68,16 @@ export function getGeminiClient(): GoogleGenAI {
     cachedKey = apiKey;
     cachedClient = new GoogleGenAI({
       apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        // Only retry transient 5xx blips briefly; fail fast on 429 so fallback runs in <1s
+        retryOptions: {
+          attempts: 2,
+          initialDelay: 0.5,
+          maxDelay: 1.5,
+          httpStatusCodes: [500, 502, 503],
+        },
+      },
     });
   }
   return cachedClient;
@@ -88,7 +97,15 @@ export function getAudioGeminiClient(): GoogleGenAI {
     cachedAudioClient = new GoogleGenAI({
       apiKey,
       apiVersion: 'v1beta',
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: {
+          attempts: 2,
+          initialDelay: 0.5,
+          maxDelay: 1.5,
+          httpStatusCodes: [500, 502, 503],
+        },
+      },
     });
   }
   return cachedAudioClient;

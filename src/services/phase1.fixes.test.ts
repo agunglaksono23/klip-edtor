@@ -444,4 +444,53 @@ test('Audit: executeRoutedJsonTask records fallbackReason when primary model tim
   assert.equal(result.data.ok, true);
 });
 
+test('Audit: executeRoutedJsonTask marks 429 rate-limited model on cooldown and skips it on subsequent call', async () => {
+  const { executeRoutedJsonTask, clearModelRateLimitCooldowns, isModelRateLimited } = await import(
+    '../../api/_lib/aiProviderManager'
+  );
+  clearModelRateLimitCooldowns();
+  let primaryCalls = 0;
+  const first = await executeRoutedJsonTask<{ ok: boolean }>({
+    task: 'vision_scene_analysis',
+    systemInstruction: 'sys',
+    input: 'test',
+    responseFormat: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    },
+    invokeModel: async ({ model }) => {
+      if (model === 'gemini-helium') {
+        primaryCalls++;
+        throw new Error('429 Rate limit exceeded for model gemini-helium');
+      }
+      return '{"ok":true}';
+    },
+  });
+  assert.equal(primaryCalls, 1);
+  assert.equal(first.aiMeta.usedFallback, true);
+  assert.ok(first.aiMeta.fallbackReason?.startsWith('rate_limit:'));
+  assert.equal(isModelRateLimited('gemini-helium'), true);
 
+  const second = await executeRoutedJsonTask<{ ok: boolean }>({
+    task: 'vision_scene_analysis',
+    systemInstruction: 'sys',
+    input: 'test',
+    responseFormat: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    },
+    invokeModel: async ({ model }) => {
+      if (model === 'gemini-helium') {
+        primaryCalls++;
+        throw new Error('should not be called during cooldown');
+      }
+      return '{"ok":true}';
+    },
+  });
+  assert.equal(primaryCalls, 1);
+  assert.equal(second.aiMeta.usedFallback, true);
+  assert.equal(second.aiMeta.fallbackReason, 'rate_limit_cooldown (gemini-helium)');
+  clearModelRateLimitCooldowns();
+});

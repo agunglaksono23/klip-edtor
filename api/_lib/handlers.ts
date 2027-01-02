@@ -21,8 +21,11 @@ import {
   withTimeout,
 } from './gemini.js';
 import {
+  classifyAIError,
   executeRoutedJsonTask,
   getPublicRoutingSnapshot,
+  isModelRateLimited,
+  markModelRateLimited,
   tryParseJsonObject,
 } from './aiProviderManager.js';
 
@@ -495,42 +498,50 @@ Aturan ketat ANTI-HALUSINASI:
     let fallbackReason: string | undefined;
 
     // Quality-First 3-Tier Indonesian Audio-to-Subtitle Pipeline (105s safe budget / 120s Vercel Fluid Compute):
-    // Tier 1: gemini-3.5-transcribe (v1beta, max 18s) extracts verbatim dialogue / reference text.
-    // Tier 2: PRO_MODEL (gemini-helium, thinking_level: 'low', max 60s) listens directly to the real audio
-    //         with verbatimTranscript + castList for best Indonesian accuracy (names over music & phrasing).
-    // Tier 3: FAST_MODEL (gemini-3.5-flash-lite, thinking_level: 'low', remaining <= 25s) ONLY runs as a
-    //         safety net if PRO_MODEL times out, errors, or returns empty/invalid JSON.
-    try {
-      const tier1Timeout = Math.min(18_000, remainingMs(deadlineMs));
-      if (tier1Timeout >= 4_000) {
-        const audioAi = getAudioGeminiClient();
-        const transcribeHint = castList.length
-          ? `Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Nama tokoh resmi: ${castList.join(', ')}. Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.`
-          : 'Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.';
-        const txRes = await withTimeout(
-          audioAi.interactions.create({
-            model: TRANSCRIBE_MODEL,
-            input: [audioBlock, { type: 'text', text: transcribeHint }],
-            store: false,
-          }),
-          tier1Timeout
-        );
-        const txText = (txRes.output_text ?? '').trim();
-        const isNoSpeechMarker =
-          !txText ||
-          txText.length < 2 ||
-          /^(no speech|tidak ada ucapan|musik saja|silence|\[music\]|\(music\)|\[musik\]|instrumental|hening|\.+|\-+)$/i.test(
-            txText
+    // Tier 1: gemini-3.5-transcribe (v1beta, max 18s, maxRetries: 0) extracts verbatim dialogue / reference text.
+    // Tier 2: PRO_MODEL (gemini-helium, thinking_level: 'low', max 60s, maxRetries: 0) listens directly to the real audio
+    //         when NOT in 429 rate-limit cooldown. Fails fast (<1s) on HTTP 429 instead of sleeping 37-55s in SDK retries.
+    // Tier 3: FAST_MODEL (gemini-3.5-flash-lite, thinking_level: 'low', remaining <= 25s, maxRetries: 1) runs cleanly
+    //         when PRO_MODEL is rate-limited, times out, or fails.
+    if (!isModelRateLimited(TRANSCRIBE_MODEL)) {
+      try {
+        const tier1Timeout = Math.min(18_000, remainingMs(deadlineMs));
+        if (tier1Timeout >= 4_000) {
+          const audioAi = getAudioGeminiClient();
+          const transcribeHint = castList.length
+            ? `Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Nama tokoh resmi: ${castList.join(', ')}. Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.`
+            : 'Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.';
+          const txRes = await withTimeout(
+            audioAi.interactions.create(
+              {
+                model: TRANSCRIBE_MODEL,
+                input: [audioBlock, { type: 'text', text: transcribeHint }],
+                store: false,
+              },
+              { maxRetries: 0, timeout: tier1Timeout }
+            ),
+            tier1Timeout
           );
-        if (!isNoSpeechMarker) {
-          verbatimTranscript = correctCastNamesInText(txText.slice(0, 8000), castBareNames);
-          usedTranscribeStage = true;
+          const txText = (txRes.output_text ?? '').trim();
+          const isNoSpeechMarker =
+            !txText ||
+            txText.length < 2 ||
+            /^(no speech|tidak ada ucapan|musik saja|silence|\[music\]|\(music\)|\[musik\]|instrumental|hening|\.+|\-+)$/i.test(
+              txText
+            );
+          if (!isNoSpeechMarker) {
+            verbatimTranscript = correctCastNamesInText(txText.slice(0, 8000), castBareNames);
+            usedTranscribeStage = true;
+          }
         }
+      } catch (err) {
+        if (isFatalAuthOrQuotaError(err)) throw err;
+        if (classifyAIError(err) === 'rate_limit') {
+          markModelRateLimited(TRANSCRIBE_MODEL, 45_000);
+        }
+        firstErr = err;
+        fallbackReason = err instanceof Error ? err.message.slice(0, 60) : 'transcribe_error';
       }
-    } catch (err) {
-      if (isFatalAuthOrQuotaError(err)) throw err;
-      firstErr = err;
-      fallbackReason = err instanceof Error ? err.message.slice(0, 48) : 'transcribe_error';
     }
 
     let normalizedSubs: Array<{ start: number; end: number; text: string; highlightWord?: string }> = [];
@@ -538,9 +549,11 @@ Aturan ketat ANTI-HALUSINASI:
     let proOrFastSucceeded = false;
     let usedFallbackModel = false;
 
-    // Tier 2: High-accuracy audio alignment via PRO_MODEL (gemini-helium, thinking_level: 'low', max 60s)
+    // Tier 2: High-accuracy audio alignment via PRO_MODEL (skipped immediately if rate-limited)
     const tier2Timeout = Math.min(60_000, remainingMs(deadlineMs));
-    if (tier2Timeout >= 10_000) {
+    if (isModelRateLimited(PRO_MODEL)) {
+      fallbackReason = `rate_limit_cooldown (${PRO_MODEL})`;
+    } else if (tier2Timeout >= 10_000) {
       const proPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
 Mode: ${String(briefObj.mode || niche || 'universal')}
 ${castList.length ? `Daftar nama tokoh/istilah resmi (gunakan ejaan tepat bila terdengar): ${castList.join(', ')}` : ''}
@@ -551,14 +564,17 @@ ${
 }`;
       try {
         const proRes = await withTimeout(
-          ai.interactions.create({
-            model: PRO_MODEL,
-            system_instruction: subSysInstruction,
-            input: [audioBlock, { type: 'text', text: proPrompt }],
-            generation_config: { thinking_level: 'low' },
-            store: false,
-            response_format: subFormat,
-          }),
+          ai.interactions.create(
+            {
+              model: PRO_MODEL,
+              system_instruction: subSysInstruction,
+              input: [audioBlock, { type: 'text', text: proPrompt }],
+              generation_config: { thinking_level: 'low' },
+              store: false,
+              response_format: subFormat,
+            },
+            { maxRetries: 0, timeout: tier2Timeout }
+          ),
           tier2Timeout
         );
         const proText = proRes.output_text ?? '';
@@ -577,13 +593,16 @@ ${
         }
       } catch (err) {
         if (isFatalAuthOrQuotaError(err)) throw err;
+        if (classifyAIError(err) === 'rate_limit') {
+          markModelRateLimited(PRO_MODEL, 60_000);
+        }
         if (!firstErr) firstErr = err;
-        fallbackReason = err instanceof Error ? err.message.slice(0, 48) : 'pro_error';
+        fallbackReason = err instanceof Error ? err.message.slice(0, 60) : 'pro_error';
         normalizedSubs = [];
       }
     }
 
-    // Tier 3: Safety-net fallback to FAST_MODEL (gemini-3.5-flash-lite) if PRO_MODEL returned empty/failed
+    // Tier 3: Safety-net fallback to FAST_MODEL (gemini-3.5-flash-lite) if PRO_MODEL returned empty/failed/rate-limited
     if (normalizedSubs.length === 0) {
       const tier3Timeout = Math.min(25_000, remainingMs(deadlineMs));
       if (tier3Timeout >= 6_000) {
@@ -599,14 +618,17 @@ ${
 }`;
         try {
           const fastRes = await withTimeout(
-            ai.interactions.create({
-              model: FAST_MODEL,
-              system_instruction: subSysInstruction,
-              input: [audioBlock, { type: 'text', text: fastPrompt }],
-              generation_config: { thinking_level: 'low' },
-              store: false,
-              response_format: subFormat,
-            }),
+            ai.interactions.create(
+              {
+                model: FAST_MODEL,
+                system_instruction: subSysInstruction,
+                input: [audioBlock, { type: 'text', text: fastPrompt }],
+                generation_config: { thinking_level: 'low' },
+                store: false,
+                response_format: subFormat,
+              },
+              { maxRetries: 1, timeout: tier3Timeout }
+            ),
             tier3Timeout
           );
           const fastText = fastRes.output_text ?? '';
@@ -625,7 +647,7 @@ ${
           if (isFatalAuthOrQuotaError(err)) throw err;
           if (!firstErr) firstErr = err;
           if (!fallbackReason) {
-            fallbackReason = err instanceof Error ? err.message.slice(0, 48) : 'fast_align_error';
+            fallbackReason = err instanceof Error ? err.message.slice(0, 60) : 'fast_align_error';
           }
           normalizedSubs = [];
         }
@@ -763,24 +785,31 @@ ${hasTranscript ? `\nTranskrip / Catatan:\n${(transcript as string).trim().slice
   };
 
   const analyzeDeadlineMs = t0 + 100_000;
-  let analyzeModel = hasAudio ? PRO_MODEL : FAST_MODEL;
+  let analyzeModel = hasAudio && !isModelRateLimited(PRO_MODEL) ? PRO_MODEL : FAST_MODEL;
   let rawText = '';
 
   try {
+    const primaryAnalyzeTimeout = hasAudio && analyzeModel === PRO_MODEL ? 60_000 : 35_000;
     const interaction = await withTimeout(
-      ai.interactions.create({
-        model: analyzeModel,
-        system_instruction: systemInstruction,
-        input: inputBlocks,
-        generation_config: { thinking_level: hasAudio ? 'low' : 'minimal' },
-        store: false,
-        response_format: analyzeFormat,
-      }),
-      hasAudio ? 60_000 : 35_000
+      ai.interactions.create(
+        {
+          model: analyzeModel,
+          system_instruction: systemInstruction,
+          input: inputBlocks,
+          generation_config: { thinking_level: hasAudio ? 'low' : 'minimal' },
+          store: false,
+          response_format: analyzeFormat,
+        },
+        { maxRetries: analyzeModel === PRO_MODEL ? 0 : 1, timeout: primaryAnalyzeTimeout }
+      ),
+      primaryAnalyzeTimeout
     );
     rawText = interaction.output_text ?? '';
   } catch (err) {
-    if (!hasAudio || isFatalAuthOrQuotaError(err)) throw err;
+    if (!hasAudio || analyzeModel !== PRO_MODEL || isFatalAuthOrQuotaError(err)) throw err;
+    if (classifyAIError(err) === 'rate_limit') {
+      markModelRateLimited(PRO_MODEL, 60_000);
+    }
     rawText = '';
   }
 
@@ -789,14 +818,17 @@ ${hasTranscript ? `\nTranskrip / Catatan:\n${(transcript as string).trim().slice
     if (fbTimeout >= 6_000) {
       analyzeModel = FAST_MODEL;
       const fastInteraction = await withTimeout(
-        ai.interactions.create({
-          model: FAST_MODEL,
-          system_instruction: systemInstruction,
-          input: inputBlocks,
-          generation_config: { thinking_level: 'low' },
-          store: false,
-          response_format: analyzeFormat,
-        }),
+        ai.interactions.create(
+          {
+            model: FAST_MODEL,
+            system_instruction: systemInstruction,
+            input: inputBlocks,
+            generation_config: { thinking_level: 'low' },
+            store: false,
+            response_format: analyzeFormat,
+          },
+          { maxRetries: 1, timeout: fbTimeout }
+        ),
         fbTimeout
       );
       rawText = fastInteraction.output_text ?? '';
@@ -1268,12 +1300,15 @@ export async function handleResearchTrends(rawBody: unknown): Promise<HandlerRes
   // Step 1: Real-time Google Search Grounding (capped at 60s inside Vercel 120s Fluid Compute budget)
   const trendsDeadlineMs = t0 + 100_000;
   const grounded = await withTimeout(
-    ai.interactions.create({
-      model: PRO_MODEL,
-      input: searchPrompt,
-      tools: [{ type: 'google_search' }],
-      store: false,
-    }),
+    ai.interactions.create(
+      {
+        model: PRO_MODEL,
+        input: searchPrompt,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      },
+      { maxRetries: 0, timeout: 60_000 }
+    ),
     60_000
   );
 
@@ -1356,7 +1391,9 @@ export async function handleResearchTrends(rawBody: unknown): Promise<HandlerRes
           ],
         },
       },
-    }),
+      },
+      { maxRetries: 1, timeout: Math.min(25_000, Math.max(8_000, remainingMs(trendsDeadlineMs))) }
+    ),
     Math.min(25_000, Math.max(8_000, remainingMs(trendsDeadlineMs)))
   );
 

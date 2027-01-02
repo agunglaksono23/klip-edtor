@@ -200,6 +200,31 @@ export function clearAITelemetry(): void {
   telemetryLog.length = 0;
 }
 
+const modelRateLimitUntil = new Map<string, number>();
+
+export function markModelRateLimited(model: string, cooldownMs = 60_000): void {
+  if (!model) return;
+  const until = Date.now() + Math.max(5_000, cooldownMs);
+  const prev = modelRateLimitUntil.get(model) ?? 0;
+  if (until > prev) {
+    modelRateLimitUntil.set(model, until);
+  }
+}
+
+export function isModelRateLimited(model: string): boolean {
+  const until = modelRateLimitUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelRateLimitUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+export function clearModelRateLimitCooldowns(): void {
+  modelRateLimitUntil.clear();
+}
+
 export function listConfiguredProviders(): AIProviderInfo[] {
   const geminiReady = hasGeminiApiKey();
   return [
@@ -262,10 +287,13 @@ export function classifyAIError(err: unknown): NonNullable<AIUsageTelemetry['err
   const raw = err instanceof Error ? err.message : String(err);
   const statusObj = err as { status?: unknown; code?: unknown } | null;
   const errStatus = Number(statusObj?.status ?? statusObj?.code);
-  if (raw.includes('AI_TIMEOUT') || raw.toLowerCase().includes('timeout') || raw.toLowerCase().includes('deadline exceeded') || errStatus === 504) {
+  const lower = raw.toLowerCase();
+  if (raw.includes('AI_TIMEOUT') || lower.includes('timeout') || lower.includes('deadline exceeded') || errStatus === 504) {
     return 'timeout';
   }
-  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED') || errStatus === 429) return 'rate_limit';
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED') || lower.includes('rate limit') || errStatus === 429) {
+    return 'rate_limit';
+  }
   if (raw.includes('API_KEY') || raw.includes('PERMISSION_DENIED') || raw.includes('403') || errStatus === 401 || errStatus === 403) {
     return 'auth';
   }
@@ -377,7 +405,8 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
   const callModel = async (
     model: string,
     thinkingLevel: 'minimal' | 'low' | 'medium',
-    timeoutMs: number
+    timeoutMs: number,
+    isFallback: boolean
   ): Promise<string> => {
     if (opts.invokeModel) {
       return opts.invokeModel({
@@ -391,14 +420,18 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
     }
     const ai = getGeminiClient();
     const interaction = await withTimeout(
-      ai.interactions.create({
-        model,
-        system_instruction: opts.systemInstruction,
-        input: opts.input as Parameters<typeof ai.interactions.create>[0]['input'],
-        generation_config: { thinking_level: thinkingLevel },
-        store: false,
-        response_format: opts.responseFormat,
-      }),
+      ai.interactions.create(
+        {
+          model,
+          system_instruction: opts.systemInstruction,
+          input: opts.input as Parameters<typeof ai.interactions.create>[0]['input'],
+          generation_config: { thinking_level: thinkingLevel },
+          store: false,
+          response_format: opts.responseFormat,
+        },
+        // Prevent SDK default 1-hour backoff loop on HTTP 429 so fallback triggers immediately
+        { maxRetries: isFallback ? 1 : 0, timeout: timeoutMs }
+      ),
       timeoutMs
     );
     return interaction.output_text ?? '';
@@ -432,9 +465,13 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
   let attempts = 0;
 
   for (const cand of candidates) {
+    if (!cand.isFallback && candidates.length > 1 && isModelRateLimited(cand.model)) {
+      fallbackReason = `rate_limit_cooldown (${cand.model})`;
+      continue;
+    }
     attempts++;
     try {
-      const rawText = await callModel(cand.model, cand.thinking, cand.timeout);
+      const rawText = await callModel(cand.model, cand.thinking, cand.timeout, cand.isFallback);
       if (!rawText || !rawText.trim()) {
         throw new Error('AI_RESPONSE_EMPTY');
       }
@@ -476,11 +513,14 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
       };
     } catch (err) {
       lastError = err;
+      const kind = classifyAIError(err);
+      if (kind === 'rate_limit') {
+        markModelRateLimited(cand.model, 60_000);
+      }
       if (!cand.isFallback) {
-        const kind = classifyAIError(err);
         const msg = err instanceof Error ? err.message : String(err);
         fallbackReason =
-          kind === 'provider_error'
+          kind === 'provider_error' || kind === 'rate_limit'
             ? `${kind}: ${msg.replace(/\s+/g, ' ').slice(0, 60)}`
             : kind;
       }
