@@ -691,18 +691,18 @@ var AI_TASK_ROUTES = {
     primaryModel: FAST_MODEL,
     fallbackModel: PRO_MODEL,
     method: "text_reasoning",
-    timeoutMs: 18e3,
-    fallbackTimeoutMs: 18e3,
+    timeoutMs: 25e3,
+    fallbackTimeoutMs: 55e3,
     thinkingLevel: "low",
     description: "Ekstraksi aturan, larangan, konsep, dan batasan dari brief pengguna."
   },
   transcript_extraction: {
     task: "transcript_extraction",
-    primaryModel: TRANSCRIBE_MODEL,
+    primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: "audio_transcript",
-    timeoutMs: 1e4,
-    fallbackTimeoutMs: 14e3,
+    timeoutMs: 65e3,
+    fallbackTimeoutMs: 25e3,
     thinkingLevel: "low",
     description: "Transkripsi audio ucapan asli dengan timestamp per frasa."
   },
@@ -711,8 +711,8 @@ var AI_TASK_ROUTES = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: "storyboard_vision",
-    timeoutMs: 32e3,
-    fallbackTimeoutMs: 14e3,
+    timeoutMs: 65e3,
+    fallbackTimeoutMs: 3e4,
     thinkingLevel: "low",
     description: "Analisa storyboard contact sheet ber-timestamp dan konteks dialog untuk memilih momen."
   },
@@ -721,8 +721,8 @@ var AI_TASK_ROUTES = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: "text_reasoning",
-    timeoutMs: 26e3,
-    fallbackTimeoutMs: 14e3,
+    timeoutMs: 6e4,
+    fallbackTimeoutMs: 25e3,
     thinkingLevel: "low",
     description: "Penyusunan alur cerita dan urutan adegan sesuai karakter materi."
   },
@@ -731,8 +731,8 @@ var AI_TASK_ROUTES = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: "text_reasoning",
-    timeoutMs: 22e3,
-    fallbackTimeoutMs: 12e3,
+    timeoutMs: 55e3,
+    fallbackTimeoutMs: 25e3,
     thinkingLevel: "low",
     description: "Penentuan pacing, transisi, warna, subtitle, dan audio berdasarkan konteks konten."
   },
@@ -741,8 +741,8 @@ var AI_TASK_ROUTES = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: "text_reasoning",
-    timeoutMs: 26e3,
-    fallbackTimeoutMs: 14e3,
+    timeoutMs: 5e4,
+    fallbackTimeoutMs: 25e3,
     thinkingLevel: "low",
     description: "Pembuatan hook pembuka, judul, caption, dan hashtag sesuai brief."
   },
@@ -751,8 +751,8 @@ var AI_TASK_ROUTES = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: "web_grounded_search",
-    timeoutMs: 28e3,
-    fallbackTimeoutMs: 14e3,
+    timeoutMs: 65e3,
+    fallbackTimeoutMs: 25e3,
     thinkingLevel: "minimal",
     description: "Riset tren opsional berbasis pencarian web real-time (hanya saat diminta pengguna)."
   },
@@ -761,8 +761,8 @@ var AI_TASK_ROUTES = {
     primaryModel: FAST_MODEL,
     fallbackModel: PRO_MODEL,
     method: "keyframe_vision",
-    timeoutMs: 24e3,
-    fallbackTimeoutMs: 16e3,
+    timeoutMs: 35e3,
+    fallbackTimeoutMs: 55e3,
     thinkingLevel: "low",
     description: "Inspeksi visual sampel keyframe hasil render akhir."
   }
@@ -954,6 +954,7 @@ async function executeRoutedJsonTask(opts) {
     });
   }
   let lastError = null;
+  let fallbackReason;
   let attempts = 0;
   for (const cand of candidates) {
     attempts++;
@@ -990,6 +991,7 @@ async function executeRoutedJsonTask(opts) {
           task: opts.task,
           modelUsed: cand.model,
           usedFallback: cand.isFallback,
+          ...cand.isFallback && fallbackReason ? { fallbackReason } : {},
           method: route.method,
           latencyMs: latencyMs2,
           attempts,
@@ -999,6 +1001,11 @@ async function executeRoutedJsonTask(opts) {
       };
     } catch (err) {
       lastError = err;
+      if (!cand.isFallback) {
+        const kind = classifyAIError(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        fallbackReason = kind === "provider_error" ? `${kind}: ${msg.replace(/\s+/g, " ").slice(0, 60)}` : kind;
+      }
       if (isFatalAIAuthOrQuotaError(err)) {
         break;
       }
@@ -1028,7 +1035,7 @@ async function executeRoutedJsonTask(opts) {
 var MAX_SCAN_JSON_BYTES = 39e5;
 var MAX_AUDIO_BASE64_BYTES = 38e5;
 var MAX_CRITIQUE_JSON_BYTES = 39e5;
-var VERCEL_SAFE_BUDGET_MS = 48e3;
+var VERCEL_SAFE_BUDGET_MS = 105e3;
 function remainingMs(deadlineMs) {
   return Math.max(0, deadlineMs - Date.now());
 }
@@ -1079,9 +1086,9 @@ WAJIB ekstrak jika tertulis di brief:
 - requiredHashtags selalu diawali "#". Deteksi mode: universal, podcast, reaksi, film, gaming, affiliate, atau custom.`,
     input: rawBrief.trim().slice(0, 24e3),
     thinkingLevel: rawBrief.trim().length > 1800 ? "low" : "minimal",
-    fallbackThinkingLevel: "minimal",
-    timeoutMs: 18e3,
-    fallbackTimeoutMs: 18e3,
+    fallbackThinkingLevel: "low",
+    timeoutMs: 25e3,
+    fallbackTimeoutMs: 55e3,
     responseFormat: {
       type: "text",
       mime_type: "application/json",
@@ -1267,8 +1274,8 @@ KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(", ")
       input: hookInput,
       thinkingLevel: "low",
       fallbackThinkingLevel: "minimal",
-      timeoutMs: 26e3,
-      fallbackTimeoutMs: 14e3,
+      timeoutMs: 5e4,
+      fallbackTimeoutMs: 25e3,
       responseFormat: hookFormat
     });
   } catch (err) {
@@ -1413,8 +1420,9 @@ Aturan ketat ANTI-HALUSINASI:
     let verbatimTranscript = "";
     let usedTranscribeStage = false;
     let firstErr = null;
+    let fallbackReason;
     try {
-      const tier1Timeout = Math.min(1e4, remainingMs(deadlineMs));
+      const tier1Timeout = Math.min(18e3, remainingMs(deadlineMs));
       if (tier1Timeout >= 4e3) {
         const audioAi = getAudioGeminiClient();
         const transcribeHint = castList.length ? `Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Nama tokoh resmi: ${castList.join(", ")}. Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.` : "Transkripsikan seluruh ucapan Bahasa Indonesia secara verbatim (termasuk panggilan/teriakan di balik musik latar). Jika TIDAK ada ucapan manusia (hanya hening atau musik), kembalikan kosong.";
@@ -1438,23 +1446,28 @@ Aturan ketat ANTI-HALUSINASI:
     } catch (err) {
       if (isFatalAuthOrQuotaError(err)) throw err;
       firstErr = err;
+      fallbackReason = err instanceof Error ? err.message.slice(0, 48) : "transcribe_error";
     }
-    const proPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
+    let normalizedSubs = [];
+    let modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${PRO_MODEL}` : PRO_MODEL;
+    let proOrFastSucceeded = false;
+    let usedFallbackModel = false;
+    const tier2Timeout = Math.min(6e4, remainingMs(deadlineMs));
+    if (tier2Timeout >= 1e4) {
+      const proPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
 Mode: ${String(briefObj.mode || niche || "universal")}
 ${castList.length ? `Daftar nama tokoh/istilah resmi (gunakan ejaan tepat bila terdengar): ${castList.join(", ")}` : ""}
-Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar dan akhir kalimat!) menjadi frasa subtitle 2\u20134 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk). Jika benar-benar musik/hening saja, kembalikan [].`;
-    const proInputs = [audioBlock, { type: "text", text: proPrompt }];
-    let normalizedSubs = [];
-    let modelUsed = PRO_MODEL;
-    let proOrFastSucceeded = false;
-    const tier2Timeout = Math.min(26e3, remainingMs(deadlineMs));
-    if (tier2Timeout >= 8e3) {
+${verbatimTranscript ? `TRANSKRIP REFERENSI VERBATIM (pastikan tidak ada kalimat yang terlewat, namun tetap prioritaskan apa yang benar-benar terdengar di audio):
+"""
+${verbatimTranscript}
+"""
+Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar!) menjadi frasa subtitle 2\u20134 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk).` : `Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar dan akhir kalimat!) menjadi frasa subtitle 2\u20134 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk). Jika benar-benar musik/hening saja, kembalikan [].`}`;
       try {
         const proRes = await withTimeout(
           ai.interactions.create({
             model: PRO_MODEL,
             system_instruction: subSysInstruction,
-            input: proInputs,
+            input: [audioBlock, { type: "text", text: proPrompt }],
             generation_config: { thinking_level: "low" },
             store: false,
             response_format: subFormat
@@ -1469,29 +1482,23 @@ Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata
             normalizedSubs = applyCastFix(
               normalizeSubtitleRows(parsedPro.value.subtitles, maxDuration, bannedWords)
             );
-            if (verbatimTranscript && normalizedSubs.length > 0) {
-              const checked = ensureSubtitlePhraseQuality(
-                normalizedSubs,
-                verbatimTranscript,
-                maxDuration,
-                bannedWords
-              );
-              if (checked.usedFallback) {
-                normalizedSubs = applyCastFix(checked.rows);
-                modelUsed = `${PRO_MODEL}+${TRANSCRIBE_MODEL}`;
-              }
-            }
+          } else {
+            fallbackReason = "invalid_json";
           }
+        } else {
+          fallbackReason = "empty_response";
         }
       } catch (err) {
         if (isFatalAuthOrQuotaError(err)) throw err;
         if (!firstErr) firstErr = err;
+        fallbackReason = err instanceof Error ? err.message.slice(0, 48) : "pro_error";
         normalizedSubs = [];
       }
     }
     if (normalizedSubs.length === 0) {
-      const tier3Timeout = Math.min(12e3, remainingMs(deadlineMs));
-      if (tier3Timeout >= 7e3) {
+      const tier3Timeout = Math.min(25e3, remainingMs(deadlineMs));
+      if (tier3Timeout >= 6e3) {
+        usedFallbackModel = true;
         modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${FAST_MODEL}` : FAST_MODEL;
         const fastPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
 Mode: ${String(briefObj.mode || niche || "universal")}
@@ -1507,7 +1514,7 @@ Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/en
               model: FAST_MODEL,
               system_instruction: subSysInstruction,
               input: [audioBlock, { type: "text", text: fastPrompt }],
-              generation_config: { thinking_level: "minimal" },
+              generation_config: { thinking_level: "low" },
               store: false,
               response_format: subFormat
             }),
@@ -1521,11 +1528,16 @@ Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/en
               normalizedSubs = applyCastFix(
                 normalizeSubtitleRows(parsedFast.value.subtitles, maxDuration, bannedWords)
               );
+            } else if (!fallbackReason) {
+              fallbackReason = "invalid_json";
             }
           }
         } catch (err) {
           if (isFatalAuthOrQuotaError(err)) throw err;
           if (!firstErr) firstErr = err;
+          if (!fallbackReason) {
+            fallbackReason = err instanceof Error ? err.message.slice(0, 48) : "fast_align_error";
+          }
           normalizedSubs = [];
         }
       }
@@ -1539,13 +1551,27 @@ Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/en
         if (checked.usedFallback) {
           normalizedSubs = applyCastFix(checked.rows);
           modelUsed = TRANSCRIBE_MODEL;
+          usedFallbackModel = true;
+          fallbackReason = fallbackReason ?? "uniform_phrase_rebuild";
         }
       } else if (normalizedSubs.length === 0 && !proOrFastSucceeded && firstErr) {
         throw firstErr;
       }
+    } else if (verbatimTranscript) {
+      const checked = ensureSubtitlePhraseQuality(
+        normalizedSubs,
+        verbatimTranscript,
+        maxDuration,
+        bannedWords
+      );
+      if (checked.usedFallback) {
+        normalizedSubs = applyCastFix(checked.rows);
+        modelUsed = TRANSCRIBE_MODEL;
+        usedFallbackModel = true;
+        fallbackReason = "uniform_phrase_rebuild";
+      }
     }
     const totalLatencyMs = Date.now() - t0;
-    const usedFallbackModel = modelUsed !== PRO_MODEL;
     return {
       status: 200,
       body: {
@@ -1571,7 +1597,8 @@ Cocokkan seluruh kata di atas ke suara audio terlampir dengan timestamp start/en
           modelUsed,
           method: "audio_transcript",
           latencyMs: totalLatencyMs,
-          usedFallback: usedFallbackModel
+          usedFallback: usedFallbackModel,
+          ...usedFallbackModel && fallbackReason ? { fallbackReason } : {}
         }
       }
     };
@@ -1637,7 +1664,7 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
       required: ["summary", "clips"]
     }
   };
-  const analyzeDeadlineMs = t0 + 44e3;
+  const analyzeDeadlineMs = t0 + 1e5;
   let analyzeModel = hasAudio ? PRO_MODEL : FAST_MODEL;
   let rawText = "";
   try {
@@ -1650,7 +1677,7 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
         store: false,
         response_format: analyzeFormat
       }),
-      hasAudio ? 28e3 : 2e4
+      hasAudio ? 6e4 : 35e3
     );
     rawText = interaction.output_text ?? "";
   } catch (err) {
@@ -1658,7 +1685,7 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
     rawText = "";
   }
   if (!rawText.trim() && hasAudio) {
-    const fbTimeout = Math.min(14e3, remainingMs(analyzeDeadlineMs));
+    const fbTimeout = Math.min(25e3, remainingMs(analyzeDeadlineMs));
     if (fbTimeout >= 6e3) {
       analyzeModel = FAST_MODEL;
       const fastInteraction = await withTimeout(
@@ -1666,7 +1693,7 @@ ${transcript.trim().slice(0, 12e3)}` : "\nTranskripsikan dialog nyata dari audio
           model: FAST_MODEL,
           system_instruction: systemInstruction,
           input: inputBlocks,
-          generation_config: { thinking_level: "minimal" },
+          generation_config: { thinking_level: "low" },
           store: false,
           response_format: analyzeFormat
         }),
@@ -1805,7 +1832,8 @@ PENTING LAINNYA:
 - "editDirection": sesuaikan sound design, pacing, dan transisi dengan KARAKTER KONTEN:
   \u2022 Podcast / wawancara / webinar / edukasi / berita -> preset "clean-editorial" atau "hormozi", transisi "crossfade", sfxPack "podcast" atau "subtle", sfxVolume 0.35\u20130.52, cutShake false, bgmDucking true (utamakan kejernihan suara!).
   \u2022 Komedi / reaksi / vlog dinamis -> preset "hormozi" atau "clean-editorial", transisi "slide-left" atau "whip-zoom", sfxPack "comedy" atau "hype", sfxVolume 0.55\u20130.7, bgmDucking true.
-  \u2022 Film / drama / dokumenter / storytelling emosional -> preset "cinema-film" atau "drama-noir", transisi "crossfade" atau "film-burn", sfxPack "cinema", sfxVolume 0.55\u20130.75, cutShake false.
+  \u2022 Film / drama / dokumenter / storytelling emosional -> preset "cinema-film" atau "drama-noir", transisi "crossfade" atau "film-burn", sfxPack "cinema", sfxVolume 0.50\u20130.68, cutShake false.
+  \u2022 Film komedi / ringan / sitcom -> preset "cinema-film" atau "clean-editorial", transisi "crossfade" atau "slide-left" (hindari whip-zoom berlebihan), sfxPack "subtle" atau "cinema", cutShake false.
   \u2022 Gaming / esport / aksi cepat -> preset "gaming-hype", transisi "glitch-rgb" atau "whip-zoom", sfxPack "gaming", sfxVolume 0.7\u20130.8.
   \u2022 Promosi produk / bisnis / UMKM / affiliate -> preset "ugc-affiliate", transisi "slide-left" atau "crossfade", sfxPack "subtle", sfxVolume 0.5\u20130.65.
   \u2022 Isi "directorNote" dengan 1 kalimat Bahasa Indonesia spesifik menjelaskan alasan pilihan gaya, transisi, warna, dan audio untuk materi ini.
@@ -2019,9 +2047,9 @@ puncak_energi_audio: ${peaksText}`
     systemInstruction: scanSystemInstruction,
     input: inputBlocks,
     thinkingLevel: "low",
-    fallbackThinkingLevel: "minimal",
-    timeoutMs: 32e3,
-    fallbackTimeoutMs: 14e3,
+    fallbackThinkingLevel: "low",
+    timeoutMs: 65e3,
+    fallbackTimeoutMs: 3e4,
     responseFormat: scanResponseFormat
   });
   const sanitized = sanitizeScanResponse(routedScan.data, assets, bannedWords);
@@ -2073,7 +2101,7 @@ ${rawBrief}` : "",
     "",
     "Tulis ringkasan riset faktual, padat, dan tajam dalam Bahasa Indonesia."
   ].filter(Boolean).join("\n");
-  const trendsDeadlineMs = t0 + 44e3;
+  const trendsDeadlineMs = t0 + 1e5;
   const grounded = await withTimeout(
     ai.interactions.create({
       model: PRO_MODEL,
@@ -2081,7 +2109,7 @@ ${rawBrief}` : "",
       tools: [{ type: "google_search" }],
       store: false
     }),
-    28e3
+    6e4
   );
   const groundedText = (grounded.output_text ?? "").trim();
   if (groundedText.length < 30) {
@@ -2159,7 +2187,7 @@ ${rawBrief}` : "",
         }
       }
     }),
-    Math.min(14e3, Math.max(6e3, remainingMs(trendsDeadlineMs)))
+    Math.min(25e3, Math.max(8e3, remainingMs(trendsDeadlineMs)))
   );
   const parsedTrend = tryParseJsonObject(structInteraction.output_text ?? "");
   const parsed = parsedTrend.ok ? parsedTrend.value : {};
@@ -2230,9 +2258,9 @@ async function handleCritiqueRender(rawBody) {
     systemInstruction: "Kamu inspektor QC video profesional. Nilailah frame hasil render secara jujur dan objektif dalam Bahasa Indonesia. Kembalikan JSON ketat sesuai schema.",
     input: inputBlocks,
     thinkingLevel: "low",
-    fallbackThinkingLevel: "minimal",
-    timeoutMs: 24e3,
-    fallbackTimeoutMs: 16e3,
+    fallbackThinkingLevel: "low",
+    timeoutMs: 35e3,
+    fallbackTimeoutMs: 55e3,
     responseFormat: {
       type: "text",
       mime_type: "application/json",

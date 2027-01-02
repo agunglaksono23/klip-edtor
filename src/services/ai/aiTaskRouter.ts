@@ -24,6 +24,7 @@ export interface AIUsageRecord {
   method: ClientAIAnalysisMethod;
   latencyMs: number;
   usedFallback: boolean;
+  fallbackReason?: string;
   estimatedInputTokens?: number;
   estimatedOutputTokens?: number;
   stage?: string;
@@ -89,6 +90,7 @@ export function extractAIMetaFromResponse(
     method: (meta?.method as ClientAIAnalysisMethod) ?? fallbackMethod,
     latencyMs: Number(meta?.latencyMs ?? raw.latencyMs ?? 0) || 0,
     usedFallback: Boolean(meta?.usedFallback),
+    ...(meta?.fallbackReason ? { fallbackReason: String(meta.fallbackReason) } : {}),
     estimatedInputTokens:
       typeof meta?.estimatedInputTokens === 'number' ? meta.estimatedInputTokens : undefined,
     estimatedOutputTokens:

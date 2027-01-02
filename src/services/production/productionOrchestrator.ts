@@ -390,7 +390,7 @@ export async function runAutonomousProduction(
       aiUsage.push(rec);
       addLog(
         (rec.stage as ProductionLogEntry['stage']) || 'system',
-        `AI call ${rec.task} → ${rec.model}${rec.usedFallback ? ' (fallback)' : ''} (${rec.latencyMs}ms)`,
+        `AI call ${rec.task} → ${rec.model}${rec.usedFallback ? ` (fallback${rec.fallbackReason ? `: ${rec.fallbackReason}` : ''})` : ''} (${rec.latencyMs}ms)`,
         { provenance: rec.usedFallback ? 'fallback' : 'ai', model: rec.model, latencyMs: rec.latencyMs }
       );
     });

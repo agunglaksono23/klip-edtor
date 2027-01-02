@@ -152,6 +152,48 @@ export function buildCreativeDirection(
 
   // Respect brief editing standards prohibiting harsh flashes or text overload
   const standardsText = spec.constraints.editingStandards.join(' ').toLowerCase();
+  const briefContextText = `${spec.title} ${spec.normalizedBrief?.objective ?? ''} ${spec.normalizedBrief?.rawBrief ?? ''}`.toLowerCase();
+  const hasComedyCues = /\b(komedi|comedy|lucu|kocak|ngakak|parodi|sitcom|humor|lawak|konyol)\b/.test(
+    briefContextText
+  );
+  const hasActionCues = /\b(aksi cepat|action|thriller|gaming|esport|kejar)\b/.test(briefContextText);
+
+  let effectiveStyleId = safeAi?.viralStylePreset ?? basePreset.id;
+  if (hasAi) {
+    if (genre === 'film' || genre === 'storytelling') {
+      if (effectiveStyleId === 'hormozi' || effectiveStyleId === 'gaming-hype' || effectiveStyleId === 'ugc-affiliate') {
+        effectiveStyleId = hasComedyCues ? 'clean-editorial' : 'cinema-film';
+        rationale.push(`Gaya diselaraskan ke "${effectiveStyleId}" agar sesuai karakter ${genre}.`);
+      }
+      if ((transition === 'whip-zoom' || transition === 'glitch-rgb') && !hasActionCues) {
+        transition = 'crossfade';
+        rationale.push('Transisi jarring disesuaikan ke crossfade lembut untuk menjaga ritme sinematik.');
+      }
+      if (!hasActionCues) cutShake = false;
+      if ((sfxPack === 'comedy' || sfxPack === 'gaming') && !hasComedyCues && !hasActionCues) {
+        sfxPack = 'cinema';
+        rationale.push('SFX disesuaikan ke "cinema" agar konsisten dengan nuansa film.');
+      }
+    } else if (
+      genre === 'podcast' ||
+      genre === 'interview' ||
+      genre === 'webinar' ||
+      genre === 'education' ||
+      genre === 'news'
+    ) {
+      if (effectiveStyleId === 'gaming-hype' || effectiveStyleId === 'drama-noir') {
+        effectiveStyleId = 'clean-editorial';
+      }
+      if (transition === 'glitch-rgb' || transition === 'whip-zoom') {
+        transition = 'crossfade';
+      }
+      cutShake = false;
+      if (sfxPack === 'gaming' || sfxPack === 'comedy') {
+        sfxPack = genre === 'podcast' || genre === 'interview' ? 'podcast' : 'subtle';
+      }
+    }
+  }
+
   if (/tanpa\s*flash|no\s*flash|clean|bersih/.test(standardsText)) {
     transition = 'crossfade';
     cutShake = false;
@@ -162,14 +204,15 @@ export function buildCreativeDirection(
   const faceCentricGenre =
     genre !== 'webinar' && genre !== 'education' && genre !== 'gaming' && genre !== 'event';
 
+  const effectivePreset = getViralStylePreset(effectiveStyleId);
   const rhythm = resolveCuttingRhythm(mode, genre);
   return {
-    styleId: safeAi?.viralStylePreset ?? basePreset.id,
+    styleId: effectiveStyleId,
     mode,
     storytellingApproach: spec.editorialConcepts[0]?.title || `Alur adaptif (${genre})`,
     hookTreatment: {
-      style: safeAi?.hookStyle ?? basePreset.hookStyle,
-      font: safeAi?.hookFont ?? basePreset.hookFont,
+      style: safeAi?.hookStyle ?? effectivePreset.hookStyle,
+      font: safeAi?.hookFont ?? effectivePreset.hookFont,
       durationSec: Math.min(4.5, Math.max(2.2, safeAi?.hookDurationSec ?? 3.5)),
       enableBanner: !noOverlayRequested,
     },

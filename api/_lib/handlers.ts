@@ -34,7 +34,7 @@ export interface HandlerResult {
 const MAX_SCAN_JSON_BYTES = 3_900_000;
 const MAX_AUDIO_BASE64_BYTES = 3_800_000;
 const MAX_CRITIQUE_JSON_BYTES = 3_900_000;
-const VERCEL_SAFE_BUDGET_MS = 48_000;
+const VERCEL_SAFE_BUDGET_MS = 105_000;
 
 function remainingMs(deadlineMs: number): number {
   return Math.max(0, deadlineMs - Date.now());
@@ -89,9 +89,9 @@ WAJIB ekstrak jika tertulis di brief:
 - requiredHashtags selalu diawali "#". Deteksi mode: universal, podcast, reaksi, film, gaming, affiliate, atau custom.`,
     input: rawBrief.trim().slice(0, 24000),
     thinkingLevel: rawBrief.trim().length > 1800 ? 'low' : 'minimal',
-    fallbackThinkingLevel: 'minimal',
-    timeoutMs: 18_000,
-    fallbackTimeoutMs: 18_000,
+    fallbackThinkingLevel: 'low',
+    timeoutMs: 25_000,
+    fallbackTimeoutMs: 55_000,
     responseFormat: {
         type: 'text',
         mime_type: 'application/json',
@@ -292,8 +292,8 @@ KATA/TAG TERLARANG (MUTLAK HINDARI): ${bannedList.length ? bannedList.join(', ')
       input: hookInput,
       thinkingLevel: 'low',
       fallbackThinkingLevel: 'minimal',
-      timeoutMs: 26_000,
-      fallbackTimeoutMs: 14_000,
+      timeoutMs: 50_000,
+      fallbackTimeoutMs: 25_000,
       responseFormat: hookFormat,
     });
   } catch (err) {
@@ -492,10 +492,16 @@ Aturan ketat ANTI-HALUSINASI:
     let verbatimTranscript = '';
     let usedTranscribeStage = false;
     let firstErr: unknown = null;
+    let fallbackReason: string | undefined;
 
-    // Tier 1: Ultra-fast VAD / silence gate via gemini-3.5-transcribe (v1beta, capped at 10s)
+    // Quality-First 3-Tier Indonesian Audio-to-Subtitle Pipeline (105s safe budget / 120s Vercel Fluid Compute):
+    // Tier 1: gemini-3.5-transcribe (v1beta, max 18s) extracts verbatim dialogue / reference text.
+    // Tier 2: PRO_MODEL (gemini-helium, thinking_level: 'low', max 60s) listens directly to the real audio
+    //         with verbatimTranscript + castList for best Indonesian accuracy (names over music & phrasing).
+    // Tier 3: FAST_MODEL (gemini-3.5-flash-lite, thinking_level: 'low', remaining <= 25s) ONLY runs as a
+    //         safety net if PRO_MODEL times out, errors, or returns empty/invalid JSON.
     try {
-      const tier1Timeout = Math.min(10_000, remainingMs(deadlineMs));
+      const tier1Timeout = Math.min(18_000, remainingMs(deadlineMs));
       if (tier1Timeout >= 4_000) {
         const audioAi = getAudioGeminiClient();
         const transcribeHint = castList.length
@@ -524,34 +530,31 @@ Aturan ketat ANTI-HALUSINASI:
     } catch (err) {
       if (isFatalAuthOrQuotaError(err)) throw err;
       firstErr = err;
+      fallbackReason = err instanceof Error ? err.message.slice(0, 48) : 'transcribe_error';
     }
 
-    // Do NOT short-circuit when Tier 1 returns empty/music marker: music-backed dialogue is often
-    // missed by fast VAD gates. Let PRO_MODEL listen directly (its prompt returns [] on pure music/silence).
+    let normalizedSubs: Array<{ start: number; end: number; text: string; highlightWord?: string }> = [];
+    let modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${PRO_MODEL}` : PRO_MODEL;
+    let proOrFastSucceeded = false;
+    let usedFallbackModel = false;
 
-    // Intentionally OMIT sourceTitle/filename so models never hallucinate words from filenames!
-    const proPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
+    // Tier 2: High-accuracy audio alignment via PRO_MODEL (gemini-helium, thinking_level: 'low', max 60s)
+    const tier2Timeout = Math.min(60_000, remainingMs(deadlineMs));
+    if (tier2Timeout >= 10_000) {
+      const proPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
 Mode: ${String(briefObj.mode || niche || 'universal')}
 ${castList.length ? `Daftar nama tokoh/istilah resmi (gunakan ejaan tepat bila terdengar): ${castList.join(', ')}` : ''}
-Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar dan akhir kalimat!) menjadi frasa subtitle 2–4 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk). Jika benar-benar musik/hening saja, kembalikan [].`;
-
-    const proInputs: Array<
-      { type: 'text'; text: string } | { type: 'audio'; mime_type: string; data: string }
-    > = [audioBlock, { type: 'text', text: proPrompt }];
-
-    let normalizedSubs: Array<{ start: number; end: number; text: string; highlightWord?: string }> = [];
-    let modelUsed = PRO_MODEL;
-    let proOrFastSucceeded = false;
-
-    // Tier 2: PRO_MODEL (gemini-helium, capped at 26s inside shared 48s Vercel budget)
-    const tier2Timeout = Math.min(26_000, remainingMs(deadlineMs));
-    if (tier2Timeout >= 8_000) {
+${
+  verbatimTranscript
+    ? `TRANSKRIP REFERENSI VERBATIM (pastikan tidak ada kalimat yang terlewat, namun tetap prioritaskan apa yang benar-benar terdengar di audio):\n"""\n${verbatimTranscript}\n"""\nTranskripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar!) menjadi frasa subtitle 2–4 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk).`
+    : `Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata (termasuk teriakan/panggilan nama di balik musik latar dan akhir kalimat!) menjadi frasa subtitle 2–4 kata dengan timestamp start/end akurat (0..${maxDuration.toFixed(1)} dtk). Jika benar-benar musik/hening saja, kembalikan [].`
+}`;
       try {
         const proRes = await withTimeout(
           ai.interactions.create({
             model: PRO_MODEL,
             system_instruction: subSysInstruction,
-            input: proInputs,
+            input: [audioBlock, { type: 'text', text: proPrompt }],
             generation_config: { thinking_level: 'low' },
             store: false,
             response_format: subFormat,
@@ -566,31 +569,25 @@ Transkripsikan SELURUH ucapan Bahasa Indonesia di audio terlampir kata demi kata
             normalizedSubs = applyCastFix(
               normalizeSubtitleRows(parsedPro.value.subtitles, maxDuration, bannedWords)
             );
-            if (verbatimTranscript && normalizedSubs.length > 0) {
-              const checked = ensureSubtitlePhraseQuality(
-                normalizedSubs,
-                verbatimTranscript,
-                maxDuration,
-                bannedWords
-              );
-              if (checked.usedFallback) {
-                normalizedSubs = applyCastFix(checked.rows);
-                modelUsed = `${PRO_MODEL}+${TRANSCRIBE_MODEL}`;
-              }
-            }
+          } else {
+            fallbackReason = 'invalid_json';
           }
+        } else {
+          fallbackReason = 'empty_response';
         }
       } catch (err) {
         if (isFatalAuthOrQuotaError(err)) throw err;
         if (!firstErr) firstErr = err;
+        fallbackReason = err instanceof Error ? err.message.slice(0, 48) : 'pro_error';
         normalizedSubs = [];
       }
     }
 
-    // Tier 3: Fast fallback via FAST_MODEL aligned with Tier 1 verbatim transcript (only if >=7s left)
+    // Tier 3: Safety-net fallback to FAST_MODEL (gemini-3.5-flash-lite) if PRO_MODEL returned empty/failed
     if (normalizedSubs.length === 0) {
-      const tier3Timeout = Math.min(12_000, remainingMs(deadlineMs));
-      if (tier3Timeout >= 7_000) {
+      const tier3Timeout = Math.min(25_000, remainingMs(deadlineMs));
+      if (tier3Timeout >= 6_000) {
+        usedFallbackModel = true;
         modelUsed = usedTranscribeStage ? `${TRANSCRIBE_MODEL}+${FAST_MODEL}` : FAST_MODEL;
         const fastPrompt = `Durasi klip audio: ${maxDuration.toFixed(1)} detik.
 Mode: ${String(briefObj.mode || niche || 'universal')}
@@ -606,7 +603,7 @@ ${
               model: FAST_MODEL,
               system_instruction: subSysInstruction,
               input: [audioBlock, { type: 'text', text: fastPrompt }],
-              generation_config: { thinking_level: 'minimal' },
+              generation_config: { thinking_level: 'low' },
               store: false,
               response_format: subFormat,
             }),
@@ -620,11 +617,16 @@ ${
               normalizedSubs = applyCastFix(
                 normalizeSubtitleRows(parsedFast.value.subtitles, maxDuration, bannedWords)
               );
+            } else if (!fallbackReason) {
+              fallbackReason = 'invalid_json';
             }
           }
         } catch (err) {
           if (isFatalAuthOrQuotaError(err)) throw err;
           if (!firstErr) firstErr = err;
+          if (!fallbackReason) {
+            fallbackReason = err instanceof Error ? err.message.slice(0, 48) : 'fast_align_error';
+          }
           normalizedSubs = [];
         }
       }
@@ -639,14 +641,28 @@ ${
         if (checked.usedFallback) {
           normalizedSubs = applyCastFix(checked.rows);
           modelUsed = TRANSCRIBE_MODEL;
+          usedFallbackModel = true;
+          fallbackReason = fallbackReason ?? 'uniform_phrase_rebuild';
         }
       } else if (normalizedSubs.length === 0 && !proOrFastSucceeded && firstErr) {
         throw firstErr;
       }
+    } else if (verbatimTranscript) {
+      const checked = ensureSubtitlePhraseQuality(
+        normalizedSubs,
+        verbatimTranscript,
+        maxDuration,
+        bannedWords
+      );
+      if (checked.usedFallback) {
+        normalizedSubs = applyCastFix(checked.rows);
+        modelUsed = TRANSCRIBE_MODEL;
+        usedFallbackModel = true;
+        fallbackReason = 'uniform_phrase_rebuild';
+      }
     }
 
     const totalLatencyMs = Date.now() - t0;
-    const usedFallbackModel = modelUsed !== PRO_MODEL;
 
     return {
       status: 200,
@@ -674,6 +690,7 @@ ${
           method: 'audio_transcript',
           latencyMs: totalLatencyMs,
           usedFallback: usedFallbackModel,
+          ...(usedFallbackModel && fallbackReason ? { fallbackReason } : {}),
         },
       },
     };
@@ -745,7 +762,7 @@ ${hasTranscript ? `\nTranskrip / Catatan:\n${(transcript as string).trim().slice
     },
   };
 
-  const analyzeDeadlineMs = t0 + 44_000;
+  const analyzeDeadlineMs = t0 + 100_000;
   let analyzeModel = hasAudio ? PRO_MODEL : FAST_MODEL;
   let rawText = '';
 
@@ -759,7 +776,7 @@ ${hasTranscript ? `\nTranskrip / Catatan:\n${(transcript as string).trim().slice
         store: false,
         response_format: analyzeFormat,
       }),
-      hasAudio ? 28_000 : 20_000
+      hasAudio ? 60_000 : 35_000
     );
     rawText = interaction.output_text ?? '';
   } catch (err) {
@@ -768,7 +785,7 @@ ${hasTranscript ? `\nTranskrip / Catatan:\n${(transcript as string).trim().slice
   }
 
   if (!rawText.trim() && hasAudio) {
-    const fbTimeout = Math.min(14_000, remainingMs(analyzeDeadlineMs));
+    const fbTimeout = Math.min(25_000, remainingMs(analyzeDeadlineMs));
     if (fbTimeout >= 6_000) {
       analyzeModel = FAST_MODEL;
       const fastInteraction = await withTimeout(
@@ -776,7 +793,7 @@ ${hasTranscript ? `\nTranskrip / Catatan:\n${(transcript as string).trim().slice
           model: FAST_MODEL,
           system_instruction: systemInstruction,
           input: inputBlocks,
-          generation_config: { thinking_level: 'minimal' },
+          generation_config: { thinking_level: 'low' },
           store: false,
           response_format: analyzeFormat,
         }),
@@ -947,7 +964,8 @@ PENTING LAINNYA:
 - "editDirection": sesuaikan sound design, pacing, dan transisi dengan KARAKTER KONTEN:
   • Podcast / wawancara / webinar / edukasi / berita -> preset "clean-editorial" atau "hormozi", transisi "crossfade", sfxPack "podcast" atau "subtle", sfxVolume 0.35–0.52, cutShake false, bgmDucking true (utamakan kejernihan suara!).
   • Komedi / reaksi / vlog dinamis -> preset "hormozi" atau "clean-editorial", transisi "slide-left" atau "whip-zoom", sfxPack "comedy" atau "hype", sfxVolume 0.55–0.7, bgmDucking true.
-  • Film / drama / dokumenter / storytelling emosional -> preset "cinema-film" atau "drama-noir", transisi "crossfade" atau "film-burn", sfxPack "cinema", sfxVolume 0.55–0.75, cutShake false.
+  • Film / drama / dokumenter / storytelling emosional -> preset "cinema-film" atau "drama-noir", transisi "crossfade" atau "film-burn", sfxPack "cinema", sfxVolume 0.50–0.68, cutShake false.
+  • Film komedi / ringan / sitcom -> preset "cinema-film" atau "clean-editorial", transisi "crossfade" atau "slide-left" (hindari whip-zoom berlebihan), sfxPack "subtle" atau "cinema", cutShake false.
   • Gaming / esport / aksi cepat -> preset "gaming-hype", transisi "glitch-rgb" atau "whip-zoom", sfxPack "gaming", sfxVolume 0.7–0.8.
   • Promosi produk / bisnis / UMKM / affiliate -> preset "ugc-affiliate", transisi "slide-left" atau "crossfade", sfxPack "subtle", sfxVolume 0.5–0.65.
   • Isi "directorNote" dengan 1 kalimat Bahasa Indonesia spesifik menjelaskan alasan pilihan gaya, transisi, warna, dan audio untuk materi ini.
@@ -1176,9 +1194,9 @@ PENTING LAINNYA:
     systemInstruction: scanSystemInstruction,
     input: inputBlocks,
     thinkingLevel: 'low',
-    fallbackThinkingLevel: 'minimal',
-    timeoutMs: 32_000,
-    fallbackTimeoutMs: 14_000,
+    fallbackThinkingLevel: 'low',
+    timeoutMs: 65_000,
+    fallbackTimeoutMs: 30_000,
     responseFormat: scanResponseFormat,
   });
   const sanitized = sanitizeScanResponse(routedScan.data, assets, bannedWords);
@@ -1247,8 +1265,8 @@ export async function handleResearchTrends(rawBody: unknown): Promise<HandlerRes
     .filter(Boolean)
     .join('\n');
 
-  // Step 1: Real-time Google Search Grounding (capped at 28s to stay safely inside Vercel 60s budget)
-  const trendsDeadlineMs = t0 + 44_000;
+  // Step 1: Real-time Google Search Grounding (capped at 60s inside Vercel 120s Fluid Compute budget)
+  const trendsDeadlineMs = t0 + 100_000;
   const grounded = await withTimeout(
     ai.interactions.create({
       model: PRO_MODEL,
@@ -1256,7 +1274,7 @@ export async function handleResearchTrends(rawBody: unknown): Promise<HandlerRes
       tools: [{ type: 'google_search' }],
       store: false,
     }),
-    28_000
+    60_000
   );
 
   const groundedText = (grounded.output_text ?? '').trim();
@@ -1339,7 +1357,7 @@ export async function handleResearchTrends(rawBody: unknown): Promise<HandlerRes
         },
       },
     }),
-    Math.min(14_000, Math.max(6_000, remainingMs(trendsDeadlineMs)))
+    Math.min(25_000, Math.max(8_000, remainingMs(trendsDeadlineMs)))
   );
 
   const parsedTrend = tryParseJsonObject<{
@@ -1460,9 +1478,9 @@ export async function handleCritiqueRender(rawBody: unknown): Promise<HandlerRes
       'Kamu inspektor QC video profesional. Nilailah frame hasil render secara jujur dan objektif dalam Bahasa Indonesia. Kembalikan JSON ketat sesuai schema.',
     input: inputBlocks,
     thinkingLevel: 'low',
-    fallbackThinkingLevel: 'minimal',
-    timeoutMs: 24_000,
-    fallbackTimeoutMs: 16_000,
+    fallbackThinkingLevel: 'low',
+    timeoutMs: 35_000,
+    fallbackTimeoutMs: 55_000,
     responseFormat: {
       type: 'text',
       mime_type: 'application/json',

@@ -4,7 +4,6 @@ import {
   hasGeminiApiKey,
   PRO_MODEL,
   sanitizeJsonText,
-  TRANSCRIBE_MODEL,
   withTimeout,
 } from './gemini.js';
 
@@ -68,18 +67,18 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: FAST_MODEL,
     fallbackModel: PRO_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 18_000,
-    fallbackTimeoutMs: 18_000,
+    timeoutMs: 25_000,
+    fallbackTimeoutMs: 55_000,
     thinkingLevel: 'low',
     description: 'Ekstraksi aturan, larangan, konsep, dan batasan dari brief pengguna.',
   },
   transcript_extraction: {
     task: 'transcript_extraction',
-    primaryModel: TRANSCRIBE_MODEL,
+    primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'audio_transcript',
-    timeoutMs: 10_000,
-    fallbackTimeoutMs: 14_000,
+    timeoutMs: 65_000,
+    fallbackTimeoutMs: 25_000,
     thinkingLevel: 'low',
     description: 'Transkripsi audio ucapan asli dengan timestamp per frasa.',
   },
@@ -88,8 +87,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'storyboard_vision',
-    timeoutMs: 32_000,
-    fallbackTimeoutMs: 14_000,
+    timeoutMs: 65_000,
+    fallbackTimeoutMs: 30_000,
     thinkingLevel: 'low',
     description: 'Analisa storyboard contact sheet ber-timestamp dan konteks dialog untuk memilih momen.',
   },
@@ -98,8 +97,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 26_000,
-    fallbackTimeoutMs: 14_000,
+    timeoutMs: 60_000,
+    fallbackTimeoutMs: 25_000,
     thinkingLevel: 'low',
     description: 'Penyusunan alur cerita dan urutan adegan sesuai karakter materi.',
   },
@@ -108,8 +107,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 22_000,
-    fallbackTimeoutMs: 12_000,
+    timeoutMs: 55_000,
+    fallbackTimeoutMs: 25_000,
     thinkingLevel: 'low',
     description: 'Penentuan pacing, transisi, warna, subtitle, dan audio berdasarkan konteks konten.',
   },
@@ -118,8 +117,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'text_reasoning',
-    timeoutMs: 26_000,
-    fallbackTimeoutMs: 14_000,
+    timeoutMs: 50_000,
+    fallbackTimeoutMs: 25_000,
     thinkingLevel: 'low',
     description: 'Pembuatan hook pembuka, judul, caption, dan hashtag sesuai brief.',
   },
@@ -128,8 +127,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: PRO_MODEL,
     fallbackModel: FAST_MODEL,
     method: 'web_grounded_search',
-    timeoutMs: 28_000,
-    fallbackTimeoutMs: 14_000,
+    timeoutMs: 65_000,
+    fallbackTimeoutMs: 25_000,
     thinkingLevel: 'minimal',
     description: 'Riset tren opsional berbasis pencarian web real-time (hanya saat diminta pengguna).',
   },
@@ -138,8 +137,8 @@ export const AI_TASK_ROUTES: Record<AITaskType, AITaskRouteSpec> = {
     primaryModel: FAST_MODEL,
     fallbackModel: PRO_MODEL,
     method: 'keyframe_vision',
-    timeoutMs: 24_000,
-    fallbackTimeoutMs: 16_000,
+    timeoutMs: 35_000,
+    fallbackTimeoutMs: 55_000,
     thinkingLevel: 'low',
     description: 'Inspeksi visual sampel keyframe hasil render akhir.',
   },
@@ -353,6 +352,7 @@ export interface RoutedJsonCallResult<T = Record<string, unknown>> {
     task: AITaskType;
     modelUsed: string;
     usedFallback: boolean;
+    fallbackReason?: string;
     method: AIAnalysisMethod;
     latencyMs: number;
     attempts: number;
@@ -428,6 +428,7 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
   }
 
   let lastError: unknown = null;
+  let fallbackReason: string | undefined;
   let attempts = 0;
 
   for (const cand of candidates) {
@@ -465,6 +466,7 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
           task: opts.task,
           modelUsed: cand.model,
           usedFallback: cand.isFallback,
+          ...(cand.isFallback && fallbackReason ? { fallbackReason } : {}),
           method: route.method,
           latencyMs,
           attempts,
@@ -474,6 +476,14 @@ export async function executeRoutedJsonTask<T = Record<string, unknown>>(
       };
     } catch (err) {
       lastError = err;
+      if (!cand.isFallback) {
+        const kind = classifyAIError(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        fallbackReason =
+          kind === 'provider_error'
+            ? `${kind}: ${msg.replace(/\s+/g, ' ').slice(0, 60)}`
+            : kind;
+      }
       if (isFatalAIAuthOrQuotaError(err)) {
         break;
       }

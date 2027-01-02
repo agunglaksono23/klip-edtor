@@ -230,14 +230,14 @@ test('sanitizeScanResponse preserves scrubbed storyArc and briefCompliance entri
   assert.equal(comp[2].status, 'met');
 });
 
-test('Audit: all AI_TASK_ROUTES fit inside Vercel 60s budget (primary + fallback <= 48s) and have fallbacks', async () => {
+test('Audit: all AI_TASK_ROUTES fit inside Vercel 120s Fluid Compute budget (primary + fallback <= 105s) and have fallbacks', async () => {
   const { AI_TASK_ROUTES } = await import('../../api/_lib/aiProviderManager');
   for (const [task, route] of Object.entries(AI_TASK_ROUTES)) {
     assert.ok(route.fallbackModel, `Task ${task} should define a fallbackModel`);
     const totalBudget = route.timeoutMs + (route.fallbackTimeoutMs ?? 0);
     assert.ok(
-      totalBudget <= 48_000,
-      `Task ${task} combined timeout ${totalBudget}ms exceeds safe 48s Vercel budget`
+      totalBudget <= 105_000,
+      `Task ${task} combined timeout ${totalBudget}ms exceeds safe 105s Vercel budget`
     );
   }
 });

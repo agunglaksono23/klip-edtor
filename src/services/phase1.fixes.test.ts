@@ -389,3 +389,59 @@ test('Audit: videoCritic CTA check validates full phrase or >=60% tokens instead
   );
 });
 
+test('Audit: creativeDirector enforces genre coherence when AI fallback mixes hormozi/whip-zoom/comedy on film', async () => {
+  const dramaBrief = makeBrief({
+    mode: 'film',
+    title: 'Film Drama Keluarga',
+    rawBrief: 'Buat klip film drama emosional 15-30 detik rasio 9:16.',
+  });
+  const dramaSpec = await parseMasterBrief(dramaBrief, { aiEnabled: false });
+  const dramaDir = buildCreativeDirection(dramaSpec, {
+    viralStylePreset: 'hormozi',
+    colorGrade: 'punch',
+    transitionStyle: 'whip-zoom',
+    sfxPack: 'comedy',
+    sfxVolume: 0.7,
+    bgmDucking: true,
+    showProgressBar: true,
+    progressBarColor: '#FF5A1F',
+    vignetteIntensity: 0.2,
+    letterboxBars: false,
+    cutShake: true,
+    hookStyle: 'glass',
+    hookFont: 'montserrat',
+    captionStyle: 'bold-pop',
+    subtitleFont: 'montserrat',
+    subtitleUppercase: true,
+    punchZoom: 1.08,
+    hookDurationSec: 3,
+    directorNote: 'Test fallback direction',
+  });
+  assert.equal(dramaDir.styleId, 'cinema-film');
+  assert.equal(dramaDir.transitionStrategy, 'crossfade');
+  assert.equal(dramaDir.audioStrategy.sfxPack, 'cinema');
+  assert.equal(dramaDir.framingStrategy.cutShake, false);
+});
+
+test('Audit: executeRoutedJsonTask records fallbackReason when primary model times out', async () => {
+  const { executeRoutedJsonTask } = await import('../../api/_lib/aiProviderManager');
+  const result = await executeRoutedJsonTask<{ ok: boolean }>({
+    task: 'vision_scene_analysis',
+    systemInstruction: 'sys',
+    input: 'test',
+    responseFormat: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    },
+    invokeModel: async ({ model }) => {
+      if (model === 'gemini-helium') throw new Error('AI_TIMEOUT');
+      return '{"ok":true}';
+    },
+  });
+  assert.equal(result.aiMeta.usedFallback, true);
+  assert.equal(result.aiMeta.fallbackReason, 'timeout');
+  assert.equal(result.data.ok, true);
+});
+
+
